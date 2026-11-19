@@ -1,0 +1,114 @@
+# Plan: two requests in flight across the two cards (pair pipelining)
+
+Written 2026-11-19. Scope only: nothing in this plan is built. Companion to [PLAN_PAIR_HOP_2026-11-17.md](PLAN_PAIR_HOP_2026-11-17.md): that plan's item 3
+pipelines *one* request across the cards by speculating its next token (high risk, needs the drafter's accept rate); this one pipelines *two different
+requests* (no speculation, each request's math unchanged, so every reply stays bit-identical to running it alone). Numbers marked *estimate* are arithmetic
+from the measurements below, to be replaced at the gate named beside them.
+
+## 1. Why: what the pair does with its time today (measured 2026-11-19, STATUS 180)
+
+`nsys` capture of a two-card decode (`--gpus 1,0`, mixD18, 6 requests of `varied36`; `bench/nsys-pair-1119.sqlite`, git-ignored), 238 decode rounds:
+
+| per round (39.4 ms wall under nsys) | busy | share |
+|---|---|---|
+| RTX 5070, stage B (layers 15..48, head, DFlash) | 20.5 ms | 52% |
+| RTX 5060 Ti, stage A (layers 0..15) | 13.3 ms | 34% |
+| both cards busy at the same time | 0.9 ms | 2% |
+| neither card busy (host gaps, hop, sampling) | 6.6 ms | 17% |
+
+The cards run one after the other, so a pair decodes at the speed of one card (about 72 tok/s, the 5070 alone about 75). The second card's gain today is
+VRAM (about 12.5k resident experts against 4k), not speed.
+
+Copies per round: stage B streams 58 expert blobs, 84 MB, from the RAM tier (4.2 ms of copy-engine time, about 20 GB/s on its x16 link); stage A copies nothing
+(all its experts are resident). So the chipset x4 slot of the 5060 Ti is not in the decode path, and two requests in flight would roughly double stage B's
+streaming (about 4 GB/s average), which the x16 link carries.
+
+The hop is not the lever: in the engine a verify-round hop costs about 131 us (copy down) + 25 us (upload queued) per hop (`SHADOWZERO_HOP_TIME=1`), 0.3% of a
+round. Gemini's uncommitted BF16 mapped-memory hop is 2x faster in isolation (36 vs 85 us for one row) and ties end to end (STATUS 180).
+
+## 2. The ceiling
+
+With two requests alternating, stage B is the bottleneck: each request-round needs 20.5 ms of it, so a pair completes at most one request-round per 20.5 ms
+against one per 39.4 ms today: **at most 1.9x aggregate tokens per second** (*estimate*; stage A, 13.3 ms a round, has room for three requests). A third request
+adds nothing; the second is the whole gain. Realistic with host overhead and expert-cache contention: **1.5x to 1.7x** (*estimate*, gate G3 measures it).
+
+A single request gains nothing and must lose nothing (`slots = 1` is today's code path).
+
+Moving layers from B to A would balance the stages (A 0.88 ms a layer, B 0.62 ms a layer: about 20 layers on A and 28 on B give about 17.5 ms each, up to
+2.2x), but A's 15.9 GiB is nearly full of resident experts; a separate experiment after G3, not part of this plan.
+
+## 3. The design in one paragraph
+
+Every stage is already its own `GpuSession` (the first holds the second as `peer`); a pass is "stage A's `batch`, hop, stage B's `batch`". Give each stage
+`N` conversation slots (`ConvState`, section 4) that are swapped by moving handles, no copy. Run one OS thread per request; each pass takes stage A's lock,
+activates its slot, runs stage A's part, releases the lock, takes stage B's lock, runs stage B's part, releases. Two requests then overlap by themselves: while
+request 1 is in stage B, request 2 is in stage A. The prompt path already runs stages on two threads (`std::thread::scope` with `SendMut` in `step_batch_opt`,
+`use_two_halves`), so a stage on its own thread is known to work in this code base.
+
+## 4. What is per conversation and what is shared
+
+Per conversation (moves into `ConvState`, one per slot, per stage): `delta` (DeltaNet states, 36 layers x 48 heads x 128 x 128 f32 = about 108 MiB for the
+model), `attn` (the KV of the 12 full-attention layers, q8: about 13 KiB a token, about 310 MiB at `--ctx 24576`, plus the indexer rows and pooled blocks,
+which I have not sized), `ple_state`, `tokens`, `ple_tickets`, `reset_tokens`, `pictures` / `rope_tab` / `rope_on`, `replay` (the verify rollback's inputs),
+`kv_regions` and their lend bookkeeping, `tap_feat` / `feat_in` / `df_feat_ok`, the drafter's K/V ring and pending residual (`dflash`, `mtp`), `spec_bytes`.
+A second slot is therefore about 0.45 GiB at the default context (arithmetic from the config, not measured), 2 to 3% of the experts the pair holds resident.
+
+Shared per stage: the weights (`w`, `v`), the expert cache and RAM tier, the scratch buffers (`b`, `bb`, `mmq_y`, `rparts`, ...), the copy streams, the native
+DLLs. The scratch is safe to share because a stage runs one request's part at a time (its lock), provided nothing that leaves the part still points into it.
+
+## 5. Hazards to design for (found by reading the code, not yet tried)
+
+1. **The hop reads stage A's scratch after A's part returns.** `HopSrc` holds device pointers into `bb.r`; stage B pulls them later. With two requests, request
+   2's part would overwrite `bb.r` first. Fix: the sender copies its payload into a ring slot at the end of its part and the receiver reads the ring. Gemini's
+   uncommitted mapped ring (`hop_p2p_*`, four slots, `hop_pack_bf16` / `hop_unpack_bf16`) is this primitive; the plan needs it in **FP32 (exact)**, which costs
+   2x the bytes (about 40 KiB a token, a few us) and removes the BF16 rounding that changed 41 replies in STATUS 180. This is why that work is not wasted.
+2. **CUDA graphs bake in buffer addresses** (`graphs`, `batch_graphs`, `bb_sig`): the graph key must include the slot, or the state buffers must be reached by
+   indirection. Keying by slot doubles the graph count and the warm-up captures of the second slot.
+3. **The prompt path lends the unfilled KV tail** (`kv_regions`, `lend_kv`, `vmm_pool`) to a long prompt: with a second resident slot the lend must be
+   per-slot, or off for a slot while the other holds state.
+4. **Shared statics**: the PLE n-gram prefetch (`ple_prefetch_start` / `wait`) has one outstanding slot; it is started and joined inside stage A's part, so
+   the stage lock covers it. `CROSS_WAIT` (hop event mode) and `HOP_T` are process-wide: read-mostly, to be checked.
+5. **Expert cache contention.** Two requests route to different experts, so the resident set serves each less well and stage B streams more per round. The
+   84 MB a round above is the baseline to compare against (gate G3 reports misses and copy volume).
+6. **Fairness.** A long prompt of one request occupies both stages for seconds. Take the stage lock per sub-chunk, not per prompt, so the other request's
+   rounds interleave.
+7. **The engine.** `answer()` (`engine.rs`, about 730 lines) borrows one `&mut GpuSession` for a whole request and calls about 25 of its methods (`step_*`,
+   `snapshot*`, `restore*`, `reset`, `rollback`, `dflash_draft`, ...). It stays as it is if those methods move onto a per-request handle that selects the slot
+   and takes the stage locks. The prefix cache and conversation snapshots (`PrefixCache`, `Snapshot`) need a lock and a target slot; the drafters
+   (`SuffixDrafter`, `DraftPolicy`) are per request already.
+
+## 6. Phases and gates (each: an off switch, A-B-B-A on a fresh server, a STATUS entry, a commit of only that step's files)
+
+* **P0, prerequisites, no behaviour change** (small).
+  P0.1: the exact FP32 ring hop (hazard 1), off switch `SHADOWZERO_HOP_RING=0`. **G0:** single-request replies bit-identical (`--exact` pair 10 of 10, fast mode
+  `two_stage` 6 of 6), decode and prompt a tie or better.
+  P0.2: split the pair's small-pass path into `stage_a_part` / `stage_b_part` (the generic branch of `step_batch_opt` already has the shape) with
+  `step_batch` calling both. **G0b:** `two_stage.rs`, `pair_e2e_test.py`, bit-for-bit unchanged.
+* **P1, slots** (the largest step). `ConvState`, `slots`, `activate(slot)`, slot in the graph keys, `replay` and snapshot/restore per slot, drafter ring per slot.
+  `slots = 1` default. **G1:** every existing GPU test and the pair tests pass; single-request decode and prompt within noise (A-B-B-A); a unit test that runs two
+  conversations interleaved token by token on one thread and gets each one's logits bit-identical to running it alone. Stop here if the graph-by-slot cost or the
+  VMM lend turns out to need a redesign, and record it.
+* **P2, scheduler.** Stage locks, one thread per request, request-to-slot assignment and queueing in `run_cycle`, the locked prefix cache, per-sub-chunk fairness,
+  cancel and error paths, `--slots N` / `SHADOWZERO_SLOTS` (default 1 until G3). **G2:** two simultaneous requests return the same greedy replies as run
+  one after the other, over `varied36` and the 10-request conversation; a request that is cancelled or fails frees its slot; no deadlock under a 30-minute soak.
+* **P3, measure.** Two concurrent clients on `varied36` (three runs): aggregate tok/s, each request's tok/s and first-token latency, cache misses and copy
+  volume per round, RAM, VRAM. **G3: aggregate at least +30% with two requests, single request within noise;** below that, stop and record the loss. If it
+  passes, make `--slots 2` the default for `serve --gpus A,B` and add the off switch.
+* **P4, optional after G3.** Re-split the layers (more on A), a third slot (expected to add nothing), the orchestrator's parallel agents and the OpenCode
+  subagent traffic pointed at two slots.
+
+Effort (*estimate*): P0 a couple of days, P1 the better part of a week (graphs, replay, snapshots, drafter), P2 a few days, P3 a day or two.
+
+## 7. Not in this plan
+
+Speculative single-request pipelining ([PLAN_PAIR_HOP_2026-11-17.md](PLAN_PAIR_HOP_2026-11-17.md) item 3); the BF16 mapped hop as a default (it is a tie and
+inexact); two processes (the VRAM is full by design and there is no switch to cap a process's expert cache); a single-card machine (`slots` only matters on a
+pair, where the stages can overlap; on one card a second request only time-slices the GPU).
+
+## 8. Open questions
+
+* How much of the 6.6 ms "neither busy" is host launch latency that a second request fills for free, and how much is the dependency chain (sampling,
+  drafting, the hop sync) that stays per request?
+* Whether the WDDM scheduler overlaps two threads' launches to the same GPU as well as one thread's (the prompt pipeline says yes).
+* The indexer rows and pooled blocks of the attention layers were not sized; the 0.45 GiB per slot is the DeltaNet states plus the q8 K and V only.
+* Whether stage A's resident experts leave room for a second slot's KV on the 5060 Ti (it is at 13.8 of 15.9 GiB with one).
