@@ -352,6 +352,10 @@ pub const FILES: &[File] = &[
             e("topk_slices_blks", &[C, U, C, U, W, W]),
             e("topk_merge_blks", &[C, C, U, W]),
             e("df_top16_blks", &[C, U, C, W, W]),
+            e("hop_pack_bf16", &[C, U, C, U, W]),
+            e("hop_unpack_bf16", &[C, W, U, W, U, U, U]),
+            e("hop_pack_f32", &[C, U, C, U, W]),
+            e("hop_unpack_f32", &[C, W, U, W, U, U, U]),
         ],
     },
     // EXL3 trellis matvec kernels (bit rates 1..8, codebook mul1): single input, up to 8 inputs, and a table of matrices

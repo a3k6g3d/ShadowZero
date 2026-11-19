@@ -534,6 +534,16 @@ pub struct GpuSession<'c, 'm> {
     hop_down_stream: Stream<'c>,
     hop_compute_ev: Event<'c>,
     hop_down_done: [Event<'c>; 2],
+    hop_p2p_ev: [Event<'c>; 4],
+    hop_p2p_done_raw: [*mut std::ffi::c_void; 4],
+    hop_p2p_src: [u64; 4],
+    hop_p2p_slot: std::cell::Cell<usize>,
+    hop_p2p_init: bool,
+    /// the hop ring's element size in bytes: 0 off, 4 exact FP32 (`SHADOWZERO_HOP_RING=1`), 2 BF16 (`SHADOWZERO_HOP_BF16=1`: rounds the streams); set by `hop_p2p_ensure`
+    hop_ring_es: usize,
+    /// rows of a pass the ring carries (a bigger pass takes the pinned-buffer hop)
+    hop_ring_rows: usize,
+    in_scoped_pipe: bool,
     defer_peer: bool,
     hop_pulled: bool,
     spec_bytes: Option<SpecBytes>,
@@ -932,6 +942,9 @@ fn int8_decode() -> bool {
 /// Rows per copy through the hop's pinned buffer (a chunk is at most `HOP_CHUNK_ROWS` x `NFEAT` floats = 50 MiB of pinned memory, taken at the first hop).
 const HOP_CHUNK_ROWS: usize = 2048;
 
+/// Rows of a pass the exact hop ring carries (`SHADOWZERO_HOP_RING=1`): a token, a verify pass (`MAX_VERIFY` = 8), a small batch; a bigger pass takes the pinned-buffer hop.
+const HOP_RING_ROWS: usize = 32;
+
 /// `HOP_CHUNK_ROWS`, or `SHADOWZERO_HOP_CHUNK=N` rows (the tests make it small to run the chunked path on short passes).
 fn hop_chunk_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -949,11 +962,18 @@ pub(crate) struct HopSrc<'c> {
     feat_ptr: Option<u64>,
     feat_rows: usize,
     feat_w_bytes: usize,
+    p2p_slot: Option<(usize, usize, usize, usize)>,
 }
 
 struct HopPipe<'c> {
     bufs: [Option<crate::driver::PinnedHost>; 2],
     up_done: [Event<'c>; 2],
+    p2p_done: [Event<'c>; 4],
+    dst_map: [u64; 4],
+    p2p_slot_bytes: usize,
+    /// the ring (`SHADOWZERO_HOP_RING=1` / `SHADOWZERO_HOP_BF16=1`): four slots of `p2p_slot_bytes` in mapped pinned memory, made by `hop_p2p_ensure`, and the element size they carry
+    ring: Option<crate::driver::PinnedHost>,
+    ring_es: usize,
     up_stream: Stream<'c>,
     slot: usize,
 }
@@ -992,6 +1012,123 @@ impl<'c> HopPipe<'c> {
         let mut src_waited = false;
         let mut last_down_done: Option<*mut std::ffi::c_void> = None;
 
+        let w_b = src.feat_w_bytes.min(feat_dst_w_bytes);
+        let has_feat = own_feat_rows > 0 && src.feat_rows == own_feat_rows && w_b > 0 && src.feat_ptr.is_some() && feat_ptr.is_some();
+        let single_chunk = !timed
+            && src.runs.len() == 1
+            && src.runs[0].1 <= hop_chunk_rows()
+            && (!has_feat || src.feat_rows <= hop_chunk_rows())
+            && !std::env::var("SHADOWZERO_HOP_FUSED").is_ok_and(|v| v == "0");
+
+        if single_chunk {
+            let (j0, n, dev) = src.runs[0];
+            let r_bytes = n * row_b;
+            let f_bytes = if has_feat { src.feat_rows * src.feat_w_bytes } else { 0 };
+            let buf_ref = self.bufs[bi].as_ref().expect("hop_ensure first");
+            if r_bytes + f_bytes <= buf_ref.bytes {
+                let buf_p = buf_ref.p;
+                self.up_done[bi].synchronize().unwrap();
+                src.ctx.bind().unwrap();
+                unsafe {
+                    let r = (api.cuStreamWaitEvent)(src.down_stream, src.compute_ev, 0);
+                    assert_eq!(r, 0, "hop: cuStreamWaitEvent failed ({r})");
+                    let r = (api.cuMemcpyDtoHAsync)(buf_p, dev, r_bytes, src.down_stream);
+                    assert_eq!(r, 0, "hop: cuMemcpyDtoHAsync failed ({r})");
+                    if has_feat {
+                        let fp = src.feat_ptr.unwrap();
+                        let buf_f = (buf_p as *mut u8).add(r_bytes) as *mut std::ffi::c_void;
+                        let r = (api.cuMemcpyDtoHAsync)(buf_f, fp, f_bytes, src.down_stream);
+                        assert_eq!(r, 0, "hop: cuMemcpyDtoHAsync (feat) failed ({r})");
+                    }
+                    let down_ev = src.down_done[bi];
+                    let r = (api.cuEventRecord)(down_ev, src.down_stream);
+                    assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+                    if !use_up_stream {
+                        let r = (api.cuStreamWaitEvent)(std::ptr::null_mut(), down_ev, 0);
+                        assert_eq!(r, 0, "hop: cuStreamWaitEvent sender default failed ({r})");
+                    }
+                    let _ = (api.cuStreamQuery)(src.down_stream);
+
+                    let mode = CROSS_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut need_sync = src.ctx.device != dst_ctx.device && mode == 2;
+                    dst_ctx.bind().unwrap();
+                    if !need_sync {
+                        let wr = (api.cuStreamWaitEvent)(up_s, down_ev, 0);
+                        if wr == 0 {
+                            if src.ctx.device != dst_ctx.device && mode == 0 {
+                                CROSS_WAIT.store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        } else {
+                            CROSS_WAIT.store(2, std::sync::atomic::Ordering::Relaxed);
+                            need_sync = true;
+                        }
+                    }
+                    if need_sync {
+                        src.ctx.bind().unwrap();
+                        let r = (api.cuEventSynchronize)(down_ev);
+                        assert_eq!(r, 0, "hop: cuEventSynchronize failed ({r})");
+                        dst_ctx.bind().unwrap();
+                    }
+
+                    let mut a = 0;
+                    while a < n {
+                        let start = row_ptr(j0 + a);
+                        let mut e = a + 1;
+                        while e < n && row_ptr(j0 + e) == start + ((e - a) * row_b) as u64 {
+                            e += 1;
+                        }
+                        let r = (api.cuMemcpyHtoDAsync)(
+                            start,
+                            (buf_p as *const u8).add(a * row_b) as *const std::ffi::c_void,
+                            (e - a) * row_b,
+                            up_s,
+                        );
+                        assert_eq!(r, 0, "hop: cuMemcpyHtoDAsync failed ({r})");
+                        a = e;
+                    }
+                    if has_feat {
+                        let df_ptr = feat_ptr.unwrap();
+                        let dst_stride_b = crate::dflash::NFEAT * 4;
+                        let buf_f = (buf_p as *const u8).add(r_bytes) as *const std::ffi::c_void;
+                        if src.feat_rows == 1 || src.feat_w_bytes == dst_stride_b {
+                            let r = (api.cuMemcpyHtoDAsync)(df_ptr, buf_f, src.feat_rows * w_b, up_s);
+                            assert_eq!(r, 0, "hop: cuMemcpyHtoDAsync (feat) failed ({r})");
+                        } else {
+                            let c2d = CuMemcpy2d {
+                                src_x_in_bytes: 0,
+                                src_y: 0,
+                                src_memory_type: CU_MEMORYTYPE_HOST,
+                                src_host: buf_f,
+                                src_device: 0,
+                                src_array: std::ptr::null_mut(),
+                                src_pitch: src.feat_w_bytes,
+                                dst_x_in_bytes: 0,
+                                dst_y: 0,
+                                dst_memory_type: CU_MEMORYTYPE_DEVICE,
+                                dst_host: std::ptr::null_mut(),
+                                dst_device: df_ptr,
+                                dst_array: std::ptr::null_mut(),
+                                dst_pitch: dst_stride_b,
+                                width_in_bytes: w_b,
+                                height: src.feat_rows,
+                            };
+                            let r = (api.cuMemcpy2DAsync)(&c2d, up_s);
+                            assert_eq!(r, 0, "hop: cuMemcpy2DAsync (feat) failed ({r})");
+                        }
+                    }
+                    let r = (api.cuEventRecord)(self.up_done[bi].raw(), up_s);
+                    assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+                }
+                if pingpong {
+                    bi ^= 1;
+                }
+                self.slot = bi;
+                // what the chunked path below answers: with a feature buffer on each side the rows must have matched (`has_feat`); with none (a first stage below the first tap, so
+                // the second captures every row itself) the drafter's rows are fine as long as the second stage has some to capture
+                return if src.feat_ptr.is_some() && feat_ptr.is_some() { has_feat } else { own_feat_rows > 0 };
+            }
+        }
+
         // Helper: async DtoH on src's copy stream (waiting on Stage 0's compute event once), then wait-or-sync cleanly before HtoD on dst's stream.
         let mut xfer_down = |slot_idx: usize, dev: u64, bytes: usize| -> *mut std::ffi::c_void {
             self.up_done[slot_idx].synchronize().unwrap();
@@ -1008,6 +1145,7 @@ impl<'c> HopPipe<'c> {
             let down_ev = src.down_done[slot_idx];
             let r = unsafe { (api.cuEventRecord)(down_ev, src.down_stream) };
             assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+            let _ = unsafe { (api.cuStreamQuery)(src.down_stream) };
             if timed {
                 let r = unsafe { (api.cuEventSynchronize)(down_ev) };
                 assert_eq!(r, 0, "hop: cuEventSynchronize failed ({r})");
@@ -3092,6 +3230,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             hop_down_stream: ctx.stream().map_err(e)?,
             hop_compute_ev: ctx.event().map_err(e)?,
             hop_down_done: [ctx.event().map_err(e)?, ctx.event().map_err(e)?],
+            hop_p2p_ev: [ctx.event().map_err(e)?, ctx.event().map_err(e)?, ctx.event().map_err(e)?, ctx.event().map_err(e)?],
+            hop_p2p_done_raw: [std::ptr::null_mut(); 4],
+            hop_p2p_src: [0; 4],
+            hop_p2p_slot: std::cell::Cell::new(0),
+            hop_p2p_init: false,
+            hop_ring_es: 0,
+            hop_ring_rows: 0,
+            in_scoped_pipe: false,
             defer_peer: false,
             hop_pulled: false,
             spec_bytes: std::env::var("SHADOWZERO_SPEC_BYTES").is_ok_and(|v| v == "1").then(SpecBytes::default),
@@ -3997,8 +4143,182 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.peer.as_deref()
     }
 
+    /// Whether a pass of `m` tokens through this pair runs as two parts (`pair_step` / `pair_batch`) rather than the first stage calling the second inside its own `step_opt` /
+    /// `batch` (P0.2 of docs/PLAN_PAIR_PIPELINING_2026-11-19.md; `SHADOWZERO_PAIR_SPLIT=0`: the nested calls, as before).  The parts are the same work in the same order, so
+    /// the logits do not change; what changes is that the second stage's part is a call on the second stage alone (`stage_b_*`), which a scheduler can run on its own thread.
+    /// Not in the tracing / profiling / one-layer-stop modes (their hooks sit in the nested path), nor with the pipelined verify pass or the hop timer.
+    fn pair_split_ok(&mut self, m: usize) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| !std::env::var("SHADOWZERO_PAIR_SPLIT").is_ok_and(|v| v == "0")) {
+            return false;
+        }
+        if self.peer.is_none() || self.layers.0 != 0 || !hop_pinned() || hop_time() {
+            return false;
+        }
+        if self.stop_after.is_some() || self.trace.is_some() || self.prof.is_some() || (m > 1 && self.pipeline_ok(m)) {
+            return false;
+        }
+        self.peer.as_mut().is_some_and(|p| p.hop_ensure())
+    }
+
+    /// A pair's one-token pass: stage A's part (`step_opt` with the hand-over deferred), then stage B's.
+    fn pair_step(&mut self, token: u32, with_logits: bool) -> Vec<f32> {
+        self.defer_peer = true;
+        let _ = self.step_opt(token, with_logits);
+        self.defer_peer = false;
+        let src = self.hop_src.take().expect("stage A queued a hop_src");
+        let out = self.peer.as_mut().unwrap().stage_b_step(src, token, with_logits);
+        self.stage_at.set(0);
+        out
+    }
+
+    /// A pair's pass of several tokens: stage A's part (`batch` with the hand-over deferred), then stage B's.
+    fn pair_batch(&mut self, toks: &[u32], with_logits: bool) -> Vec<Vec<f32>> {
+        self.defer_peer = true;
+        let _ = self.batch(toks, with_logits);
+        self.defer_peer = false;
+        let src = self.hop_src.take().expect("stage A queued a hop_src");
+        let logits_last = self.logits_last;
+        let out = self.peer.as_mut().unwrap().stage_b_batch(src, toks, with_logits, logits_last);
+        self.stage_at.set(0);
+        out
+    }
+
+    /// The second stage's part of a one-token pass: the first stage's hand-over, then this stage's layers and the logits.
+    pub(crate) fn stage_b_step(&mut self, src: HopSrc<'c>, token: u32, with_logits: bool) -> Vec<f32> {
+        self.hop_src = Some(src);
+        self.step_opt(token, with_logits)
+    }
+
+    /// The second stage's part of a pass of several tokens (`logits_last`: the first stage's setting, only the last row's logits).
+    pub(crate) fn stage_b_batch(&mut self, src: HopSrc<'c>, toks: &[u32], with_logits: bool, logits_last: bool) -> Vec<Vec<f32>> {
+        self.hop_src = Some(src);
+        self.logits_last = logits_last;
+        let out = self.batch(toks, with_logits);
+        self.logits_last = false;
+        out
+    }
+
+    fn hop_p2p_ensure(&mut self) {
+        if self.hop_p2p_init {
+            return;
+        }
+        // `SHADOWZERO_HOP_RING=1`: the hop of a small pass (a token, a verify pass: up to `HOP_RING_ROWS` rows) goes through a ring of four mapped pinned slots as the exact FP32 it is,
+        // so the first stage's scratch is free again as soon as its part of the pass is queued (the receiver reads the ring, not the scratch).  `SHADOWZERO_HOP_BF16=1`: the same
+        // ring for passes up to a chunk, rounded to BF16 (inexact, off under `--exact`).
+        let es = if std::env::var("SHADOWZERO_HOP_RING").is_ok_and(|v| v == "1") {
+            4
+        } else if std::env::var("SHADOWZERO_HOP_BF16").is_ok_and(|v| v == "1") {
+            2
+        } else {
+            0
+        };
+        if !hop_pinned() || es == 0 {
+            self.hop_p2p_init = true;
+            return;
+        }
+        let src_ctx = self.ctx;
+        let ch = self.m.cfg.hidden * self.m.cfg.streams;
+        let rows = if es == 4 { HOP_RING_ROWS } else { hop_chunk_rows() };
+        // no second stage yet (a warm-up pass before `attach_peer`): ask again at the next pass, do not give up for good
+        let Some(p) = self.peer.as_mut() else { return };
+        self.hop_p2p_init = true;
+        if !p.hop_ensure() {
+            src_ctx.bind().unwrap();
+            return;
+        }
+        let dst_ctx = p.ctx;
+        let feat_w = Self::taps_below(p.layers.0) * crate::dflash::HIDDEN;
+        // a slot: the residual streams of `rows` rows, then (at most) as many rows of the drafter's features
+        let slot_b = (rows * (ch + feat_w) * es).next_multiple_of(4096);
+        let ring = match crate::driver::PinnedHost::new(dst_ctx, 4 * slot_b) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("hop ring: {err}: the stages hand over through the pinned-buffer hop");
+                src_ctx.bind().unwrap();
+                return;
+            }
+        };
+        let (mut s, mut d) = ([0u64; 4], [0u64; 4]);
+        let mut mapped = true;
+        for i in 0..4 {
+            match (ring.dev_ptr_at(src_ctx, i * slot_b), ring.dev_ptr_at(dst_ctx, i * slot_b)) {
+                (Some(a), Some(b)) => {
+                    s[i] = a;
+                    d[i] = b;
+                }
+                _ => mapped = false,
+            }
+        }
+        if mapped {
+            let hop = p.hop.as_mut().unwrap();
+            self.hop_p2p_src = s;
+            hop.dst_map = d;
+            for i in 0..4 {
+                self.hop_p2p_done_raw[i] = hop.p2p_done[i].raw();
+            }
+            hop.p2p_slot_bytes = slot_b;
+            hop.ring = Some(ring);
+            hop.ring_es = es;
+            self.hop_ring_es = es;
+            self.hop_ring_rows = rows;
+            eprintln!("hop ring: {} through 4 mapped slots of {} KiB, passes up to {rows} rows", if es == 4 { "exact FP32" } else { "BF16 (rounded)" }, slot_b >> 10);
+        } else {
+            eprintln!("hop ring: the ring cannot be mapped into both cards: the stages hand over through the pinned-buffer hop");
+        }
+        src_ctx.bind().unwrap();
+    }
+
     fn hop_src_make(&self, runs: Vec<(usize, usize, u64)>, feat_rows: usize) -> HopSrc<'c> {
+        let use_p2p = self.hop_ring_es != 0
+            && (self.hop_ring_es == 4 || self.tensor_prompt)
+            && !self.in_scoped_pipe
+            && self.hop_p2p_src[0] != 0
+            && runs.len() == 1
+            && runs[0].0 == 0
+            && runs[0].1 <= self.hop_ring_rows
+            && feat_rows <= self.hop_ring_rows
+            && !std::env::var("SHADOWZERO_HOP_P2P").is_ok_and(|v| v == "0");
+        if use_p2p {
+            let seq = self.hop_p2p_slot.get();
+            self.hop_p2p_slot.set(seq.wrapping_add(1));
+            let slot = seq & 3;
+            if seq >= 4 {
+                let done_ev = self.hop_p2p_done_raw[slot];
+                if !done_ev.is_null() {
+                    let _ = unsafe { (self.ctx.api.cuStreamWaitEvent)(std::ptr::null_mut(), done_ev, 0) };
+                }
+            }
+            let r_rows = runs[0].1;
+            let r_ptr = runs[0].2;
+            let ch = self.m.cfg.hidden * self.m.cfg.streams;
+            let r_elems = (r_rows * ch) as u32;
+            let feat_w = self.tap_feat_width();
+            let (f_ptr, f_elems, packed_feat_rows) = match self.tap_feat.as_ref() {
+                Some(b) if feat_rows > 0 && feat_w > 0 => (b.ptr, (feat_rows * feat_w) as u32, feat_rows),
+                _ => (r_ptr, 0u32, 0usize),
+            };
+            let (pack, per) = if self.hop_ring_es == 4 { ("hop_pack_f32", 4) } else { ("hop_pack_bf16", 8) };
+            let blks = (r_elems + f_elems).div_ceil(256 * per);
+            self.k(pack, blks, 256, &[
+                Arg::Ptr(r_ptr), Arg::U32(r_elems), Arg::Ptr(f_ptr), Arg::U32(f_elems), Arg::Ptr(self.hop_p2p_src[slot]),
+            ]);
+            self.hop_p2p_ev[slot].record(None).unwrap();
+            let _ = unsafe { (self.ctx.api.cuStreamQuery)(std::ptr::null_mut()) };
+            return HopSrc {
+                ctx: self.ctx,
+                down_stream: self.hop_down_stream.raw(),
+                compute_ev: self.hop_p2p_ev[slot].raw(),
+                down_done: [self.hop_down_done[0].raw(), self.hop_down_done[1].raw()],
+                runs,
+                feat_ptr: self.tap_feat.as_ref().map(|b| b.ptr),
+                feat_rows,
+                feat_w_bytes: feat_w * 4,
+                p2p_slot: Some((slot, r_rows, packed_feat_rows, feat_w)),
+            };
+        }
         self.hop_compute_ev.record(None).unwrap();
+        let _ = unsafe { (self.ctx.api.cuStreamQuery)(std::ptr::null_mut()) };
         HopSrc {
             ctx: self.ctx,
             down_stream: self.hop_down_stream.raw(),
@@ -4008,6 +4328,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             feat_ptr: self.tap_feat.as_ref().map(|b| b.ptr),
             feat_rows,
             feat_w_bytes: self.tap_feat_width() * 4,
+            p2p_slot: None,
         }
     }
 
@@ -4016,7 +4337,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if self.hop.is_none() {
             let row_b = self.m.cfg.hidden * self.m.cfg.streams * 4;
             let feat_b = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN * 4;
-            let bytes = HOP_CHUNK_ROWS * row_b.max(feat_b);
+            let bytes = HOP_CHUNK_ROWS * row_b.max(feat_b) + crate::dflash::DF_ROWS * feat_b.max(row_b);
             let b0 = match crate::driver::PinnedHost::new(self.ctx, bytes) {
                 Ok(buf) => buf,
                 Err(err) => {
@@ -4029,14 +4350,32 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             } else {
                 None
             };
-            let (e0, e1, s) = match (self.ctx.event(), self.ctx.event(), self.ctx.stream()) {
-                (Ok(e0), Ok(e1), Ok(s)) => (e0, e1, s),
-                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
-                    eprintln!("hop: {err}: the stages hand over through host vectors");
+            let (e0, e1, pe0, pe1, pe2, pe3, s) = match (
+                self.ctx.event(),
+                self.ctx.event(),
+                self.ctx.event(),
+                self.ctx.event(),
+                self.ctx.event(),
+                self.ctx.event(),
+                self.ctx.stream(),
+            ) {
+                (Ok(e0), Ok(e1), Ok(pe0), Ok(pe1), Ok(pe2), Ok(pe3), Ok(s)) => (e0, e1, pe0, pe1, pe2, pe3, s),
+                _ => {
+                    eprintln!("hop: event/stream init failed: the stages hand over through host vectors");
                     return false;
                 }
             };
-            self.hop = Some(HopPipe { bufs: [Some(b0), b1], up_done: [e0, e1], up_stream: s, slot: 0 });
+            self.hop = Some(HopPipe {
+                bufs: [Some(b0), b1],
+                up_done: [e0, e1],
+                p2p_done: [pe0, pe1, pe2, pe3],
+                dst_map: [0; 4],
+                p2p_slot_bytes: 0,
+                ring: None,
+                ring_es: 0,
+                up_stream: s,
+                slot: 0,
+            });
         }
         true
     }
@@ -4049,11 +4388,71 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     }
 
     fn hop_pull_on(&mut self, src: &HopSrc<'c>, row_ptr: &dyn Fn(usize) -> u64, own_feat_rows: usize, use_up_stream: bool) -> bool {
+        let row_b = self.m.cfg.hidden * self.m.cfg.streams * 4;
+        if let Some((slot, r_rows, src_feat_rows, src_feat_w)) = src.p2p_slot {
+            let contig = r_rows <= 1 || (0..r_rows).all(|j| row_ptr(j) == row_ptr(0) + (j * row_b) as u64);
+            let dst_dptr = self.hop.as_ref().map_or(0, |h| h.dst_map[slot]);
+            if contig && dst_dptr != 0 {
+                let timed = hop_time();
+                let t0 = timed.then(std::time::Instant::now);
+                self.ctx.bind().unwrap();
+                let up_s_raw = if use_up_stream {
+                    self.hop.as_ref().unwrap().up_stream.raw()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let wr = unsafe { (self.ctx.api.cuStreamWaitEvent)(up_s_raw, src.compute_ev, 0) };
+                if wr != 0 {
+                    src.ctx.bind().unwrap();
+                    let r = unsafe { (src.ctx.api.cuEventSynchronize)(src.compute_ev) };
+                    assert_eq!(r, 0, "hop_p2p: cuEventSynchronize failed ({r})");
+                    self.ctx.bind().unwrap();
+                }
+                let r_elems = (r_rows * self.m.cfg.hidden * self.m.cfg.streams) as u32;
+                let feat_dst_w = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN;
+                // the answer of the chunked path: with a feature buffer on each side the rows must match to be taken; with none (a first stage below the first tap: the second
+                // captures every row itself) the drafter's rows are fine as long as there are some
+                let both = src.feat_ptr.is_some() && self.dflash.is_some();
+                let copy_feats = both && own_feat_rows > 0 && src_feat_rows == own_feat_rows && src_feat_w > 0 && feat_dst_w >= src_feat_w;
+                let feats_ok = if both { copy_feats } else { own_feat_rows > 0 };
+                let (f_dst_ptr, f_elems) = if copy_feats {
+                    (self.dflash.as_ref().unwrap().bufs.feat.ptr, (src_feat_rows * src_feat_w) as u32)
+                } else {
+                    (row_ptr(0), 0u32)
+                };
+                let (unpack, per) = if self.hop.as_ref().unwrap().ring_es == 4 { ("hop_unpack_f32", 4) } else { ("hop_unpack_bf16", 8) };
+                let blks = (r_elems + f_elems).div_ceil(256 * per);
+                let up_s_opt = if use_up_stream {
+                    Some(&self.hop.as_ref().unwrap().up_stream)
+                } else {
+                    None
+                };
+                unsafe {
+                    self.fw.launch(unpack, (blks, 1, 1), (256, 1, 1), 0, up_s_opt, &[
+                        Arg::Ptr(dst_dptr), Arg::Ptr(row_ptr(0)), Arg::U32(r_elems),
+                        Arg::Ptr(f_dst_ptr), Arg::U32(f_elems),
+                        Arg::U32(src_feat_w.max(1) as u32), Arg::U32(crate::dflash::NFEAT as u32),
+                    ]).unwrap_or_else(|e| panic!("{unpack}: {e}"));
+                }
+                let hop = self.hop.as_mut().unwrap();
+                let r = unsafe { (self.ctx.api.cuEventRecord)(hop.p2p_done[slot].raw(), up_s_raw) };
+                assert_eq!(r, 0, "hop_p2p: cuEventRecord(p2p_done) failed ({r})");
+                if use_up_stream {
+                    let bi = slot & 1;
+                    let r = unsafe { (self.ctx.api.cuEventRecord)(hop.up_done[bi].raw(), up_s_raw) };
+                    assert_eq!(r, 0, "hop_p2p: cuEventRecord(up_done) failed ({r})");
+                }
+                if let Some(t0) = t0 {
+                    hop_add(5, t0.elapsed().as_nanos() as u64);
+                    hop_report();
+                }
+                return feats_ok;
+            }
+        }
         let feat_ptr = self.dflash.as_ref().map(|d| d.bufs.feat.ptr);
         let feat_dst_w_bytes = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN * 4;
         let dst_ctx = self.ctx;
         let hop = self.hop.as_mut().expect("hop_ensure first");
-        let row_b = self.m.cfg.hidden * self.m.cfg.streams * 4;
         hop.pull(dst_ctx, row_b, feat_ptr, feat_dst_w_bytes, src, row_ptr, own_feat_rows, use_up_stream)
     }
 
@@ -4062,6 +4461,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     }
 
     pub fn step_opt(&mut self, token: u32, with_logits: bool) -> Vec<f32> {
+        if !self.defer_peer && self.pair_split_ok(1) {
+            return self.pair_step(token, with_logits);
+        }
         assert!(self.tokens.len() < self.cap, "this session was made for {} positions", self.cap);
         self.tokens.push(token);
         self.routing.tokens += 1;
@@ -4163,7 +4565,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if hi < c.n_layer {
             // not the last stage: the streams go to the next one (and the drafter's features of the taps in this stage's layers)
             if hop_pinned() {
+                self.hop_p2p_ensure();
                 let src = self.hop_src_make(vec![(0, 1, self.b.r.ptr)], 1);
+                if self.defer_peer {
+                    // stage A's part of a pair's pass (`pair_step`): the hand-over stays here for the second stage's part
+                    self.hop_src = Some(src);
+                    return vec![];
+                }
                 if let Some(p) = self.peer.as_mut().and_then(|p| if p.hop_ensure() { Some(p) } else { None }) {
                     if hop_time() {
                         hop_rows(1);
@@ -6409,6 +6817,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     peer.df_feat_ok = false;
                     let row_b = ch * 4;
                     let mut last_feat_ok = false;
+                    self.in_scoped_pipe = true;
                     std::thread::scope(|sc| {
                         let p_wrap = SendMut(&mut peer);
                         let h1 = sc.spawn(move || {
@@ -6440,6 +6849,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         }
                         h1.join().unwrap();
                     });
+                    self.in_scoped_pipe = false;
                     self.defer_peer = false;
                     self.df_feat_ok = true;
                     hop.sync_up();
@@ -6485,6 +6895,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     peer.df_feat_ok = false;
                     let row_b = ch * 4;
                     let mut last_feat_ok = false;
+                    self.in_scoped_pipe = true;
                     std::thread::scope(|sc| {
                         let p_wrap = SendMut(&mut peer);
                         let h1 = sc.spawn(move || {
@@ -6515,6 +6926,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         }
                         h1.join().unwrap();
                     });
+                    self.in_scoped_pipe = false;
                     self.defer_peer = false;
                     self.df_feat_ok = true;
                     hop.sync_up();
@@ -6597,6 +7009,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     }
 
     fn batch(&mut self, toks: &[u32], with_logits: bool) -> Vec<Vec<f32>> {
+        if !self.defer_peer && self.pair_split_ok(toks.len()) {
+            return self.pair_batch(toks, with_logits);
+        }
         self.ram_pressure_poll();
         #[cfg(windows)]
         {
@@ -6943,6 +7358,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.sub_last = true;
         self.sub_first = true;
         if hi < c.n_layer {
+            if hop_pinned() {
+                self.hop_p2p_ensure();
+            }
             // not the last stage: every token's residual streams go to the next one
             let rp = |j: usize| -> u64 {
                 if sub_mode { self.rparts[(j + pad) / self.rows].ptr + (((j + pad) % self.rows) * ch * 4) as u64 } else { self.bb.r.ptr + (j * ch * 4) as u64 }

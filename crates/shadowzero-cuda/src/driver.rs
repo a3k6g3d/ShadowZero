@@ -540,12 +540,26 @@ impl PinnedHost {
     pub fn new(ctx: &Context, bytes: usize) -> Result<PinnedHost, String> {
         ctx.bind().map_err(|e| e.to_string())?;
         let mut p: *mut c_void = std::ptr::null_mut();
-        // SAFETY: an out-pointer; flags 1 = portable.
-        let r = unsafe { (ctx.api.cuMemHostAlloc)(&mut p, bytes, 1) };
+        // SAFETY: an out-pointer; flags 3 = CU_MEMHOSTALLOC_PORTABLE (1) | CU_MEMHOSTALLOC_DEVICEMAP (2) so any GPU can map `p` via `cuMemHostGetDevicePointer`.
+        let mut r = unsafe { (ctx.api.cuMemHostAlloc)(&mut p, bytes, 3) };
+        if r != 0 {
+            r = unsafe { (ctx.api.cuMemHostAlloc)(&mut p, bytes, 1) };
+        }
         if r != 0 {
             return Err(format!("cuMemHostAlloc of {} MiB failed ({r})", bytes >> 20));
         }
         Ok(PinnedHost { api: ctx.api, p, bytes })
+    }
+
+    /// The mapped device pointer (`CU_MEMHOSTALLOC_DEVICEMAP`) for `p` in `ctx`, at byte offset `off_bytes`.
+    pub fn dev_ptr_at(&self, ctx: &Context, off_bytes: usize) -> Option<CuDevicePtr> {
+        if off_bytes >= self.bytes {
+            return None;
+        }
+        ctx.bind().ok()?;
+        let mut d: CuDevicePtr = 0;
+        let r = unsafe { (self.api.cuMemHostGetDevicePointer)(&mut d, self.p, 0) };
+        (r == 0 && d != 0).then_some(d + off_bytes as u64)
     }
 }
 

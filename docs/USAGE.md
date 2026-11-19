@@ -141,6 +141,11 @@ Defaults are right for normal use; these are for measurement and diagnosis.
 | `SHADOWZERO_HOP=0` | the hand-off between two stages (`--gpus A,B`) through host vectors and a copy a row, as before STATUS 104 (default: one copy of a chunk through a pinned buffer) |
 | `SHADOWZERO_HOP_TIME=1` | per hop, by pass size: the wait for the sending stage's GPU, the copy down, the upload queued (a line every 10 hops) |
 | `SHADOWZERO_HOP_CHUNK=N` | rows per copy through the hop's pinned buffer (default and maximum 1,024; the tests use small ones) |
+| `SHADOWZERO_HOP_RING=1` | the hand-off of a small pass (up to 32 rows: a token, a verify pass) between two stages through a ring of four mapped pinned slots as exact FP32 (STATUS 181): the first stage's scratch is free as soon as its part is queued, replies are bit for bit those of the pinned-buffer hop; a tie (default off until a second request needs it, `docs/PLAN_PAIR_PIPELINING_2026-11-19.md`) |
+| `SHADOWZERO_HOP_BF16=1` | the same ring for passes up to a chunk, rounded to BF16: inexact, off under `--exact`, opt-in (a hop of one row is 2x faster in isolation, STATUS 180; end to end unmeasured apart from STATUS 181's +1.9% with different replies) |
+| `SHADOWZERO_HOP_P2P=0` | with either ring on, use the pinned-buffer hop anyway |
+| `SHADOWZERO_HOP_FUSED=0` | a one-chunk hop (a token, a verify pass) as one fused copy sequence is the default; `=0` the chunked path |
+| `SHADOWZERO_PAIR_SPLIT=0` | a pair's token or verify pass as the first stage calling the second inside its own call (default: two calls, stage A's part then stage B's, the same work and the same replies; STATUS 181) |
 | `SHADOWZERO_DF_DUMP=DIR` | write the drafter's features and tokens (`feats.bin`) for training and the reference check; `SHADOWZERO_DF_DUMP_DRAFTS=1` also each draft |
 | `SHADOWZERO_RECORD_ROUTING=FILE` | `serve` rewrites a routing profile of everything it has read after each answer |
 | `SHADOWZERO_NO_PREFIX=1` | no shared-prefix snapshots (every new conversation reads its whole prompt) |

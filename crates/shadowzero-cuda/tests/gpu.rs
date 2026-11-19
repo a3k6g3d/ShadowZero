@@ -197,3 +197,264 @@ fn route_plan_res_small_o1_equals_reference() {
     }
     let _ = (std::fs::remove_dir_all(&dir_new), std::fs::remove_dir_all(&dir_ref));
 }
+
+#[test]
+fn hop_p2p_mapped_bf16_roundtrip_and_speedup() {
+    let Ok(ctx0) = Context::new(0) else { return eprintln!("SKIPPED: no GPU 0") };
+    let Ok(ctx1) = Context::new(1) else { return eprintln!("SKIPPED: single GPU machine") };
+    let f = file("forward.cu").unwrap();
+    let prog1 = Program::load(&ctx1, f).expect("compile forward.cu on GPU 1");
+    let prog0 = Program::load(&ctx0, f).expect("compile forward.cu on GPU 0");
+
+    let ch = 10_240usize; // 4 streams * 2560
+    let feat_w = 2_560usize;
+    let feat_stride = 12_800usize; // 5 taps * 2560
+    let max_m = 2048usize;
+    let max_feat_m = 8usize;
+
+    let pin_bytes = max_m * ch * 4 + max_feat_m * feat_w * 4;
+    let pin0 = shadowzero_cuda::driver::PinnedHost::new(&ctx0, pin_bytes).expect("PinnedHost 0");
+    let pin1 = shadowzero_cuda::driver::PinnedHost::new(&ctx0, pin_bytes).expect("PinnedHost 1");
+    let map_src = pin0.dev_ptr_at(&ctx1, 0).expect("cuMemHostGetDevicePointer on GPU 1");
+    let map_dst = pin0.dev_ptr_at(&ctx0, 0).expect("cuMemHostGetDevicePointer on GPU 0");
+    eprintln!("Mapped pinned host buffer ({:.1} MiB): GPU 1 ({}) dev_ptr=0x{map_src:x}, GPU 0 ({}) dev_ptr=0x{map_dst:x}",
+              pin_bytes as f64 / (1024.0 * 1024.0), ctx1.name, ctx0.name);
+
+    let r_src = ctx1.alloc(max_m * ch * 4).unwrap();
+    let f_src = ctx1.alloc(max_feat_m * feat_w * 4).unwrap();
+    let mut r_dst = ctx0.alloc(max_m * ch * 4).unwrap();
+    let mut f_dst = ctx0.alloc(max_feat_m * feat_stride * 4).unwrap();
+
+    // Upload known pattern to GPU 1
+    let m_test = 8usize;
+    let r_host: Vec<f32> = (0..m_test * ch).map(|i| ((i % 1021) as f32 - 500.0) * 0.125).collect();
+    let f_host: Vec<f32> = (0..m_test * feat_w).map(|i| ((i % 509) as f32 - 250.0) * 0.25).collect();
+    let to_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    ctx1.alloc(1).unwrap();
+    ctx1.bind().unwrap();
+    unsafe {
+        (ctx1.api.cuMemcpyHtoD)(r_src.ptr, to_bytes(&r_host).as_ptr() as *const _, m_test * ch * 4);
+        (ctx1.api.cuMemcpyHtoD)(f_src.ptr, to_bytes(&f_host).as_ptr() as *const _, m_test * feat_w * 4);
+    }
+    r_dst.zero().unwrap();
+    f_dst.zero().unwrap();
+
+    let ev1 = ctx1.event().unwrap();
+    let r_elems = (m_test * ch) as u32;
+    let f_elems = (m_test * feat_w) as u32;
+    let blocks = (r_elems + f_elems).div_ceil(256 * 8);
+
+    unsafe {
+        prog1.launch("hop_pack_bf16", (blocks, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(r_src.ptr), Arg::U32(r_elems), Arg::Ptr(f_src.ptr), Arg::U32(f_elems), Arg::Ptr(map_src),
+        ]).unwrap();
+    }
+    ev1.record(None).unwrap();
+    unsafe { (ctx1.api.cuStreamQuery)(std::ptr::null_mut()); }
+
+    ctx0.bind().unwrap();
+    unsafe {
+        assert_eq!((ctx0.api.cuStreamWaitEvent)(std::ptr::null_mut(), ev1.raw(), 0), 0);
+        prog0.launch("hop_unpack_bf16", (blocks, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(map_dst), Arg::Ptr(r_dst.ptr), Arg::U32(r_elems),
+            Arg::Ptr(f_dst.ptr), Arg::U32(f_elems), Arg::U32(feat_w as u32), Arg::U32(feat_stride as u32),
+        ]).unwrap();
+    }
+    ctx0.synchronize().unwrap();
+
+    let mut r_out_b = vec![0u8; m_test * ch * 4];
+    let mut f_out_b = vec![0u8; m_test * feat_stride * 4];
+    r_dst.download(&mut r_out_b).unwrap();
+    f_dst.download(&mut f_out_b).unwrap();
+    for i in 0..(m_test * ch) {
+        let got = f32::from_le_bytes(r_out_b[4 * i..4 * i + 4].try_into().unwrap());
+        let exp_bf16 = f32::from_bits((r_host[i].to_bits().wrapping_add(0x7fff + ((r_host[i].to_bits() >> 16) & 1))) & 0xffff_0000);
+        assert_eq!(got, exp_bf16, "r_out mismatch at {i}");
+    }
+    for row in 0..m_test {
+        for col in 0..feat_w {
+            let i = row * feat_stride + col;
+            let got = f32::from_le_bytes(f_out_b[4 * i..4 * i + 4].try_into().unwrap());
+            let src_v = f_host[row * feat_w + col];
+            let exp_bf16 = f32::from_bits((src_v.to_bits().wrapping_add(0x7fff + ((src_v.to_bits() >> 16) & 1))) & 0xffff_0000);
+            assert_eq!(got, exp_bf16, "f_out mismatch at ({row}, {col})");
+        }
+    }
+
+    // Benchmark across m = 1, 4, 8, 64, 512, 2048
+    let down_s = ctx1.stream().unwrap();
+    let down_ev0 = ctx1.event().unwrap();
+    let down_ev1 = ctx1.event().unwrap();
+    let up_ev0 = ctx0.event().unwrap();
+    let up_ev1 = ctx0.event().unwrap();
+    let slot_stride_bytes = 256 * 1024; // 256 KiB per ring slot for m <= 8
+
+    for &m in &[1usize, 4, 8, 64, 512, 2048] {
+        let fm = m.min(max_feat_m);
+        let re = (m * ch) as u32;
+        let fe = (fm * feat_w) as u32;
+        let blks = (re + fe).div_ceil(256 * 8);
+        let iters = if m <= 64 { 64 } else { 16 };
+
+        // 1. Legacy 2-part FP32 DMA hop
+        let mut leg_us = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            ctx0.synchronize().unwrap();
+            ctx1.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            ctx1.bind().unwrap();
+            ev1.record(None).unwrap();
+            up_ev0.synchronize().unwrap();
+            ctx1.bind().unwrap();
+            unsafe {
+                (ctx1.api.cuStreamWaitEvent)(down_s.raw(), ev1.raw(), 0);
+                (ctx1.api.cuMemcpyDtoHAsync)(pin0.p, r_src.ptr, m * ch * 4, down_s.raw());
+                (ctx1.api.cuEventRecord)(down_ev0.raw(), down_s.raw());
+            }
+            ctx0.bind().unwrap();
+            unsafe {
+                (ctx0.api.cuStreamWaitEvent)(std::ptr::null_mut(), down_ev0.raw(), 0);
+                (ctx0.api.cuMemcpyHtoDAsync)(r_dst.ptr, pin0.p, m * ch * 4, std::ptr::null_mut());
+                (ctx0.api.cuEventRecord)(up_ev0.raw(), std::ptr::null_mut());
+            }
+            up_ev1.synchronize().unwrap();
+            ctx1.bind().unwrap();
+            unsafe {
+                (ctx1.api.cuMemcpyDtoHAsync)(pin1.p, f_src.ptr, fm * feat_w * 4, down_s.raw());
+                (ctx1.api.cuEventRecord)(down_ev1.raw(), down_s.raw());
+            }
+            ctx0.bind().unwrap();
+            unsafe {
+                (ctx0.api.cuStreamWaitEvent)(std::ptr::null_mut(), down_ev1.raw(), 0);
+                let c2d = shadowzero_cuda::driver::CuMemcpy2d {
+                    src_x_in_bytes: 0, src_y: 0, src_memory_type: shadowzero_cuda::driver::CU_MEMORYTYPE_HOST,
+                    src_host: pin1.p, src_device: 0, src_array: std::ptr::null_mut(), src_pitch: feat_w * 4,
+                    dst_x_in_bytes: 0, dst_y: 0, dst_memory_type: shadowzero_cuda::driver::CU_MEMORYTYPE_DEVICE,
+                    dst_host: std::ptr::null_mut(), dst_device: f_dst.ptr, dst_array: std::ptr::null_mut(),
+                    dst_pitch: feat_stride * 4, width_in_bytes: feat_w * 4, height: fm,
+                };
+                (ctx0.api.cuMemcpy2DAsync)(&c2d, std::ptr::null_mut());
+                (ctx0.api.cuEventRecord)(up_ev1.raw(), std::ptr::null_mut());
+            }
+            ctx1.bind().unwrap();
+            unsafe { (ctx1.api.cuStreamWaitEvent)(std::ptr::null_mut(), down_ev1.raw(), 0); }
+            ctx0.synchronize().unwrap();
+            leg_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        leg_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        // 2. Mapped-Pinned Zero-Copy BF16 Software P2P hop
+        let mut p2p_us = Vec::with_capacity(iters);
+        for it in 0..iters {
+            ctx0.synchronize().unwrap();
+            ctx1.synchronize().unwrap();
+            let off = if m <= 8 { (it & 3) * slot_stride_bytes } else { 0 };
+            let s_ptr = map_src + off as u64;
+            let d_ptr = map_dst + off as u64;
+            let t0 = std::time::Instant::now();
+            ctx1.bind().unwrap();
+            unsafe {
+                prog1.launch("hop_pack_bf16", (blks, 1, 1), (256, 1, 1), 0, None, &[
+                    Arg::Ptr(r_src.ptr), Arg::U32(re), Arg::Ptr(f_src.ptr), Arg::U32(fe), Arg::Ptr(s_ptr),
+                ]).unwrap();
+                ev1.record(None).unwrap();
+                (ctx1.api.cuStreamQuery)(std::ptr::null_mut());
+            }
+            ctx0.bind().unwrap();
+            unsafe {
+                (ctx0.api.cuStreamWaitEvent)(std::ptr::null_mut(), ev1.raw(), 0);
+                prog0.launch("hop_unpack_bf16", (blks, 1, 1), (256, 1, 1), 0, None, &[
+                    Arg::Ptr(d_ptr), Arg::Ptr(r_dst.ptr), Arg::U32(re),
+                    Arg::Ptr(f_dst.ptr), Arg::U32(fe), Arg::U32(feat_w as u32), Arg::U32(feat_stride as u32),
+                ]).unwrap();
+            }
+            ctx0.synchronize().unwrap();
+            p2p_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        p2p_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_leg = leg_us[iters / 2];
+        let med_p2p = p2p_us[iters / 2];
+        eprintln!("hop m={m:4}: legacy FP32 2-DMA = {med_leg:8.1} us  ->  mapped BF16 P2P = {med_p2p:8.1} us  ({:.2}x faster, saved {:.1} us)",
+                  med_leg / med_p2p, med_leg - med_p2p);
+    }
+}
+
+/// `SHADOWZERO_HOP_RING=1`: the FP32 hop ring is exact.  Random bit patterns (NaNs, infinities, subnormals and -0 included) go card 1 -> mapped pinned memory -> card 0 through
+/// `hop_pack_f32` / `hop_unpack_f32`, for the sizes a token, a verify pass and a small batch take, and every bit of the residual rows and of the (strided) feature rows
+/// arrives, and the columns between the feature rows are not touched.
+#[test]
+fn hop_ring_f32_roundtrip_is_bit_exact() {
+    let Ok(ctx0) = Context::new(0) else { return eprintln!("SKIPPED: no GPU 0") };
+    let Ok(ctx1) = Context::new(1) else { return eprintln!("SKIPPED: single GPU machine") };
+    let f = file("forward.cu").unwrap();
+    let prog1 = Program::load(&ctx1, f).expect("compile forward.cu on GPU 1");
+    let prog0 = Program::load(&ctx0, f).expect("compile forward.cu on GPU 0");
+
+    let (ch, feat_w, feat_stride, max_m) = (10_240usize, 2_560usize, 12_800usize, 32usize);
+    let pin = shadowzero_cuda::driver::PinnedHost::new(&ctx0, 4 * ((max_m * (ch + feat_w) * 4).next_multiple_of(4096))).expect("PinnedHost");
+    let map_src = pin.dev_ptr_at(&ctx1, 0).expect("cuMemHostGetDevicePointer on GPU 1");
+    let map_dst = pin.dev_ptr_at(&ctx0, 0).expect("cuMemHostGetDevicePointer on GPU 0");
+    let r_src = ctx1.alloc(max_m * ch * 4).unwrap();
+    let f_src = ctx1.alloc(max_m * feat_w * 4).unwrap();
+    let mut r_dst = ctx0.alloc(max_m * ch * 4).unwrap();
+    let mut f_dst = ctx0.alloc(max_m * feat_stride * 4).unwrap();
+    let ev1 = ctx1.event().unwrap();
+
+    let mut seed = 0x9e37_79b9u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for &(m, fm) in &[(1usize, 1usize), (2, 2), (4, 3), (8, 8), (9, 0), (32, 32)] {
+        let r_bits: Vec<u32> = (0..m * ch).map(|_| next()).collect();
+        let f_bits: Vec<u32> = (0..fm * feat_w).map(|_| next()).collect();
+        let to_bytes = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (rb, fb) = (to_bytes(&r_bits), to_bytes(&f_bits));
+        ctx1.bind().unwrap();
+        unsafe {
+            assert_eq!((ctx1.api.cuMemcpyHtoD)(r_src.ptr, rb.as_ptr() as *const _, rb.len()), 0);
+            if !fb.is_empty() {
+                assert_eq!((ctx1.api.cuMemcpyHtoD)(f_src.ptr, fb.as_ptr() as *const _, fb.len()), 0);
+            }
+        }
+        ctx0.bind().unwrap();
+        r_dst.zero().unwrap();
+        f_dst.zero().unwrap();
+        let (re, fe) = ((m * ch) as u32, (fm * feat_w) as u32);
+        let blocks = (re + fe).div_ceil(256 * 4);
+        ctx1.bind().unwrap();
+        unsafe {
+            prog1.launch("hop_pack_f32", (blocks, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(r_src.ptr), Arg::U32(re), Arg::Ptr(f_src.ptr), Arg::U32(fe), Arg::Ptr(map_src),
+            ]).unwrap();
+        }
+        ev1.record(None).unwrap();
+        unsafe { (ctx1.api.cuStreamQuery)(std::ptr::null_mut()) };
+        ctx0.bind().unwrap();
+        unsafe {
+            assert_eq!((ctx0.api.cuStreamWaitEvent)(std::ptr::null_mut(), ev1.raw(), 0), 0);
+            prog0.launch("hop_unpack_f32", (blocks, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(map_dst), Arg::Ptr(r_dst.ptr), Arg::U32(re),
+                Arg::Ptr(f_dst.ptr), Arg::U32(fe), Arg::U32(feat_w as u32), Arg::U32(feat_stride as u32),
+            ]).unwrap();
+        }
+        ctx0.synchronize().unwrap();
+        let mut r_out = vec![0u8; m * ch * 4];
+        let mut f_out = vec![0u8; max_m * feat_stride * 4];
+        r_dst.download(&mut r_out).unwrap();
+        f_dst.download(&mut f_out).unwrap();
+        let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        for i in 0..m * ch {
+            assert_eq!(word(&r_out, i), r_bits[i], "m={m}: residual word {i}");
+        }
+        for row in 0..max_m {
+            for col in 0..feat_stride {
+                let want = if row < fm && col < feat_w { f_bits[row * feat_w + col] } else { 0 };
+                assert_eq!(word(&f_out, row * feat_stride + col), want, "m={m}, fm={fm}: feature ({row}, {col})");
+            }
+        }
+        eprintln!("hop ring f32: m={m} rows, {fm} feature rows: bit-exact");
+    }
+}

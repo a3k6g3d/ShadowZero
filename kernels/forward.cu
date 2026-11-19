@@ -4726,3 +4726,133 @@ extern "C" __global__ void df_top16_blks(const float* logits, unsigned int ls, c
     }
     pdl_launch_dependents();
 }
+
+static __device__ __forceinline__ unsigned int hop_f32x2_to_bf16x2(float a, float b) {
+    unsigned int out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+// Fused cross-GPU hop packer ("software P2P"): converts `r_elems` floats of residual streams (`bb.r`) and `feat_elems` floats
+// of DFlash tap features (`tap_feat`) into packed BF16 and writes them via 16-byte write-through stores (`st.global.wt.v4.u32`)
+// directly into a mapped pinned host buffer (`CU_MEMHOSTALLOC_DEVICEMAP`) or device staging buffer.
+extern "C" __global__ void hop_pack_bf16(
+    const float* __restrict__ r_in,
+    unsigned int r_elems,
+    const float* __restrict__ feat_in,
+    unsigned int feat_elems,
+    unsigned short* __restrict__ out_bf16)
+{
+    pdl_wait();
+    const unsigned int tot = r_elems + feat_elems;
+    const unsigned int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (idx >= tot) return;
+    float4 v0, v1;
+    if (idx < r_elems) {
+        v0 = *(const float4*)(r_in + idx);
+        v1 = *(const float4*)(r_in + idx + 4u);
+    } else {
+        const unsigned int fi = idx - r_elems;
+        v0 = *(const float4*)(feat_in + fi);
+        v1 = *(const float4*)(feat_in + fi + 4u);
+    }
+    const unsigned int w0 = hop_f32x2_to_bf16x2(v0.x, v0.y);
+    const unsigned int w1 = hop_f32x2_to_bf16x2(v0.z, v0.w);
+    const unsigned int w2 = hop_f32x2_to_bf16x2(v1.x, v1.y);
+    const unsigned int w3 = hop_f32x2_to_bf16x2(v1.z, v1.w);
+    unsigned int* dst = (unsigned int*)(out_bf16 + idx);
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(dst), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+    pdl_launch_dependents();
+}
+
+// Fused cross-GPU hop unpacker ("software P2P"): reads 16-byte cache-volatile BF16 chunks (`ld.global.cv.v4.u32`) directly
+// from the mapped pinned host buffer (`CU_MEMHOSTALLOC_DEVICEMAP`) and writes `r_elems` FP32 residual floats into `r_out`
+// and `feat_elems` FP32 DFlash tap floats into `feat_out` (with 2D row stride `feat_dst_stride`).
+extern "C" __global__ void hop_unpack_bf16(
+    const unsigned short* __restrict__ in_bf16,
+    float* __restrict__ r_out,
+    unsigned int r_elems,
+    float* __restrict__ feat_out,
+    unsigned int feat_elems,
+    unsigned int feat_w,
+    unsigned int feat_dst_stride)
+{
+    pdl_wait();
+    const unsigned int tot = r_elems + feat_elems;
+    const unsigned int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (idx >= tot) return;
+    const unsigned int* src = (const unsigned int*)(in_bf16 + idx);
+    unsigned int w0, w1, w2, w3;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3) : "l"(src) : "memory");
+    float4 v0, v1;
+    v0.x = __uint_as_float((w0 & 0xffffu) << 16);
+    v0.y = __uint_as_float(w0 & 0xffff0000u);
+    v0.z = __uint_as_float((w1 & 0xffffu) << 16);
+    v0.w = __uint_as_float(w1 & 0xffff0000u);
+    v1.x = __uint_as_float((w2 & 0xffffu) << 16);
+    v1.y = __uint_as_float(w2 & 0xffff0000u);
+    v1.z = __uint_as_float((w3 & 0xffffu) << 16);
+    v1.w = __uint_as_float(w3 & 0xffff0000u);
+    if (idx < r_elems) {
+        *(float4*)(r_out + idx) = v0;
+        *(float4*)(r_out + idx + 4u) = v1;
+    } else {
+        const unsigned int fi = idx - r_elems;
+        const unsigned int row = fi / feat_w;
+        const unsigned int col = fi - row * feat_w;
+        float* dst = feat_out + (u64)row * feat_dst_stride + col;
+        *(float4*)dst = v0;
+        *(float4*)(dst + 4u) = v1;
+    }
+    pdl_launch_dependents();
+}
+
+
+// The exact variants of the hop ring's packer / unpacker (`SHADOWZERO_HOP_RING=1`): the payload crosses the cards as the FP32 it is, 4 floats a thread, 16-byte write-through
+// stores into the mapped ring and cache-volatile loads out of it (nothing is rounded: the receiver's rows are the sender's bit for bit).
+extern "C" __global__ void hop_pack_f32(
+    const float* __restrict__ r_in,
+    unsigned int r_elems,
+    const float* __restrict__ feat_in,
+    unsigned int feat_elems,
+    float* __restrict__ out)
+{
+    pdl_wait();
+    const unsigned int tot = r_elems + feat_elems;
+    const unsigned int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (idx >= tot) return;
+    float4 v;
+    if (idx < r_elems) {
+        v = *(const float4*)(r_in + idx);
+    } else {
+        v = *(const float4*)(feat_in + (idx - r_elems));
+    }
+    asm volatile("st.global.wt.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(out + idx), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+    pdl_launch_dependents();
+}
+
+extern "C" __global__ void hop_unpack_f32(
+    const float* __restrict__ in,
+    float* __restrict__ r_out,
+    unsigned int r_elems,
+    float* __restrict__ feat_out,
+    unsigned int feat_elems,
+    unsigned int feat_w,
+    unsigned int feat_dst_stride)
+{
+    pdl_wait();
+    const unsigned int tot = r_elems + feat_elems;
+    const unsigned int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (idx >= tot) return;
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(in + idx) : "memory");
+    if (idx < r_elems) {
+        *(float4*)(r_out + idx) = v;
+    } else {
+        const unsigned int fi = idx - r_elems;
+        const unsigned int row = fi / feat_w;
+        const unsigned int col = fi - row * feat_w;
+        *(float4*)(feat_out + (u64)row * feat_dst_stride + col) = v;
+    }
+    pdl_launch_dependents();
+}
