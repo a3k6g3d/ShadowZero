@@ -112,3 +112,15 @@ pair, where the stages can overlap; on one card a second request only time-slice
 * Whether the WDDM scheduler overlaps two threads' launches to the same GPU as well as one thread's (the prompt pipeline says yes).
 * The indexer rows and pooled blocks of the attention layers were not sized; the 0.45 GiB per slot is the DeltaNet states plus the q8 K and V only.
 * Whether stage A's resident experts leave room for a second slot's KV on the 5060 Ti (it is at 13.8 of 15.9 GiB with one).
+
+## 9. Update after P0 (STATUS 181, same day)
+
+* **Correction to section 1 and STATUS 180.** The mapped hop ring of the uncommitted pair-hop work was never active in `shadowzero serve` (its once-flag was set by a warm-up pass before the second stage was
+  attached), so STATUS 180's end-to-end BF16 numbers, and the idea that BF16 rounding changed replies, are not evidence of anything. The isolated hop numbers, the busy times per card and the copy volumes stand.
+* **P0 is done and gated** (`SHADOWZERO_PAIR_SPLIT=0` and `SHADOWZERO_HOP_RING=1` are the switches; both tie the nested pinned-buffer hop on the real pair, 67.5 / 67.3 against 67.6 tok/s, and the six pair tests are
+  bit for bit with them). Built: the exact FP32 ring with its own mapped memory (the first stage's scratch is free once its part is queued, hazard 1), the pair's pass as `pair_step` / `pair_batch` (stage A's part)
+  plus `stage_b_step` / `stage_b_batch` (a call on the second stage alone, what P2's thread runs), and two fixes to the fused hop and the ring that the drafter test found.
+* **What P1 inherits:** the ring's four slots are indexed by a counter on the first stage and guarded by the second stage's `p2p_done` events (reuse of a slot waits for its unpack); with two requests in flight the
+  counter and those events must be per request or per ring, a P2 decision. The split's `defer_peer` flag and `hop_src` are single per stage session: P2 replaces them with a handed-over value (`HopSrc`) passed
+  between the two threads, which `stage_b_*` already takes by value.
+* Still open from section 8: how much of the 6.6 ms "neither busy" a second request fills.
