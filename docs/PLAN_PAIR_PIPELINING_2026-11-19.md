@@ -124,3 +124,14 @@ pair, where the stages can overlap; on one card a second request only time-slice
   counter and those events must be per request or per ring, a P2 decision. The split's `defer_peer` flag and `hop_src` are single per stage session: P2 replaces them with a handed-over value (`HopSrc`) passed
   between the two threads, which `stage_b_*` already takes by value.
 * Still open from section 8: how much of the 6.6 ms "neither busy" a second request fills.
+
+## 10. Update after P1 (STATUS 182, same day)
+
+* **P1 is done and gated.** `--slots N` / `Tiers::slots`: a conversation's state (DeltaNet and attention state with their virtual-memory regions, PLE state, tokens, rollback inputs, the graph and
+  job-table caches, the drafter's rings and draft graphs) is parked or active, exchanged by `activate_slot` / `activate` as handles. Two conversations taking turns, with the drafter and through a pair, give
+  every logit and every draft that each gives alone; one slot is a tie with the code before; a second slot reserves about 0.6 GiB (443 of 12,391 resident experts) and costs no measurable decode speed.
+* **What P2 inherits:** the engine calls nothing of this yet. P2 needs (a) one thread per request, each holding a slot, taking stage A's lock then stage B's per pass and calling `activate_slot(slot)` on the stage it
+  holds (the hand-over is `HopSrc` by value, `stage_b_*` already takes it), (b) the ring's slot counter and `p2p_done` events made safe for two requests in flight (the ring is exact and small:
+  1.6 MB a slot), (c) the lend of the cache and KV tail (`activate_slot` gives it back first; a long prompt in one slot while the other decodes is untested and needs the stage lock to cover the whole
+  prompt or the lend to be refused), (d) `engine.rs`'s request loop, prefix cache and conversation snapshots made per slot.
+* Open: the cold first request of a second slot (graphs are captured per slot at first use), more than two slots.

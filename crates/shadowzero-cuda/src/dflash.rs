@@ -110,6 +110,42 @@ pub struct DflashModel<'c> {
     pub stats: (u64, u64, u64),
 }
 
+/// A conversation's part of the drafter (conversation slots, `GpuSession::activate_slot`): the K/V rings and how much of them is usable, and the draft graphs, which
+/// captured the rings' addresses.  Everything else of the drafter (the weights, the scratch buffers, the candidate ids) is shared by the conversations.
+pub struct DfConv<'c> {
+    pub kring: Vec<DeviceBuffer<'c>>,
+    pub vring: Vec<DeviceBuffer<'c>>,
+    pub valid: usize,
+    pub lo: usize,
+    pub broken: bool,
+    pub graphs: HashMap<(usize, u64), Graph<'c>>,
+}
+
+impl<'c> DflashModel<'c> {
+    /// A fresh conversation's part (empty rings: nothing drafted yet).
+    pub fn new_conv(&self, ctx: &'c Context) -> Result<DfConv<'c>, String> {
+        let ring = |_| ctx.alloc(RING * KV_WIDTH * 4).map_err(|x| x.to_string());
+        Ok(DfConv {
+            kring: (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?,
+            vring: (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?,
+            valid: 0,
+            lo: 0,
+            broken: false,
+            graphs: HashMap::new(),
+        })
+    }
+
+    /// Swaps the conversation's part with `c` (handles only, nothing is copied).
+    pub fn swap_conv(&mut self, c: &mut DfConv<'c>) {
+        std::mem::swap(&mut self.kring, &mut c.kring);
+        std::mem::swap(&mut self.vring, &mut c.vring);
+        std::mem::swap(&mut self.valid, &mut c.valid);
+        std::mem::swap(&mut self.lo, &mut c.lo);
+        std::mem::swap(&mut self.broken, &mut c.broken);
+        std::mem::swap(&mut self.graphs, &mut c.graphs);
+    }
+}
+
 /// BF16 weights (little-endian u16, rows of 32-multiples) as GGML Q8_0 blocks: an f16 scale then 32 int8, x = d * q.
 fn quantize_q8_0(bf16: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bf16.len() / 64 * 34);

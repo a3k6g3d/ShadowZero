@@ -36,6 +36,29 @@ struct Attn<'c> {
     nblocks: usize,
 }
 
+/// The layers' state of one conversation: DeltaNet states and conv windows, attention K/V (and their virtual-memory regions), the PLE conv state.
+type ConvAlloc<'c> = (Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>>, Vec<Option<Attn<'c>>>, Vec<crate::kvvmm::VmmRegion<'c>>, DeviceBuffer<'c>);
+
+/// Everything of a `GpuSession` that belongs to one conversation (conversation slots, `Tiers::slots`): the fields a parked slot keeps here while another slot's are in the
+/// session.  `GpuSession::swap_conv` exchanges them handle for handle (nothing is copied).  The CUDA graphs, the rollback inputs and the job tables are in it because they
+/// captured the addresses of the state above.
+struct ConvState<'c> {
+    delta: Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>>,
+    attn: Vec<Option<Attn<'c>>>,
+    kv_regions: Vec<crate::kvvmm::VmmRegion<'c>>,
+    ple_state: DeviceBuffer<'c>,
+    tokens: Vec<u32>,
+    reset_tokens: Vec<u32>,
+    pictures: Vec<(usize, usize, usize, std::sync::Arc<Vec<f32>>)>,
+    rope_tab: Option<DeviceBuffer<'c>>,
+    rope_on: bool,
+    replay: Replay<'c>,
+    graphs: HashMap<(usize, bool), Graph<'c>>,
+    batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64), Graph<'c>>,
+    multi: HashMap<(usize, u8, bool), DeviceBuffer<'c>>,
+    df: Option<crate::dflash::DfConv<'c>>,
+}
+
 /// The part of the expert cache a long prompt borrows: `n` staging slots from `ptr`, the cache slots from `s0` on (their
 /// entries `saved`, for the restoration) and every layer's evictable range as it was.
 struct Lent {
@@ -555,6 +578,10 @@ pub struct GpuSession<'c, 'm> {
     /// The rotary position table (token index -> t, h, w; forward.cu `g_rope_tab`), made with the first picture; `rope_on`: the kernels read it.
     rope_tab: Option<DeviceBuffer<'c>>,
     rope_on: bool,
+    /// Conversation slots (`Tiers::slots`): `parked[s]` holds slot s's state while another slot is the session's (`None` for the active slot, whose state is in the fields of this
+    /// struct); `activate_slot` swaps them.
+    parked: Vec<Option<ConvState<'c>>>,
+    active_slot: usize,
     cap: usize,
     pub trace: Option<BTreeMap<String, Vec<f32>>>,
     pub stop_after: Option<usize>,
@@ -1880,6 +1907,9 @@ pub struct Tiers {
     /// `--pipeline` (or `SHADOWZERO_PIPELINE=1`): a verify pass as two token groups, one group's expert phase running under the
     /// other group's mixer (session_pipeline.rs).  Same arithmetic per token.
     pub pipeline: bool,
+    /// Conversation slots (`GpuSession::activate_slot`): how many conversations the session keeps at once, each with its own DeltaNet and attention state, drafter rings and
+    /// graphs, sharing the weights and the expert cache.  0 and 1: one (the default; nothing changes).  Not with the MTP head.
+    pub slots: usize,
     /// `--accept-moe` (inexact; AcceptMoE, arXiv 2608.02989, docs/SPECULATION.md): a verify pass routes its drafted positions
     /// through one block-wide eligible expert set (the anchor's top-k plus the experts the committed positions demand, sized
     /// by the demand's effective rank, non-resident members pruned lowest demand first); each token still takes k experts,
@@ -1956,6 +1986,7 @@ impl Tiers {
                    verify_rank: flag("--verify-rank").and_then(|v| v.parse().ok()).unwrap_or(0),
                    fuse: flag("--fuse").and_then(|v| v.parse().ok()),
                    admit_after: num("--admit-after", 0)?,
+                   slots: num("--slots", 1)?,
                    pin_margin: flag("--pin-margin").map(|v| v.parse().map_err(|_| format!("--pin-margin: not a number: {v}")))
                        .transpose()? })
     }
@@ -2664,10 +2695,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
         ALIAS_ROWS.store(if tiers.pipeline { 0 } else { match std::env::var("SHADOWZERO_ALIAS_ROWS").as_deref() { Ok("sets") => 1, Ok("up") => 2, Ok("0") | Ok("off") => 0, _ => 3 } }, std::sync::atomic::Ordering::Relaxed);
         let bb = make_bb(c, MAX_BATCH, &mut |n| a(n), fixed)?;
-        let replay = Replay {
-            qkv: a(c.n_layer * MAX_VERIFY * (2 * kd + vd))?, ba: a(c.n_layer * MAX_VERIFY * 2 * c.ssm_v_heads)?,
-            ple: a(MAX_VERIFY * ch)?, pass: None, on: std::cell::Cell::new(false),
+        let make_replay = || -> Result<Replay<'c>, String> {
+            Ok(Replay {
+                qkv: a(c.n_layer * MAX_VERIFY * (2 * kd + vd))?, ba: a(c.n_layer * MAX_VERIFY * 2 * c.ssm_v_heads)?,
+                ple: a(MAX_VERIFY * ch)?, pass: None, on: std::cell::Cell::new(false),
+            })
         };
+        let replay = make_replay()?;
         let dscr = a(BIG_BATCH.div_ceil(64) * c.ssm_v_heads * 8448)?;
         let mmq = if tiers.tensor_prompt { crate::mmq::Mmq::load() } else { None };
         let fused = if tiers.tensor_prompt { crate::fused::Fused::load() } else { None };
@@ -2679,8 +2713,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let kv_lend = !std::env::var("SHADOWZERO_KV_LEND").is_ok_and(|v| v == "0");
         let kv_q8 = kv_q8_enabled(c.head_dim, tiers.tensor_prompt);
         let kv_row_bytes = if kv_q8 { kv_q8_row_bytes(c.n_kv_head, c.head_dim) } else { kvd * 4 };
-        let mut kv_regions: Vec<crate::kvvmm::VmmRegion<'c>> = Vec::new();
         let kv_extra_reg: Option<crate::kvvmm::VmmRegion<'c>> = None; // made at the first lend, when the slot size is known
+        // one conversation's layers' state; made once, and once more for every further conversation slot
+        let conv_alloc = || -> Result<ConvAlloc<'c>, String> {
+        let mut kv_regions: Vec<crate::kvvmm::VmmRegion<'c>> = Vec::new();
         let mut delta = Vec::new();
         let mut attn = Vec::new();
         for l in 0..c.n_layer {
@@ -2728,6 +2764,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let mut ple_state = a((c.ple_conv_k.max(1) - 1) * c.ple_ngram * ch)?;
         let pb = ple_state.bytes;
         ple_state.zero().map_err(|x| format!("zeroing the PLE state of {pb} bytes on {}: {x}", ctx.name))?;
+        Ok((delta, attn, kv_regions, ple_state))
+        };
+        let (delta, attn, kv_regions, ple_state) = conv_alloc()?;
 
         let mtp = match tiers.mtp_dir.as_ref() {
             Some(p) => match crate::mtp::MtpModel::load(ctx, p, cap, c.vocab) {
@@ -2765,6 +2804,25 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         } else {
             None
         };
+
+        // the further conversation slots (`Tiers::slots`): their state is taken before the cache sizes itself, so the cache gives them their room
+        let n_slots = tiers.slots.max(1);
+        if n_slots > 1 && mtp.is_some() {
+            return Err("conversation slots do not go with the MTP draft head".into());
+        }
+        let mut parked: Vec<Option<ConvState<'c>>> = vec![None];
+        for _ in 1..n_slots {
+            let (delta, attn, kv_regions, ple_state) = conv_alloc()?;
+            let replay = make_replay()?;
+            let df = match dflash.as_ref() {
+                Some(d) => Some(d.new_conv(ctx)?),
+                None => None,
+            };
+            parked.push(Some(ConvState {
+                delta, attn, kv_regions, ple_state, tokens: Vec::new(), reset_tokens: Vec::new(), pictures: Vec::new(), rope_tab: None, rope_on: false, replay,
+                graphs: HashMap::new(), batch_graphs: HashMap::new(), multi: HashMap::new(), df,
+            }));
+        }
 
         let head_proxy = if head_proxy_enabled(tiers.tensor_prompt) {
             if let (Some(p3), Some((_, maxc)), Some(w_out), Some(t_out)) = (
@@ -3241,6 +3299,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             defer_peer: false,
             hop_pulled: false,
             spec_bytes: std::env::var("SHADOWZERO_SPEC_BYTES").is_ok_and(|v| v == "1").then(SpecBytes::default),
+            parked,
+            active_slot: 0,
             graphs: HashMap::new(),
             multi: HashMap::new(),
             fuse: tiers.fuse.or_else(|| std::env::var("SHADOWZERO_FUSE").ok().and_then(|v| v.parse().ok())).unwrap_or(0),
@@ -3448,6 +3508,62 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         buf.upload(&bytes).unwrap();
         self.fw.module.set_global_ptr("g_rope_tab", buf.ptr).unwrap();
         self.rope_on = true;
+    }
+
+    /// How many conversations this session (with its second stage) keeps at once (`Tiers::slots`).
+    pub fn slots(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// The conversation slot whose state the session is running now.
+    pub fn active_slot(&self) -> usize {
+        self.active_slot
+    }
+
+    /// Makes slot `slot`'s conversation the session's, on this stage and on the next one: the state of the slot that was active is parked, the other's is put in, handle for
+    /// handle (nothing is copied; the weights, the expert cache and the scratch buffers are shared).  A long prompt's lent memory is given back first, so call it between
+    /// passes.  `slot == active_slot()` does nothing.
+    pub fn activate(&mut self, slot: usize) {
+        self.activate_slot(slot);
+        if let Some(p) = self.peer.as_mut() {
+            p.activate(slot);
+        }
+    }
+
+    /// `activate` for this stage only (what a stage's own thread calls).
+    pub fn activate_slot(&mut self, slot: usize) {
+        assert!(slot < self.parked.len(), "conversation slot {slot} of {}", self.parked.len());
+        if slot == self.active_slot {
+            return;
+        }
+        self.restore_cache_local();
+        assert!(self.ple_tickets.is_empty() && self.kv_extra.is_none() && !self.pipe_active, "a conversation slot changes between passes, not inside one");
+        let mut incoming = self.parked[slot].take().expect("the parked slot");
+        self.swap_conv(&mut incoming);
+        self.parked[self.active_slot] = Some(incoming);
+        self.active_slot = slot;
+    }
+
+    /// Exchanges this session's conversation state with `c` (see `ConvState`).
+    fn swap_conv(&mut self, c: &mut ConvState<'c>) {
+        std::mem::swap(&mut self.delta, &mut c.delta);
+        std::mem::swap(&mut self.attn, &mut c.attn);
+        std::mem::swap(&mut self.kv_regions, &mut c.kv_regions);
+        std::mem::swap(&mut self.ple_state, &mut c.ple_state);
+        std::mem::swap(&mut self.tokens, &mut c.tokens);
+        std::mem::swap(&mut self.reset_tokens, &mut c.reset_tokens);
+        std::mem::swap(&mut self.pictures, &mut c.pictures);
+        std::mem::swap(&mut self.rope_tab, &mut c.rope_tab);
+        std::mem::swap(&mut self.rope_on, &mut c.rope_on);
+        std::mem::swap(&mut self.replay, &mut c.replay);
+        std::mem::swap(&mut self.graphs, &mut c.graphs);
+        std::mem::swap(&mut self.batch_graphs, &mut c.batch_graphs);
+        std::mem::swap(&mut self.multi, &mut c.multi);
+        match (self.dflash.as_mut(), c.df.as_mut()) {
+            (Some(d), Some(dc)) => d.swap_conv(dc),
+            (None, None) => {}
+            _ => panic!("conversation slots: the drafter is in one of the two states only"),
+        }
     }
 
     pub fn reset(&mut self) {

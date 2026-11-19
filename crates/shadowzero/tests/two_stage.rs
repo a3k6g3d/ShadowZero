@@ -434,3 +434,253 @@ fn a_long_prompt_through_the_pair_equals_one_session() {
     }
     eprintln!("a {LONG}-token prompt through the pair: {} outputs, every logit identical", got.len());
 }
+
+// ---------------------------------------------------------------------------------------------------------------------- conversation slots
+
+fn tiers_slots(stage: Option<(usize, usize)>, slots: usize) -> Tiers {
+    Tiers { slots, ..tiers_cached(stage) }
+}
+
+/// What a conversation keeps between the phases of its script: the snapshots its rollbacks and restore use.
+struct Conv<'c> {
+    snap: Option<Snapshot<'c>>,
+    snap_kv: Option<Snapshot<'c>>,
+}
+
+const PHASES: usize = 5;
+
+/// Phase `ph` of the calls of `script` for conversation `d` (its token ids shifted by `d`, so two conversations differ in every row), so that two conversations can take
+/// turns on one session: batches, a verify pass with a replaying rollback, a snapshot with the KV, a verify pass with a re-reading rollback, a restore, a reset.
+fn script_phase<'c, 'm>(s: &mut GpuSession<'c, 'm>, st: &mut Conv<'c>, ph: usize, d: u32) -> Vec<Vec<f32>> {
+    let t = |x: u32| x + d;
+    let sh = |xs: &[u32]| xs.iter().map(|&x| x + d).collect::<Vec<u32>>();
+    let mut out = vec![];
+    match ph {
+        0 => out.extend(s.step_batch(&sh(&TOKENS[..2]))),
+        1 => {
+            st.snap = Some(s.snapshot(false).unwrap());
+            let v = sh(&[11, 22, 33, 44]);
+            out.extend(s.step_batch_verify(&v));
+            s.rollback(st.snap.as_ref().unwrap(), &v[..2]).unwrap();
+            out.push(s.step(t(555)));
+        }
+        2 => {
+            st.snap_kv = Some(s.snapshot(true).unwrap());
+            out.extend(s.step_batch_verify(&sh(&[66, 77, 88])));
+            s.rollback(st.snap_kv.as_ref().unwrap(), &[t(66), t(99)]).unwrap();
+            out.push(s.step(t(123)));
+        }
+        3 => {
+            s.restore_conv(st.snap_kv.as_ref().unwrap()).unwrap();
+            out.extend(s.step_batch_last(&sh(&[5, 6, 7])));
+        }
+        4 => {
+            s.reset();
+            out.extend(s.step_batch(&sh(&TOKENS[..3])));
+            out.push(s.step(t(9)));
+        }
+        _ => unreachable!(),
+    }
+    out
+}
+
+fn conv0<'c>() -> Conv<'c> {
+    Conv { snap: None, snap_kv: None }
+}
+
+/// Two conversations taking turns on one session with two slots, phase by phase, give every logit of each conversation that it gives alone on a one-slot session; the
+/// slots share the weights, the expert cache and the scratch, and nothing else (DeltaNet and attention state, rollback inputs, graphs).  Also through a pair.
+#[test]
+fn conversation_slots_taking_turns_equal_each_conversation_alone() {
+    let p = std::env::var("SHADOWZERO_MODEL").unwrap_or_else(|_| MODEL.into());
+    if !Path::new(&p).exists() {
+        eprintln!("SKIPPED, not passed: no model at {p}");
+        return;
+    }
+    let ctx = match Context::new(0) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("SKIPPED, not passed: no card ({e})");
+            return;
+        }
+    };
+    let model = open_model(&p);
+    let ctx_b = peer_ctx();
+    let cb = ctx_b.as_ref().unwrap_or(&ctx);
+    let n_layer = model.cfg.n_layer;
+    const DB: u32 = 1000;
+    let alone = |d: u32| -> Vec<Vec<Vec<f32>>> {
+        let mut s = GpuSession::with_tiers(&ctx, &model, CAP, tiers_slots(None, 1)).unwrap();
+        let mut st = conv0();
+        (0..PHASES).map(|ph| script_phase(&mut s, &mut st, ph, d)).collect()
+    };
+    let (want_a, want_b) = (alone(0), alone(DB));
+    let check = |s: &mut GpuSession, what: &str| {
+        assert_eq!(s.slots(), 2);
+        let (mut sa, mut sb) = (conv0(), conv0());
+        for ph in 0..PHASES {
+            s.activate(0);
+            assert_eq!(s.active_slot(), 0);
+            let ga = script_phase(s, &mut sa, ph, 0);
+            s.activate(1);
+            let gb = script_phase(s, &mut sb, ph, DB);
+            for (i, (g, w)) in ga.iter().zip(&want_a[ph]).enumerate() {
+                same(g, w, &format!("{what}: conversation A, phase {ph}, row {i}"));
+            }
+            for (i, (g, w)) in gb.iter().zip(&want_b[ph]).enumerate() {
+                same(g, w, &format!("{what}: conversation B, phase {ph}, row {i}"));
+            }
+            assert_eq!((ga.len(), gb.len()), (want_a[ph].len(), want_b[ph].len()));
+        }
+        eprintln!("{what}: {PHASES} phases of two conversations taking turns, every logit equal to each alone");
+    };
+    {
+        let mut s = GpuSession::with_tiers(&ctx, &model, CAP, tiers_slots(None, 2)).unwrap();
+        check(&mut s, "one session, two slots");
+    }
+    for split in [24usize] {
+        let mut a = GpuSession::with_tiers(&ctx, &model, CAP, tiers_slots(Some((0, split)), 2)).unwrap();
+        let b = GpuSession::with_tiers(cb, &model, CAP, tiers_slots(Some((split, n_layer)), 2)).unwrap();
+        a.attach_peer(b).unwrap();
+        check(&mut a, &format!("a pair split at layer {split}, two slots"));
+    }
+}
+
+/// The control of the test above: the same two conversations on a session that has two slots but never switches to the second, so they share the one state.  If this did
+/// not fail, the test above would not be able to tell a slot from a shared state.
+#[test]
+#[should_panic(expected = "logits differ")]
+fn without_switching_slots_the_conversations_mix() {
+    let p = std::env::var("SHADOWZERO_MODEL").unwrap_or_else(|_| MODEL.into());
+    if !Path::new(&p).exists() {
+        panic!("logits differ (SKIPPED: no model at {p})");
+    }
+    let Ok(ctx) = Context::new(0) else { panic!("logits differ (SKIPPED: no card)") };
+    let model = open_model(&p);
+    const DB: u32 = 1000;
+    let want_b: Vec<Vec<Vec<f32>>> = {
+        let mut s = GpuSession::with_tiers(&ctx, &model, CAP, tiers_slots(None, 1)).unwrap();
+        let mut st = conv0();
+        (0..PHASES).map(|ph| script_phase(&mut s, &mut st, ph, DB)).collect()
+    };
+    let mut s = GpuSession::with_tiers(&ctx, &model, CAP, tiers_slots(None, 2)).unwrap();
+    let (mut sa, mut sb) = (conv0(), conv0());
+    for ph in 0..PHASES {
+        script_phase(&mut s, &mut sa, ph, 0);
+        let gb = script_phase(&mut s, &mut sb, ph, DB); // no s.activate(1): the state is A's
+        for (i, (g, w)) in gb.iter().zip(&want_b[ph]).enumerate() {
+            same(g, w, &format!("conversation B, phase {ph}, row {i}"));
+        }
+    }
+}
+
+/// What a conversation keeps between the phases of the drafting script.
+struct DConv<'c> {
+    snap: Option<Snapshot<'c>>,
+    snap_kv: Option<Snapshot<'c>>,
+}
+
+const D_PHASES: usize = 3;
+
+/// `draft_script` in three phases for conversation `d` (its token ids shifted by `d`): the drafts it makes after a prompt, steps, a verify pass, a replaying rollback, and a
+/// restore of a conversation snapshot (the drafter keeps the K/V rings of the positions the two share).
+fn draft_phase<'c, 'm>(s: &mut GpuSession<'c, 'm>, st: &mut DConv<'c>, ph: usize, d: u32) -> Vec<Vec<u32>> {
+    let t = |x: u32| x + d;
+    let mut out = vec![];
+    match ph {
+        0 => {
+            let prompt: Vec<u32> = (0..20u32).map(|i| 1000 + i * 37 + d).collect();
+            s.step_batch(&prompt);
+            out.push(s.dflash_draft(t(555), 3, 0.0));
+            s.step(t(555));
+            out.push(s.dflash_draft(t(777), 3, 0.0));
+            s.step(t(777));
+            st.snap_kv = Some(s.snapshot(true).unwrap());
+            st.snap = Some(s.snapshot(false).unwrap());
+        }
+        1 => {
+            s.step_batch_verify(&[t(5), t(11), t(22), t(33)]);
+            out.push(s.dflash_draft(t(44), 3, 0.0));
+            s.rollback(st.snap.as_ref().unwrap(), &[t(5), t(11)]).unwrap();
+            out.push(s.dflash_draft(t(22), 3, 0.0));
+            s.step(t(22));
+            s.step(t(33));
+            out.push(s.dflash_draft(t(66), 7, 0.0));
+        }
+        2 => {
+            s.restore_conv(st.snap_kv.as_ref().unwrap()).unwrap();
+            out.push(s.dflash_draft(t(88), 3, 0.0));
+            s.step_batch(&[t(88), t(99), t(111)]);
+            out.push(s.dflash_draft(t(222), 3, 0.0));
+            s.step(t(222));
+            out.push(s.dflash_draft(t(333), 7, 0.0));
+        }
+        _ => unreachable!(),
+    }
+    out
+}
+
+/// The drafter's rings, its position bookkeeping and its draft graphs belong to the conversation slot: two conversations taking turns draft what each drafts alone.
+#[test]
+fn the_drafter_with_two_conversation_slots_drafts_what_each_drafts_alone() {
+    let p = std::env::var("SHADOWZERO_MODEL").unwrap_or_else(|_| MODEL.into());
+    if !Path::new(&p).exists() {
+        eprintln!("SKIPPED, not passed: no model at {p}");
+        return;
+    }
+    let Some(dir) = drafter_dir() else {
+        eprintln!("SKIPPED, not passed: no models/dflash2");
+        return;
+    };
+    let ctx = match Context::new(0) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("SKIPPED, not passed: no card ({e})");
+            return;
+        }
+    };
+    let model = open_model(&p);
+    let ctx_b = peer_ctx();
+    let cb = ctx_b.as_ref().unwrap_or(&ctx);
+    let n_layer = model.cfg.n_layer;
+    const DB: u32 = 1000;
+    let alone = |d: u32| -> Vec<Vec<Vec<u32>>> {
+        let mut t = tiers_drafter(None, &dir, false);
+        t.layers = None;
+        let mut s = GpuSession::with_tiers(&ctx, &model, CAP, t).unwrap();
+        let mut st = DConv { snap: None, snap_kv: None };
+        (0..D_PHASES).map(|ph| draft_phase(&mut s, &mut st, ph, d)).collect()
+    };
+    let (want_a, want_b) = (alone(0), alone(DB));
+    assert!(want_a.iter().flatten().filter(|d| !d.is_empty()).count() >= 6, "the reference drafts: {want_a:?}");
+    assert_ne!(want_a, want_b, "the two conversations must draft differently for this test to mean anything");
+    let check = |s: &mut GpuSession, what: &str| {
+        let (mut sa, mut sb) = (DConv { snap: None, snap_kv: None }, DConv { snap: None, snap_kv: None });
+        for ph in 0..D_PHASES {
+            s.activate(0);
+            let ga = draft_phase(s, &mut sa, ph, 0);
+            s.activate(1);
+            let gb = draft_phase(s, &mut sb, ph, DB);
+            assert_eq!(ga, want_a[ph], "{what}: conversation A, phase {ph}");
+            assert_eq!(gb, want_b[ph], "{what}: conversation B, phase {ph}");
+        }
+        eprintln!("{what}: {D_PHASES} phases of two conversations drafting by turns, every draft equal to each alone");
+    };
+    {
+        let mut t = tiers_drafter(None, &dir, false);
+        t.layers = None;
+        t.slots = 2;
+        let mut s = GpuSession::with_tiers(&ctx, &model, CAP, t).unwrap();
+        check(&mut s, "one session with the drafter, two slots");
+    }
+    for split in [20usize] {
+        let mut ta = tiers_drafter(Some((0, split)), &dir, true);
+        ta.slots = 2;
+        let mut tb = tiers_drafter(Some((split, n_layer)), &dir, false);
+        tb.slots = 2;
+        let mut a = GpuSession::with_tiers(&ctx, &model, CAP, ta).unwrap();
+        let b = GpuSession::with_tiers(cb, &model, CAP, tb).unwrap();
+        a.attach_peer(b).unwrap();
+        check(&mut a, &format!("a pair split at layer {split} with the drafter, two slots"));
+    }
+}
