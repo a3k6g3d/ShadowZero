@@ -191,6 +191,13 @@ The pinned notes of a chat (the notes box, the `notes` tool) are shown to the mo
 - **Projects:** the page sends the chat's project with each tool call (`project_id` beside `name` and `arguments` in `POST /v1/tools/execute`); renaming a project renames its folder when the new name is free. An API client that sends no project writes in `General`.
 - **Off:** `SHADOWZERO_VAULT=0`; elsewhere: `SHADOWZERO_VAULT_DIR`. `GET /v1/vault` answers `{enabled, root, notes}`.
 
+## The phone app and Tailscale (STATUS 191)
+
+The Android app (`clients/android`, `gradlew assembleDebug` with JDK 17 and the SDK at `F:\Android\Sdk`; the APK is `app/build/outputs/apk/debug/app-debug.apk`) talks to a server that listens on the network: start it with `--host 0.0.0.0 --port 8081` (the launcher's extra flags take the same; **not** `--host 0.0.0.0:8081`, which is refused). A peer that is not this machine needs the pairing token for every `/v1*` route; `/health`, `/pair/status` and `POST /pair` are open.
+
+- **Away from home: Tailscale.** Install it on the PC and the phone, sign in to the same account, switch it on on the phone, and give the app the PC's Tailscale address (`100.x.x.x`; a name only works when MagicDNS is on). Settings -> Remote access on the desktop lists the addresses to type, the Tailscale one first, each with a Copy button, with the pairing pin below (`GET /pair/info`, this machine only: `{port, hostname, reachable_from_network, tailscale, addresses: [{kind: "tailnet"|"lan", host, url}]}`; the Tailscale address is what `tailscale ip -4` says, else the IPv4 of the `ipconfig` adapter named Tailscale; the LAN one is the address the OS sends internet traffic from). A firewall rule for the tailnet only: `tools/fw_tailnet_8081.ps1` (elevated; inbound 8081 from 100.64.0.0/10, any profile).
+- **In the app:** the PC address is typed (a bare `100.95.23.34` becomes `http://100.95.23.34:8081`); **Test connection** (on the pairing screen and in Status) asks `/pair/status` and `/health` and says what is wrong: the phone's Tailscale is off (with a button that opens the Tailscale app), the PC does not answer, nothing listens on the port, the name is unknown, the model is still loading. Failed requests in a chat are explained the same way.
+
 ## The RAM rule
 
 ShadowZero never pins memory that would leave less than **4 GiB** of RAM available, checks again after the pages are locked and

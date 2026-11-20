@@ -11,6 +11,7 @@ pub mod engine;
 pub mod events;
 pub mod mcp;
 pub mod memory;
+pub mod netinfo;
 
 pub mod orchestrator;
 pub mod p2probe;
@@ -49,6 +50,8 @@ struct App {
     events: events::EventHub,
     /// Remote pairing: the live pin, the paired phone's bearer-token hash (auth.rs).
     pairing: Arc<auth::Pairing>,
+    /// The address the server listens on (netinfo.rs says which addresses a phone reaches it at).
+    bind: std::net::SocketAddr,
 }
 
 pub struct ServeConfig {
@@ -102,6 +105,7 @@ pub fn run(cfg: ServeConfig) -> Result<(), String> {
         telemetry: telemetry::TelemetryService::new(),
         events: events::EventHub::new(),
         pairing: Arc::new(auth::Pairing::load()),
+        bind: cfg.addr,
     });
     pc_control::bind_events(app.events.clone());
     let pump_app = app.clone();
@@ -404,6 +408,19 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
                 json_resp(StatusCode::OK, &app.pairing.pin())
             } else {
                 error(StatusCode::FORBIDDEN, "the pin is shown on the desktop only")
+            }
+        }
+        // The addresses a phone can reach this server at (the Tailscale one first), for the desktop's Remote access card: it runs `tailscale ip` and `ipconfig`, so
+        // off the async threads, and on this machine only (it says where the PC is to anyone who asks).
+        (&Method::GET, "/pair/info") => {
+            if local {
+                let bind = app.bind;
+                match tokio::task::spawn_blocking(move || netinfo::current(bind)).await {
+                    Ok(v) => json_resp(StatusCode::OK, &v),
+                    Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                }
+            } else {
+                error(StatusCode::FORBIDDEN, "the addresses are shown on the desktop only")
             }
         }
         (&Method::GET, "/pair/status") => json_resp(StatusCode::OK, &app.pairing.status()),

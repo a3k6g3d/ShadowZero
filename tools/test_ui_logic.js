@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -37,7 +37,7 @@ const factory = new Function('state', `
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -84,6 +84,20 @@ for (const n of ['cmd', 'read_file', 'edit_file', 'write_file', 'grep', 'search'
 }
 ok(t.toolGroupText(['vault', 'vault', 'read'], 1, false) === 'Used the notes vault 2 times, read 1 file · 1 failed', 'vault: two vault calls and a read in one group');
 ok(t.toolGroupText(['no-such-kind'], 0, false) === 'Used 1 tool', 'vault: a kind without a phrase does not throw');
+// ---- Settings -> Remote access: the addresses to type into the app (STATUS 191)
+{
+  const info = { port: 8081, reachable_from_network: true, tailscale: true, addresses: [{ kind: 'tailnet', host: '100.95.23.34', url: 'http://100.95.23.34:8081' }, { kind: 'lan', host: '10.0.0.2', url: 'http://10.0.0.2:8081' }] };
+  const h = t.pairAddressesHtml(info);
+  ok(h.indexOf('Tailscale') >= 0 && h.indexOf('Tailscale') < h.indexOf('Wi-Fi / LAN') && h.includes('http://100.95.23.34:8081') && h.includes('http://10.0.0.2:8081'), 'remote access: the Tailscale address is listed before the LAN one');
+  ok((h.match(/Copy<\/button>/g) || []).length === 2 && !h.includes('cannot reach it') && !h.includes('was not found'), 'remote access: a Copy button each and no warning when all is well');
+  const lo = t.pairAddressesHtml({ ...info, reachable_from_network: false });
+  ok(lo.includes('cannot reach it') && lo.includes('--host 0.0.0.0'), 'remote access: a server on 127.0.0.1 only is said to be unreachable, with the flag');
+  const nots = t.pairAddressesHtml({ ...info, tailscale: false, addresses: [info.addresses[1]] });
+  ok(nots.includes('Tailscale was not found') && nots.includes('http://10.0.0.2:8081'), 'remote access: no Tailscale on the PC is said, the LAN address still listed');
+  ok(t.pairAddressesHtml({ reachable_from_network: true, tailscale: false, addresses: [] }).includes('No network address was found'), 'remote access: no address at all is said');
+  const evil = t.pairAddressesHtml({ ...info, addresses: [{ kind: 'lan', host: 'x', url: 'http://"><img src=x onerror=alert(1)>' }] });
+  ok(!evil.includes('<img') && evil.includes('&lt;img'), 'remote access: an address is escaped');
+}
 t.setNotes('');
 {
   let sent = null;

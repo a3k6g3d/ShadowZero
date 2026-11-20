@@ -1496,7 +1496,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         </div>
         <div class="dcard">
           <h3>Remote access <span class="tag" id="set-pair-status">not paired</span></h3>
-          <p class="set-help">Let a phone or another machine on your network talk to ShadowZero. Start the server bound to your LAN address (<code>shadowzero serve MODEL --host 0.0.0.0:8081</code>, or a Tailscale address), then pair the device here. A paired device keeps the token it got when it paired and sends it with every request; nothing else can reach the API. This machine (127.0.0.1) always works without a token.</p>
+          <p class="set-help">Let a phone or another machine talk to ShadowZero: on your network, or from anywhere over Tailscale (install it on the PC and the phone, sign in to the same account, and use the Tailscale address below). The server must listen on the network (<code>shadowzero serve MODEL --host 0.0.0.0 --port 8081</code>; the launcher's extra flags take the same). Enter an address and the pairing pin in the app. A paired device keeps the token it got when it paired and sends it with every request; nothing else can reach the API. This machine (127.0.0.1) always works without a token.</p>
+          <div id="set-pair-addrs" class="set-help">Looking for this PC's addresses...</div>
           <div class="set-row">
             <button class="dash-btn" onclick="pairShowPin()">Show pairing pin</button>
             <button class="dash-btn" id="set-pair-unpair" onclick="pairUnpair()" style="display:none">Forget this device</button>
@@ -5175,6 +5176,30 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
         document.getElementById('set-pair-status').textContent = j.paired ? 'paired' : 'not paired';
         document.getElementById('set-pair-unpair').style.display = j.paired ? '' : 'none';
       } catch (_) {}
+      pairAddresses();
+    }
+    // the addresses to type into the app (netinfo.rs): Tailscale first, with a button that copies one
+    async function pairAddresses() {
+      const box = document.getElementById('set-pair-addrs');
+      if (!box) return;
+      try {
+        const r = await fetch('/pair/info');
+        if (!r.ok) throw new Error(String(r.status));
+        box.innerHTML = pairAddressesHtml(await r.json());
+      } catch (_) { box.textContent = 'This PC\'s addresses could not be read.'; }
+    }
+    function pairAddressesHtml(j) {
+      const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const rows = (j.addresses || []).map(a => '<div class="set-row"><span class="tag">' + (a.kind === 'tailnet' ? 'Tailscale' : 'Wi-Fi / LAN') + '</span>'
+        + '<code style="user-select:all">' + esc(a.url) + '</code><button class="dash-btn" data-url="' + esc(a.url) + '" onclick="pairCopy(this)">Copy</button></div>').join('');
+      let note = '';
+      if (j.reachable_from_network === false) note = '<p class="set-help" style="color:var(--warn,#e0a030)">The server listens on this PC only (127.0.0.1): a phone cannot reach it. Restart it with <code>--host 0.0.0.0</code>.</p>';
+      else if (!j.tailscale) note = '<p class="set-help">Tailscale was not found on this PC (no <code>tailscale ip</code>): install it and sign in to use the app away from home.</p>';
+      return (rows || '<p class="set-help">No network address was found.</p>') + note;
+    }
+    function pairCopy(btn) {
+      const text = btn.dataset.url || '';
+      if (text && navigator.clipboard) navigator.clipboard.writeText(text).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); }).catch(() => {});
     }
     function pairShowPin() {
       fetch('/pair/pin').then(r => r.json()).then(j => {
