@@ -3,10 +3,12 @@ package com.shadowzero.remote
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Person
@@ -26,7 +28,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val settings = Settings(applicationContext)
         setContent {
-            MaterialTheme {
+            val themeMode by settings.theme.collectAsState(initial = "system")
+            val dark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 val api = remember { Api("", "") }
                 var ready by remember { mutableStateOf(false) }
                 LaunchedEffect(Unit) {
@@ -47,7 +55,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun PairScreen(settings: Settings, api: Api, onPaired: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var url by remember { mutableStateOf("http://192.168.1.100:8081") }
+    val ctx = LocalContext.current
+    var url by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -61,14 +70,17 @@ fun PairScreen(settings: Settings, api: Api, onPaired: () -> Unit) {
         ) {
             Text("Connect to ShadowZero", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Start shadowzero-serve on the PC, open http://<PC-ip>:8081 there and press Pair to get a 4-digit PIN. " +
-                    "Enter that PIN here to pair this phone.",
+                "Install Tailscale on this phone and on the PC and sign in to the same account, then switch Tailscale on here. " +
+                    "On the PC open ShadowZero -> Settings -> Remote access: it shows the PC's Tailscale address and a 4-digit PIN. " +
+                    "Type that address and PIN below. (On your own Wi-Fi the PC's Wi-Fi address works too.)",
                 style = MaterialTheme.typography.bodyMedium
             )
             OutlinedTextField(
                 value = url, onValueChange = { url = it }, label = { Text("PC address") },
+                placeholder = { Text("100.x.x.x  (the Tailscale address)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
+            ConnectionTest(url)
             OutlinedTextField(
                 value = pin, onValueChange = { pin = it.filter { c -> c.isDigit() }.take(4) },
                 label = { Text("PIN (4 digits)") }, singleLine = true,
@@ -80,11 +92,12 @@ fun PairScreen(settings: Settings, api: Api, onPaired: () -> Unit) {
                     busy = true; err = null
                     scope.launch {
                         try {
-                            val tok = api.pair(url, pin)
-                            settings.save(url, tok)
+                            val base = normalizeAddress(url) ?: throw IllegalArgumentException(diagnoseBadAddress().text)
+                            val tok = api.pair(base, pin)
+                            settings.save(base, tok)
                             onPaired()
                         } catch (e: Exception) {
-                            err = e.message ?: e.toString()
+                            err = if (e is IllegalArgumentException) e.message else explainFailure(url, e, vpnActive(ctx))
                         } finally { busy = false }
                     }
                 }
@@ -108,16 +121,20 @@ fun MainScreen(api: Api, settings: Settings, onUnpair: () -> Unit) {
                     icon = { Icon(Icons.Default.Person, "Chat") }, label = { Text("Chat") })
                 NavigationBarItem(
                     selected = tab.value == 1, onClick = { tab.value = 1 },
-                    icon = { Icon(Icons.Default.Info, "Status") }, label = { Text("Status") })
+                    icon = { Icon(Icons.Default.Home, "Projects") }, label = { Text("Projects") })
                 NavigationBarItem(
                     selected = tab.value == 2, onClick = { tab.value = 2 },
+                    icon = { Icon(Icons.Default.Info, "Status") }, label = { Text("Status") })
+                NavigationBarItem(
+                    selected = tab.value == 3, onClick = { tab.value = 3 },
                     icon = { Icon(Icons.AutoMirrored.Filled.List, "Memory") }, label = { Text("Memory") })
             }
         }
     ) { pad ->
         when (tab.value) {
             0 -> ChatScreen(model, Modifier.padding(pad))
-            1 -> StatusScreen(api, settings, onUnpair, Modifier.padding(pad))
+            1 -> ProjectsScreen(api, model, { tab.value = 0 }, Modifier.padding(pad))
+            2 -> StatusScreen(api, settings, onUnpair, Modifier.padding(pad))
             else -> MemoryScreen(api, Modifier.padding(pad))
         }
     }

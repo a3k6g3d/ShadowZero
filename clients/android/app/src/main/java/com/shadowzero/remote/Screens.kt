@@ -1,6 +1,7 @@
 package com.shadowzero.remote
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -122,7 +123,7 @@ fun StatusScreen(api: Api, settings: Settings, onUnpair: () -> Unit, mod: Modifi
                 st = api.status().jsonObject
                 err = null
             } catch (e: Exception) {
-                err = e.message
+                err = explainFailure(api.baseUrl, e, vpnActive(ctx))
             }
             kotlinx.coroutines.delay(5000)
         }
@@ -134,7 +135,9 @@ fun StatusScreen(api: Api, settings: Settings, onUnpair: () -> Unit, mod: Modifi
             .padding(16.dp), Arrangement.spacedBy(8.dp)
     ) {
         Text("PC status", style = MaterialTheme.typography.headlineSmall)
-        err?.let { Text("not reachable: $it", color = MaterialTheme.colorScheme.error) }
+        err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Text("Connected to ${api.baseUrl}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ConnectionTest(api.baseUrl)
         st?.let { o ->
             fun s(k: String) = o[k]?.jsonPrimitive?.contentOrNull ?: "-"
             fun d(k: String) = o[k]?.jsonPrimitive?.doubleOrNull
@@ -159,6 +162,16 @@ fun StatusScreen(api: Api, settings: Settings, onUnpair: () -> Unit, mod: Modifi
                     busy = false
                 }
             }) { Text("Resume engine") }
+        }
+        val themeMode by settings.theme.collectAsState(initial = "system")
+        Text("Appearance", style = MaterialTheme.typography.titleSmall)
+        Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (v, l) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = themeMode == v, onClick = { scope.launch { settings.setTheme(v) } })
+                    Text(l)
+                }
+            }
         }
         OutlinedButton(onClick = {
             scope.launch { settings.clear(); onUnpair() }
@@ -222,5 +235,108 @@ fun MemoryScreen(api: Api, mod: Modifier) {
                 try { api.memoryAdd(kind, text); text = ""; refresh() } catch (e: Exception) { err = e.message }
             }
         }) { Text("Remember") }
+    }
+}
+
+@Composable
+fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modifier) {
+    val scope = rememberCoroutineScope()
+    var projects by remember { mutableStateOf<JsonArray>(buildJsonArray {}) }
+    var sessions by remember { mutableStateOf<JsonArray>(buildJsonArray {}) }
+    var err by remember { mutableStateOf<String?>(null) }
+    var showNew by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newDesc by remember { mutableStateOf("") }
+    suspend fun refresh() {
+        try {
+            projects = api.projectsList().jsonArray
+            sessions = api.sessionsList().jsonArray
+            err = null
+        } catch (e: Exception) { err = e.message }
+    }
+    LaunchedEffect(Unit) { refresh() }
+    Column(
+        mod
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp), Arrangement.spacedBy(10.dp)
+    ) {
+        Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+            Text("Projects on the PC", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            IconButton(onClick = { showNew = true }) { Icon(Icons.Default.Add, "New project") }
+        }
+        err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (showNew) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(value = newName, onValueChange = { newName = it },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Project name") })
+                    OutlinedTextField(value = newDesc, onValueChange = { newDesc = it },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Description (optional)") })
+                    Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            scope.launch {
+                                try { api.projectCreate(newName.trim(), newDesc.trim()); newName = ""; newDesc = ""; showNew = false; refresh() }
+                                catch (e: Exception) { err = e.message }
+                            }
+                        }) { Text("Create") }
+                        OutlinedButton(onClick = { showNew = false }) { Text("Cancel") }
+                    }
+                }
+            }
+        }
+        if (projects.isEmpty()) Text("No projects yet. Press + to make one.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        projects.forEach { p ->
+            val po = p.jsonObject
+            val pid = po["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+            val pname = po["name"]?.jsonPrimitive?.contentOrNull ?: "(unnamed)"
+            val pdesc = po["description"]?.jsonPrimitive?.contentOrNull ?: ""
+            val chats = sessions.filter {
+                it.jsonObject["project_id"]?.jsonPrimitive?.contentOrNull == pid
+            }
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(pname, style = MaterialTheme.typography.titleMedium)
+                            if (pdesc.isNotEmpty()) Text(pdesc, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = {
+                            scope.launch {
+                                try { api.projectDelete(pid); refresh() } catch (e: Exception) { err = e.message }
+                            }
+                        }) { Icon(Icons.Default.Delete, "Delete project") }
+                    }
+                    Button(onClick = { model.newChat(pid); onOpenChat() }) { Text("New chat here") }
+                    chats.forEach { c ->
+                        val co = c.jsonObject
+                        val cid = co["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                        val title = co["title"]?.jsonPrimitive?.contentOrNull ?: "(no title)"
+                        val n = co["n"]?.jsonPrimitive?.intOrNull ?: 0
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { scope.launch { model.openSession(cid, title, pid); onOpenChat() } }
+                                .padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(title, style = MaterialTheme.typography.bodyMedium)
+                                Text("$n messages", style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = {
+                                scope.launch {
+                                    try { api.sessionDelete(cid); refresh() } catch (e: Exception) { err = e.message }
+                                }
+                            }) { Icon(Icons.Default.Delete, "Delete chat") }
+                        }
+                    }
+                    if (chats.isEmpty()) Text("No chats in this project yet.",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 }

@@ -33,6 +33,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     val title: StateFlow<String> = _title
 
     private var sessionId: String? = null
+    private var projectId: String? = null
     private var runJob: Job? = null
     private var pending: List<ToolCard> = emptyList()
     private var lastRaw = ""
@@ -65,7 +66,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.value = e.message ?: e.toString()
+                _error.value = explain(e)
             } finally {
                 _busy.value = false; _stream.value = ""; ChatRunService.stop(app)
             }
@@ -95,10 +96,33 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
         ChatRunService.stop(app)
     }
 
-    fun newChat() {
+    /** A failed call as a sentence (a connection that did not work says what to do about it). */
+    private fun explain(e: Exception): String = explainFailure(api.baseUrl, e, vpnActive(app))
+
+    fun newChat(project: String? = null) {
         stop()
         _msgs.value = emptyList(); _cards.value = emptyList(); pending = emptyList()
-        sessionId = null; _title.value = "New chat"
+        sessionId = null; projectId = project; _title.value = "New chat"
+    }
+
+    /** Open an existing saved session (from the Projects tab) so the user can keep it going. */
+    suspend fun openSession(id: String, title: String?, project: String?) {
+        stop()
+        try {
+            val full = api.sessionGet(id).jsonObject
+            val hist = full["history"]?.jsonArray ?: buildJsonArray {}
+            _msgs.value = hist.mapNotNull { el ->
+                val o = el.jsonObject
+                val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                if (role == "system") return@mapNotNull null
+                Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "")
+            }
+            _cards.value = emptyList(); pending = emptyList()
+            sessionId = id; projectId = project
+            _title.value = title ?: "Chat"
+        } catch (e: Exception) {
+            _error.value = explain(e)
+        }
     }
 
     fun loadHistory(history: JsonArray) {
@@ -127,7 +151,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.value = e.message ?: e.toString()
+                _error.value = explain(e)
             } finally {
                 _busy.value = false; _stream.value = ""; ChatRunService.stop(app)
             }
@@ -232,6 +256,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             val body = buildJsonObject {
                 put("history", hist)
                 sessionId?.let { put("id", it) }
+                projectId?.let { put("project_id", it) }
             }
             val resp = api.sessionSave(body).jsonObject
             sessionId = resp["id"]?.jsonPrimitive?.contentOrNull ?: sessionId

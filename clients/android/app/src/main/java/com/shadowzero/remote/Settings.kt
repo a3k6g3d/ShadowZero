@@ -11,11 +11,14 @@ private val Context.dataStore by preferencesDataStore(name = "settings")
 
 val KEY_URL = stringPreferencesKey("url")
 val KEY_TOKEN = stringPreferencesKey("token")
+val KEY_THEME = stringPreferencesKey("theme")
 
-/** Saved server address + pairing token. */
+/** Saved server address, pairing token and appearance theme. */
 class Settings(private val ctx: Context) {
     val url: Flow<String> = ctx.dataStore.data.map { it[KEY_URL] ?: "" }
     val token: Flow<String> = ctx.dataStore.data.map { it[KEY_TOKEN] ?: "" }
+    /** "system" (follow the device), "light" or "dark". */
+    val theme: Flow<String> = ctx.dataStore.data.map { it[KEY_THEME] ?: "system" }
 
     suspend fun save(url: String, token: String) {
         ctx.dataStore.edit {
@@ -24,7 +27,15 @@ class Settings(private val ctx: Context) {
         }
     }
 
+    suspend fun setTheme(mode: String) {
+        ctx.dataStore.edit { it[KEY_THEME] = mode }
+    }
+
+    /** Unpair: drop the address and token but keep the chosen theme. */
     suspend fun clear() {
-        ctx.dataStore.edit { it.clear() }
+        ctx.dataStore.edit {
+            it.remove(KEY_URL)
+            it.remove(KEY_TOKEN)
+        }
     }
 }

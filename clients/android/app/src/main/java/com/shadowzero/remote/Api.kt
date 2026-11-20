@@ -15,6 +15,41 @@ val OK = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .build()
 
+/** A short-timeout client to ask "can I reach the PC?" (the chat's client never times out a read). */
+private val PROBE = OK.newBuilder()
+    .connectTimeout(5, TimeUnit.SECONDS)
+    .readTimeout(5, TimeUnit.SECONDS)
+    .callTimeout(8, TimeUnit.SECONDS)
+    .build()
+
+/**
+ * Can the PC be reached, and is it ShadowZero?  GET /pair/status answers 200 to every peer whenever the server runs (/health is 503 while the model loads and 500 after
+ * an engine error: the PC is reachable then too), and its JSON has `paired`.  Then /health says what the engine is doing.
+ */
+suspend fun probeServer(base: String): Probe = withContext(Dispatchers.IO) {
+    try {
+        val seen = PROBE.newCall(Request.Builder().url("$base/pair/status").get().build()).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            when {
+                !resp.isSuccessful -> Probe.Http(resp.code)
+                !text.contains("\"paired\"") -> Probe.Other("something answered at that address, but it isn't ShadowZero")
+                else -> null
+            }
+        }
+        if (seen != null) return@withContext seen
+        val engine = try {
+            PROBE.newCall(Request.Builder().url("$base/health").get().build()).execute().use { resp ->
+                (JSON.parseToJsonElement(resp.body?.string() ?: "{}") as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
+            }
+        } catch (e: Exception) {
+            null
+        }
+        Probe.Up(engine)
+    } catch (e: Exception) {
+        classify(e)
+    }
+}
+
 class Api(var baseUrl: String, var token: String) {
 
     private fun build(method: String, path: String, body: String? = null): Request {
@@ -70,8 +105,16 @@ class Api(var baseUrl: String, var token: String) {
     suspend fun sessionGet(id: String): JsonElement = json("GET", "/v1/sessions/$id")
     suspend fun sessionSave(body: JsonObject): JsonElement =
         json("POST", "/v1/sessions", JSON.encodeToString(JsonObject.serializer(), body))
+    suspend fun sessionDelete(id: String) = json("DELETE", "/v1/sessions/$id")
     suspend fun status(): JsonElement = json("GET", "/v1/status")
     suspend fun models(): JsonElement = json("GET", "/v1/models")
+
+    suspend fun projectsList(): JsonElement = json("GET", "/v1/projects")
+    suspend fun projectCreate(name: String, description: String): JsonElement =
+        json("POST", "/v1/projects", JSON.encodeToString(JsonObject.serializer(), buildJsonObject {
+            put("name", name); put("description", description)
+        }))
+    suspend fun projectDelete(id: String) = json("DELETE", "/v1/projects/$id")
 
     suspend fun executeTool(name: String, arguments: String): JsonObject =
         json("POST", "/v1/tools/execute", JSON.encodeToString(JsonObject.serializer(), buildJsonObject {
