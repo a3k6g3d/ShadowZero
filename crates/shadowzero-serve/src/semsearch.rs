@@ -15,8 +15,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const DIM: usize = 384;
+/// The share of the searched chunks that must have a vector before the meaning ranking is fused with the keywords (`Index::hybrid`).
+const MEANING_COVER: f32 = 0.9;
 const SEP: &str = "<#sep#>";
-const MAX_FILE_BYTES: u64 = 400_000;
+pub const MAX_FILE_BYTES: u64 = 400_000;
 const CHUNK_CHARS: usize = 900;
 const CHUNK_LINES: usize = 40;
 const OVERLAP_LINES: usize = 3;
@@ -54,7 +56,7 @@ const SKIP_DIRS: &[&str] = &[
     "$Recycle.Bin",
 ];
 /// More candidate files than this: the working folder is not a project (a home folder, a drive), and nothing is indexed.
-const MAX_FILES: usize = 5_000;
+pub const MAX_FILES: usize = 5_000;
 /// Files above this size are embedded after everything else.
 const BIG_FILE: u64 = 150_000;
 
@@ -315,40 +317,75 @@ fn fit_tokens(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-/// `text` cut into chunks of ~`CHUNK_LINES` lines / `CHUNK_CHARS` characters with `OVERLAP_LINES` of overlap: (first line number, 1-indexed; the chunk's text).
+/// How a source's text is cut into chunks: (first line number, 1-indexed; the chunk's text).
+pub type Chunker = fn(&str) -> Vec<(u32, String)>;
+
+/// `text` cut into chunks of ~`CHUNK_LINES` lines / `CHUNK_CHARS` characters with `OVERLAP_LINES` of overlap: (first line number, 1-indexed; the chunk's text).  A line longer than
+/// `LINE_CLIP` characters is clipped (code: the start of a long line says what it is).
 pub fn chunk_text(text: &str) -> Vec<(u32, String)> {
+    let segs: Vec<(u32, String)> = text.lines().enumerate().map(|(i, l)| (i as u32 + 1, l.chars().take(LINE_CLIP).collect())).collect();
+    group(&segs)
+}
+
+/// `chunk_text` for prose (the notes vault, STATUS 188): a markdown paragraph is one long line, and clipped at `LINE_CLIP` only its start was searchable (a
+/// STATUS entry of 2,900 characters kept 300); here a long line is wrapped at spaces into pieces of at most `LINE_CLIP` characters, each with the number of its
+/// line, and the front matter (`---` ... `---` at the top) is left out (its lines still count).
+pub fn chunk_prose(text: &str) -> Vec<(u32, String)> {
     let lines: Vec<&str> = text.lines().collect();
-    let clip = |l: &str| -> String { l.chars().take(LINE_CLIP).collect() };
+    let front_end = if lines.first().map(|l| l.trim_end()) == Some("---") {
+        lines.iter().enumerate().skip(1).take(60).find(|(_, l)| l.trim_end() == "---").map_or(0, |(k, _)| k + 1)
+    } else {
+        0
+    };
+    let mut segs: Vec<(u32, String)> = Vec::new();
+    for (i, l) in lines.iter().enumerate().skip(front_end) {
+        let n = i as u32 + 1;
+        if l.chars().count() <= LINE_CLIP {
+            segs.push((n, l.to_string()));
+            continue;
+        }
+        let mut cur = String::new();
+        for w in l.split_whitespace() {
+            // a word longer than a piece (a URL, a hash) is cut
+            let w: String = w.chars().take(LINE_CLIP).collect();
+            if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > LINE_CLIP {
+                segs.push((n, std::mem::take(&mut cur)));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(&w);
+        }
+        if !cur.is_empty() {
+            segs.push((n, cur));
+        }
+    }
+    group(&segs)
+}
+
+/// Pieces of text (each at most `LINE_CLIP` characters, with the number of the line it is from) grouped into chunks of ~`CHUNK_LINES` pieces / `CHUNK_CHARS` characters /
+/// `CHUNK_TOKENS` estimated tokens, with `OVERLAP_LINES` pieces of overlap; a chunk's number is its first piece's line.
+fn group(segs: &[(u32, String)]) -> Vec<(u32, String)> {
     let mut out = vec![];
     let mut i = 0;
-    while i < lines.len() {
+    while i < segs.len() {
         let (mut j, mut chars, mut toks) = (i, 0usize, 0usize);
-        while j < lines.len()
+        while j < segs.len()
             && j - i < CHUNK_LINES
-            && (j == i
-                || (chars + lines[j].chars().count().min(LINE_CLIP) < CHUNK_CHARS
-                    && toks + est_tokens(&clip(lines[j])) <= CHUNK_TOKENS))
+            && (j == i || (chars + segs[j].1.chars().count() < CHUNK_CHARS && toks + est_tokens(&segs[j].1) <= CHUNK_TOKENS))
         {
-            chars += lines[j].chars().count().min(LINE_CLIP) + 1;
-            toks += est_tokens(&clip(lines[j]));
+            chars += segs[j].1.chars().count() + 1;
+            toks += est_tokens(&segs[j].1);
             j += 1;
         }
-        let body = lines[i..j]
-            .iter()
-            .map(|l| clip(l))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body = segs[i..j].iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n");
         if !body.trim().is_empty() {
-            out.push((i as u32 + 1, body));
+            out.push((segs[i].0, body));
         }
-        if j >= lines.len() {
+        if j >= segs.len() {
             break;
         }
-        i = if j - i > OVERLAP_LINES {
-            j - OVERLAP_LINES
-        } else {
-            j
-        };
+        i = if j - i > OVERLAP_LINES { j - OVERLAP_LINES } else { j };
     }
     out
 }
@@ -535,8 +572,13 @@ impl Index {
 
     /// The best `k` chunks for a query: the keyword ranking (`keyword`) and, with a query vector, the meaning ranking (cosine, over the chunks that have a vector), fused by reciprocal
     /// rank (a chunk both put high wins; a chunk only one found still counts).  Each hit: the chunk and its keyword score and cosine where it has them.
+    ///
+    /// The meaning ranking counts only once at least `MEANING_COVER` of the searched chunks have a vector, or when the keywords find nothing: fused while it covered
+    /// a few, every chunk that had one got a rank's worth of score whatever it said and pushed the right keyword hits down (a vault of 189 notes searched while its
+    /// vectors were being made: the note a query was taken from came first for 1 of 27 queries; STATUS 188).
     pub fn hybrid(&self, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>) -> Vec<Hit<'_>> {
         let kw = self.keyword(query, under);
+        let qv = qv.filter(|_| kw.is_empty() || self.meaning_ready(under));
         let mut sem: Vec<(f32, usize)> = match qv {
             Some(q) => (0..self.chunks.len())
                 .filter(|&i| self.chunks[i].has_vector() && under.is_none_or(|u| self.chunks[i].src.starts_with(u)))
@@ -563,6 +605,16 @@ impl Index {
             .take(k)
             .map(|(i, (_, kw, sem))| Hit { src: &self.chunks[i].src, line: self.chunks[i].line, text: &self.chunks[i].text, keywords: kw, meaning: sem })
             .collect()
+    }
+
+    /// Whether enough of the chunks (under `under`) have a vector for the meaning ranking to be fair (`MEANING_COVER`).
+    pub fn meaning_ready(&self, under: Option<&str>) -> bool {
+        let (mut n, mut nv) = (0usize, 0usize);
+        for c in self.chunks.iter().filter(|c| under.is_none_or(|u| c.src.starts_with(u))) {
+            n += 1;
+            nv += c.has_vector() as usize;
+        }
+        n > 0 && nv as f32 >= MEANING_COVER * n as f32
     }
 
     /// (chunks, chunks with a vector).
@@ -667,7 +719,7 @@ pub struct Progress {
 const MAX_BAD_STREAK: usize = 3;
 const MAX_SPLIT_ERRORS: usize = 12;
 
-fn stamp_of(meta: &std::fs::Metadata) -> (u64, u64) {
+pub fn stamp_of(meta: &std::fs::Metadata) -> (u64, u64) {
     let m = meta
         .modified()
         .ok()
@@ -732,8 +784,8 @@ fn wordy(t: &str) -> bool {
 
 /// A source's text cut into chunks (without vectors, except those `old` holds for the same chunk text: only what changed in a file is embedded again).  A table of numbers is not
 /// worth a vector, and has no words to search for either: it is left out.
-fn chunks_of(src: &str, text: &str, old: &HashMap<String, Vec<i8>>) -> Vec<Chunk> {
-    chunk_text(text)
+fn chunks_of(src: &str, text: &str, old: &HashMap<String, Vec<i8>>, chunker: Chunker) -> Vec<Chunk> {
+    chunker(text)
         .into_iter()
         .filter(|(_, t)| wordy(t))
         .map(|(line, t)| {
@@ -828,6 +880,45 @@ fn fill_vectors(index: &Mutex<Index>, src: &str, emb: &dyn Embedder, progress: &
     done
 }
 
+/// `fill_vectors` over several sources at once: their chunks without a vector (up to `max`) in one embedder call (a burst of small files written one after
+/// another is one process, not one each).  Returns how many it embedded.
+fn fill_vectors_many(index: &Mutex<Index>, srcs: &[String], emb: &dyn Embedder, progress: &Progress, max: usize) -> usize {
+    if !usable(emb, progress) {
+        return 0;
+    }
+    let failed = progress.failed.lock().unwrap().clone();
+    let need: Vec<(String, u32, String)> = {
+        let ix = index.lock().unwrap();
+        ix.chunks
+            .iter()
+            .filter(|c| !c.has_vector() && srcs.contains(&c.src) && !failed.contains(&c.src))
+            .take(max)
+            .map(|c| (c.src.clone(), c.line, c.text.clone()))
+            .collect()
+    };
+    if need.is_empty() {
+        return 0;
+    }
+    let texts: Vec<String> = need.iter().map(|(s, _, t)| format!("{s}\n{t}")).collect();
+    let vecs = embed_tolerant(emb, &texts, progress);
+    let mut done = 0;
+    let mut ix = index.lock().unwrap();
+    for ((src, line, text), v) in need.iter().zip(vecs) {
+        match v {
+            Some(v) => {
+                if let Some(c) = ix.chunks.iter_mut().find(|c| c.src == *src && c.line == *line && c.text == *text) {
+                    c.v = quantize(&v);
+                    done += 1;
+                }
+            }
+            None => {
+                progress.failed.lock().unwrap().insert(src.clone());
+            }
+        }
+    }
+    done
+}
+
 /// Brings `index` up to date with the files under `root`.  First the text of everything new or changed goes into the index (keyword search works from then on: seconds), then the
 /// vectors are made, file by file, recently changed first, with `pause` slept between files (the build runs beside the engine); the embedder failing on a text leaves that chunk without
 /// a vector and does not stop the build.  Drops what is gone.  Returns the number of files whose text was (re)indexed.
@@ -839,7 +930,20 @@ pub fn build(
     pause: Duration,
     save_to: Option<&Path>,
 ) -> Result<usize, String> {
-    let files = scan_files(root);
+    build_files(index, progress, root, scan_files(root), chunk_text, emb, pause, save_to)
+}
+
+/// `build` over a list of files already found (`scan_files`, or the notes vault's own scan).
+pub fn build_files(
+    index: &Mutex<Index>,
+    progress: &Progress,
+    root: &Path,
+    files: Vec<(String, PathBuf, (u64, u64))>,
+    chunker: Chunker,
+    emb: &dyn Embedder,
+    pause: Duration,
+    save_to: Option<&Path>,
+) -> Result<usize, String> {
     if files.len() > MAX_FILES {
         return Err(format!("the working folder ({}) holds more than {MAX_FILES} files to index: start ShadowZero from a project folder", root.display()));
     }
@@ -868,7 +972,7 @@ pub fn build(
                 let text = String::from_utf8_lossy(&b).to_string();
                 let mut ix = index.lock().unwrap();
                 let old = old_vectors(&ix, rel);
-                let chunks = chunks_of(rel, &text, &old);
+                let chunks = chunks_of(rel, &text, &old, chunker);
                 let all_have = chunks.iter().all(|c| c.has_vector());
                 ix.chunks.retain(|c| &c.src != rel);
                 ix.chunks.extend(chunks);
@@ -927,7 +1031,7 @@ pub fn add_outputs(index: &Mutex<Index>, ids: &[u64], load: &dyn Fn(u64) -> Opti
             continue;
         }
         let Some(text) = load(*id) else { continue };
-        let chunks = chunks_of(&src, &text, &HashMap::new());
+        let chunks = chunks_of(&src, &text, &HashMap::new(), chunk_text);
         added += chunks.len();
         index.lock().unwrap().replace(&src, (0, text.len() as u64), chunks);
     }
@@ -955,8 +1059,15 @@ pub fn embed_outputs(index: &Mutex<Index>, emb: &dyn Embedder, progress: &Progre
     done
 }
 
+const FILE_HINT: &str = "(read more of a file with read_file path=..., start=..., end=...; of an output with recall id=N)";
+
 /// A query answered: the best chunks as text.
 pub fn answer(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, note: &str) -> String {
+    answer_with(index, query, qv, k, under, note, FILE_HINT)
+}
+
+/// `answer`, with `hint` (how to read more of a hit) after the hits.
+pub fn answer_with(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, note: &str, hint: &str) -> String {
     let hits = index.hybrid(query, qv, k, under);
     if hits.is_empty() {
         return format!("nothing indexed matches{}{}", under.map_or(String::new(), |u| format!(" under {u}")), note);
@@ -979,22 +1090,46 @@ pub fn answer(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: O
             shown.iter().map(|l| format!("   {l}")).collect::<Vec<_>>().join("\n")
         ));
     }
-    out.push_str("(read more of a file with read_file path=..., start=..., end=...; of an output with recall id=N)");
+    out.push_str(hint);
     out.push_str(note);
     out
 }
 
-// ---- the tool: one index per working folder, built on a background thread
+// ---- the tools: one index per searched folder (the working folder for `search`, the notes vault for `note_search`), built on a background thread
 
-struct Global {
-    index: Mutex<Index>,
-    progress: Progress,
-    root: PathBuf,
-    cache: PathBuf,
-    last_scan: Mutex<Option<Instant>>,
+/// No embedder: searches answer by keywords (tests, and a corpus that must not start the embedder).
+pub fn no_embedder() -> &'static dyn Embedder {
+    static NONE: NoEmbedder = NoEmbedder;
+    &NONE
 }
 
-static GLOBAL: OnceLock<Global> = OnceLock::new();
+/// The embedder, found once (`Llama::find`): the real one or a stand-in that is not `available()`.
+pub fn embedder() -> (&'static dyn Embedder, Option<&'static Llama>) {
+    static EMB: OnceLock<Option<Llama>> = OnceLock::new();
+    static NONE: NoEmbedder = NoEmbedder;
+    let llama: Option<&'static Llama> = EMB.get_or_init(Llama::find).as_ref();
+    match llama {
+        Some(l) => (l, Some(l)),
+        None => (&NONE, None),
+    }
+}
+
+/// The files of one folder to search, how they are found (`scan`), their index (on disk under the tool cache, refreshed on a thread at most every `every`).
+pub struct Corpus {
+    pub index: Mutex<Index>,
+    pub progress: Progress,
+    pub root: PathBuf,
+    cache: PathBuf,
+    last_scan: Mutex<Option<Instant>>,
+    scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>,
+    chunker: Chunker,
+    every: Duration,
+    /// Writes of the index to disk wait for this (the refresh thread and the embedding worker both save).
+    saving: Mutex<()>,
+    /// Sources written through `upsert` whose vectors are still to be made, and whether the one worker that makes them is running.
+    embed_queue: Mutex<Vec<String>>,
+    embed_running: AtomicBool,
+}
 
 fn cache_path(root: &Path, model_id: &str) -> PathBuf {
     let base = std::env::var_os("SHADOWZERO_TOOL_LOG_DIR")
@@ -1014,6 +1149,181 @@ fn cache_path(root: &Path, model_id: &str) -> PathBuf {
     base.join(format!("semindex-{h:016x}.bin"))
 }
 
+impl Corpus {
+    /// The corpus of `root` (one per folder for the life of the process; the first call loads its index from disk).
+    pub fn of(root: &Path, scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>, chunker: Chunker, every: Duration) -> &'static Corpus {
+        static ALL: Mutex<Vec<&'static Corpus>> = Mutex::new(Vec::new());
+        let mut all = ALL.lock().unwrap();
+        if let Some(c) = all.iter().find(|c| c.root == root) {
+            return c;
+        }
+        // the index of a model's vectors is not another's; with no embedder the cache is the keyword-only one
+        let model = embedder().1.map_or("keywords".to_string(), |l| l.model_id());
+        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(root.to_path_buf(), cache_path(root, &model), scan, chunker, every)));
+        all.push(c);
+        c
+    }
+
+    /// A corpus with its index file at `cache` (loaded when it is there).
+    pub fn new(root: PathBuf, cache: PathBuf, scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>, chunker: Chunker, every: Duration) -> Corpus {
+        Corpus {
+            index: Mutex::new(Index::load(&cache).unwrap_or_default()),
+            progress: Progress::default(),
+            root,
+            cache,
+            last_scan: Mutex::new(None),
+            scan,
+            chunker,
+            every,
+            saving: Mutex::new(()),
+            embed_queue: Mutex::new(Vec::new()),
+            embed_running: AtomicBool::new(false),
+        }
+    }
+
+    fn save(&self) {
+        let _g = self.saving.lock().unwrap();
+        // the bytes are made under the index lock, written without it
+        let _ = self.index.lock().unwrap().save(&self.cache);
+    }
+
+    /// Starts a refresh on a thread when the last one is older than `every`, then waits (up to `wait_secs`, `wait_empty_secs` while the index is empty) for the text of
+    /// what changed to be in: keyword search is current when this returns, the vectors follow.
+    pub fn refresh(&'static self, emb: &'static dyn Embedder, wait_empty_secs: u64, wait_secs: u64) {
+        let stale = self.last_scan.lock().unwrap().is_none_or(|t| t.elapsed() > self.every);
+        if stale && !self.progress.building.swap(true, Ordering::SeqCst) {
+            *self.last_scan.lock().unwrap() = Some(Instant::now());
+            self.progress.text_ready.store(false, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let files = (self.scan)(&self.root);
+                let r = build_files(&self.index, &self.progress, &self.root, files, self.chunker, emb, Duration::from_millis(30), Some(&self.cache));
+                match r {
+                    Ok(n) => {
+                        *self.progress.error.lock().unwrap() = None;
+                        if n > 0 || !self.cache.exists() {
+                            self.save();
+                        }
+                    }
+                    Err(e) => *self.progress.error.lock().unwrap() = Some(e),
+                }
+                self.progress.text_ready.store(true, Ordering::SeqCst);
+                self.progress.building.store(false, Ordering::SeqCst);
+            });
+        }
+        let wait = if self.index.lock().unwrap().is_empty() { wait_empty_secs } else { wait_secs };
+        let t0 = Instant::now();
+        while self.progress.building.load(Ordering::SeqCst) && !self.progress.text_ready.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(wait) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One source (a file just written: `rel` under the root) put in the index now, so a search finds it at once; its vectors are made by the corpus's one worker
+    /// thread (a queue: a burst of writes is a few embedder calls, never one process each at once), which saves the index when the queue is empty.
+    pub fn upsert(&'static self, rel: &str, text: &str, stamp: (u64, u64), emb: &'static dyn Embedder) {
+        let all_have = {
+            let mut ix = self.index.lock().unwrap();
+            let old = old_vectors(&ix, rel);
+            let chunks = chunks_of(rel, text, &old, self.chunker);
+            let all_have = chunks.iter().all(|c| c.has_vector());
+            ix.replace(rel, stamp, chunks);
+            all_have
+        };
+        self.progress.failed.lock().unwrap().remove(rel);
+        if all_have || !usable(emb, &self.progress) {
+            return;
+        }
+        {
+            let mut q = self.embed_queue.lock().unwrap();
+            if !q.iter().any(|r| r == rel) {
+                q.push(rel.to_string());
+            }
+        }
+        if self.embed_running.swap(true, Ordering::SeqCst) {
+            return; // the worker takes it
+        }
+        std::thread::spawn(move || {
+            loop {
+                let batch: Vec<String> = {
+                    let mut q = self.embed_queue.lock().unwrap();
+                    let n = q.len().min(16);
+                    q.drain(..n).collect()
+                };
+                if batch.is_empty() {
+                    self.embed_running.store(false, Ordering::SeqCst);
+                    // a source queued between the drain and the store: take it, unless another worker just started for it
+                    if !self.embed_queue.lock().unwrap().is_empty() && !self.embed_running.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    break;
+                }
+                while usable(emb, &self.progress) && fill_vectors_many(&self.index, &batch, emb, &self.progress, CHUNKS_PER_CALL) > 0 {}
+            }
+            self.save();
+        });
+    }
+
+    /// Whether the embedding worker has sources left (tests and the benchmark wait for it).
+    pub fn embedding(&self) -> bool {
+        self.embed_running.load(Ordering::SeqCst) || !self.embed_queue.lock().unwrap().is_empty()
+    }
+
+    /// A source gone (a file deleted or moved): out of the index now.
+    pub fn remove(&self, rel: &str) {
+        self.index.lock().unwrap().forget(rel);
+    }
+
+    /// Every source under `prefix` (a folder moved): out of the index now.
+    pub fn remove_prefix(&self, prefix: &str) {
+        let mut ix = self.index.lock().unwrap();
+        ix.chunks.retain(|c| !c.src.starts_with(prefix));
+        ix.seen.retain(|s, _| !s.starts_with(prefix));
+    }
+
+    /// The query's vector, when the embedder can give one; else why not (the answer is then by keywords and says so).
+    pub fn query_vector(&self, emb: &dyn Embedder, query: &str) -> (Option<Vec<f32>>, Option<String>) {
+        if !emb.available() {
+            (None, Some("the embedder was not found".to_string()))
+        } else if self.progress.embed_off.load(Ordering::Relaxed) {
+            (None, Some("the embedder failed several times in a row and was switched off until ShadowZero restarts".to_string()))
+        } else {
+            match emb.embed_query(&fit_tokens(query, EMBED_TOKENS)) {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(format!("the embedder failed ({e})"))),
+            }
+        }
+    }
+
+    /// The best `k` hits for `query` as text (`answer_with`), with notes on what the answer could not cover (keywords only, an index still being built, a failed refresh).
+    pub fn answer(&self, emb: &dyn Embedder, query: &str, k: usize, under: Option<&str>, hint: &str) -> String {
+        // the query's vector only when the meaning ranking will be used (`hybrid`): making it is half a second of the embedder
+        let wanted = {
+            let ix = self.index.lock().unwrap();
+            ix.meaning_ready(under) || ix.keyword(query, under).is_empty()
+        };
+        let (qv, why_not) = if wanted { self.query_vector(emb, query) } else { (None, None) };
+        let ix = self.index.lock().unwrap();
+        let (n, nv) = ix.counts();
+        let mut note = String::new();
+        if let Some(w) = &why_not {
+            note.push_str(&format!("\n(keyword results only: {w})"));
+        } else if nv < n && ix.meaning_ready(under) {
+            note.push_str(&format!("\n(meaning search covers {nv} of {n} chunks so far; the rest are found by keywords only)"));
+        } else if nv < n {
+            note.push_str(&format!("\n(keyword results: the meaning search joins in when most chunks have their vectors, {nv} of {n} so far)"));
+        }
+        if self.progress.building.load(Ordering::SeqCst) && !self.progress.text_ready.load(Ordering::SeqCst) {
+            note.push_str(&format!(
+                "\n(the index is still being built: {} of {} changed files done, so results may be incomplete; ask again in a minute)",
+                self.progress.done.load(Ordering::Relaxed),
+                self.progress.total.load(Ordering::Relaxed)
+            ));
+        } else if let Some(e) = self.progress.error.lock().unwrap().clone() {
+            note.push_str(&format!("\n(the last refresh of the index failed: {e})"));
+        }
+        answer_with(&ix, query, qv.as_deref(), k, under, &note, hint)
+    }
+}
+
 /// The `search` tool: `query`, optional `max_results` (default 6) and `path` (only under this folder or file).  By keywords (BM25: ready as soon as the files are read) and by meaning
 /// (the embedder, when there is one and it works), fused; the answer says which it is.
 pub fn tool(args: &Value, output_ids: &[u64], load_output: &dyn Fn(u64) -> Option<String>) -> Result<String, String> {
@@ -1023,73 +1333,14 @@ pub fn tool(args: &Value, output_ids: &[u64], load_output: &dyn Fn(u64) -> Optio
     }
     let k = args.get("max_results").and_then(Value::as_u64).unwrap_or(6).clamp(1, 15) as usize;
     let under = args.get("path").and_then(Value::as_str).map(|p| p.replace('\\', "/").trim_start_matches("./").to_string()).filter(|p| !p.is_empty());
-    static EMB: OnceLock<Option<Llama>> = OnceLock::new();
-    let llama: Option<&'static Llama> = EMB.get_or_init(Llama::find).as_ref();
-    static NONE: NoEmbedder = NoEmbedder;
-    let emb: &'static dyn Embedder = match llama {
-        Some(l) => l,
-        None => &NONE,
-    };
-    let g = GLOBAL.get_or_init(|| {
-        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        // the index of a model's vectors is not another's; with no embedder the cache is the keyword-only one
-        let cache = cache_path(&root, &llama.map_or("keywords".to_string(), |l| l.model_id()));
-        Global { index: Mutex::new(Index::load(&cache).unwrap_or_default()), progress: Progress::default(), root, cache, last_scan: Mutex::new(None) }
-    });
+    let (emb, _) = embedder();
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let g = Corpus::of(&root, scan_files, chunk_text, Duration::from_secs(30));
     // refresh: a scan at most every 30 s, on a thread; the first call waits a while for the text to be in, later ones for a short while
-    let stale = g.last_scan.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(30));
-    if stale && !g.progress.building.swap(true, Ordering::SeqCst) {
-        *g.last_scan.lock().unwrap() = Some(Instant::now());
-        std::thread::spawn(move || {
-            let r = build(&g.index, &g.progress, &g.root, emb, Duration::from_millis(30), Some(&g.cache));
-            match r {
-                Ok(n) => {
-                    *g.progress.error.lock().unwrap() = None;
-                    if n > 0 || !g.cache.exists() {
-                        let _ = g.index.lock().unwrap().save(&g.cache);
-                    }
-                }
-                Err(e) => *g.progress.error.lock().unwrap() = Some(e),
-            }
-            g.progress.building.store(false, Ordering::SeqCst);
-        });
-    }
-    let wait = if g.index.lock().unwrap().is_empty() { 12 } else { 6 };
-    let t0 = Instant::now();
-    while g.progress.building.load(Ordering::SeqCst) && !g.progress.text_ready.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(wait) {
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    g.refresh(emb, 12, 6);
     add_outputs(&g.index, output_ids, load_output);
     embed_outputs(&g.index, emb, &g.progress, 40);
-    // the query's vector, when the embedder can give one; if not the answer is by keywords and says so
-    let (qv, why_not): (Option<Vec<f32>>, Option<String>) = if !emb.available() {
-        (None, Some("the embedder was not found".to_string()))
-    } else if g.progress.embed_off.load(Ordering::Relaxed) {
-        (None, Some("the embedder failed several times in a row and was switched off until ShadowZero restarts".to_string()))
-    } else {
-        match emb.embed_query(&fit_tokens(&query, EMBED_TOKENS)) {
-            Ok(v) => (Some(v), None),
-            Err(e) => (None, Some(format!("the embedder failed ({e})"))),
-        }
-    };
-    let ix = g.index.lock().unwrap();
-    let (n, nv) = ix.counts();
-    let mut note = String::new();
-    if let Some(w) = &why_not {
-        note.push_str(&format!("\n(keyword results only: {w})"));
-    } else if nv < n {
-        note.push_str(&format!("\n(meaning search covers {nv} of {n} chunks so far; the rest are found by keywords only)"));
-    }
-    if g.progress.building.load(Ordering::SeqCst) {
-        note.push_str(&format!(
-            "\n(the index is still being built: {} of {} changed files done, so results may be incomplete; ask again in a minute)",
-            g.progress.done.load(Ordering::Relaxed),
-            g.progress.total.load(Ordering::Relaxed)
-        ));
-    } else if let Some(e) = g.progress.error.lock().unwrap().clone() {
-        note.push_str(&format!("\n(the last refresh of the index failed: {e})"));
-    }
-    Ok(answer(&ix, &query, qv.as_deref(), k, under.as_deref(), &note))
+    Ok(g.answer(emb, &query, k, under.as_deref(), FILE_HINT))
 }
 
 #[cfg(test)]
@@ -1190,14 +1441,28 @@ mod tests {
             g.chunks.push(Chunk::new("b.rs".into(), 1, b.into(), v(b)));
             g.chunks.push(Chunk::new("c.rs".into(), 1, "latency percentiles are computed from the recent requests".into(), vec![])); // no vector
         }
-        let g = ix.lock().unwrap();
         let q = Fake.embed(&["latency percentiles".to_string()]).unwrap().pop().unwrap();
+        {
+            // 2 of 3 chunks have a vector: under `MEANING_COVER`, the answer is by keywords (the meaning ranking would favour the chunks that have one)
+            let g = ix.lock().unwrap();
+            assert_eq!(g.counts(), (3, 2));
+            assert!(!g.meaning_ready(None));
+            let h = g.hybrid("latency percentiles", Some(&q), 3, None);
+            let srcs: Vec<&str> = h.iter().map(|x| x.src).collect();
+            assert!(srcs.contains(&"a.rs") && srcs.contains(&"c.rs"), "{srcs:?}: the vectorless chunk is found by its words");
+            assert!(h.iter().all(|x| x.meaning.is_none()), "keywords only while the vectors are being made");
+            // words that match nothing: the meaning ranking answers with what it has
+            let h = g.hybrid("zzz", Some(&q), 3, None);
+            assert!(!h.is_empty() && h.iter().all(|x| x.meaning.is_some()));
+        }
+        // every chunk has its vector: fused
+        let mut g = ix.lock().unwrap();
+        let c = "latency percentiles are computed from the recent requests";
+        g.chunks[2].v = quantize(&Fake.embed(&[c.to_string()]).unwrap()[0]);
         let h = g.hybrid("latency percentiles", Some(&q), 3, None);
         let srcs: Vec<&str> = h.iter().map(|x| x.src).collect();
-        assert!(srcs.contains(&"a.rs") && srcs.contains(&"c.rs"), "{srcs:?}: the vectorless chunk is found by its words");
-        assert!(h.iter().find(|x| x.src == "a.rs").unwrap().meaning.is_some());
-        assert!(h.iter().find(|x| x.src == "c.rs").unwrap().meaning.is_none());
-        assert_eq!(g.counts(), (3, 2));
+        assert!(srcs.contains(&"a.rs") && srcs.contains(&"c.rs"), "{srcs:?}");
+        assert!(h.iter().find(|x| x.src == "a.rs").unwrap().meaning.is_some() && h.iter().find(|x| x.src == "c.rs").unwrap().meaning.is_some());
     }
 
     #[test]
@@ -1566,5 +1831,63 @@ mod tests {
             assert_eq!(hits[0], want, "query {q:?}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The bag-of-words embedder, slowed down, counting its calls and how many run at once.
+    struct OneAtATime {
+        calls: AtomicUsize,
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+    impl Embedder for OneAtATime {
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(n, Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            let r = Fake.embed(texts);
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            r
+        }
+    }
+
+    #[test]
+    fn a_burst_of_written_files_is_embedded_by_one_worker_in_few_calls() {
+        // a benchmark that wrote 189 notes in a row had started 190 embedder processes at once (one thread a write; STATUS 188)
+        let d = std::env::temp_dir().join(format!("sz-burst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(d.clone(), d.join("ix.bin"), scan_files, chunk_text, Duration::from_secs(3600))));
+        let emb: &'static OneAtATime = Box::leak(Box::new(OneAtATime { calls: AtomicUsize::new(0), now: AtomicUsize::new(0), most: AtomicUsize::new(0) }));
+        for i in 0..100 {
+            c.upsert(&format!("n{i}.md"), &format!("note number {i} about kernels and experts and slots"), (1, 1), emb);
+        }
+        let t0 = Instant::now();
+        while c.embedding() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (n, nv) = c.index.lock().unwrap().counts();
+        assert_eq!((n, nv), (100, 100), "every chunk has its vector");
+        assert_eq!(emb.most.load(Ordering::SeqCst), 1, "one embedder call at a time");
+        assert!(emb.calls.load(Ordering::SeqCst) <= 20, "{} calls for 100 small files", emb.calls.load(Ordering::SeqCst));
+        assert!(d.join("ix.bin").is_file(), "the index is saved when the queue is empty");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prose_is_wrapped_not_clipped_and_its_front_matter_left_out() {
+        let para: String = (0..400).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let text = format!("---\ncreated: 2026-11-20T08:35\ntags: [x]\n---\n# Title\n\n{para}\nlast line");
+        let c = chunk_prose(&text);
+        let all: String = c.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("word0 ") && all.contains("word399"), "the end of a long paragraph is indexed");
+        assert!(!all.contains("created:") && !all.contains("tags:"), "no front matter");
+        assert_eq!(c[0].0, 5, "the first chunk starts at the title's line");
+        assert!(c.iter().all(|x| x.1.lines().all(|l| l.chars().count() <= LINE_CLIP)));
+        assert!(c.iter().all(|x| est_tokens(&x.1) <= EMBED_TOKENS), "every chunk fits the embedder");
+        assert!(c.iter().skip(1).all(|x| (5..=8).contains(&x.0)), "a piece of the paragraph carries the paragraph's line");
+        // an unclosed --- is not front matter; short text is as chunk_text has it
+        assert_eq!(chunk_prose("---\nnot front matter")[0].1, "---\nnot front matter");
+        assert_eq!(chunk_prose("a\nb"), chunk_text("a\nb"));
     }
 }

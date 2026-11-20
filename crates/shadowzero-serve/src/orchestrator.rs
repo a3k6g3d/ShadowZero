@@ -319,6 +319,28 @@ const ARGUMENT_ALIASES: &[(&str, &str, &str)] = &[
     ("search", "folder", "path"),
     ("search", "directory", "path"),
     ("cmd", "timeout", "timeout_secs"),
+    ("note_write", "name", "path"),
+    ("note_write", "title", "path"),
+    ("note_write", "file", "path"),
+    ("note_write", "note", "path"),
+    ("note_write", "content", "text"),
+    ("note_write", "body", "text"),
+    ("note_write", "newText", "text"),
+    ("note_write", "new_text", "text"),
+    ("note_write", "oldText", "find"),
+    ("note_write", "old_text", "find"),
+    ("note_write", "action", "mode"),
+    ("note_read", "name", "path"),
+    ("note_read", "title", "path"),
+    ("note_read", "file", "path"),
+    ("note_read", "note", "path"),
+    ("note_read", "start_line", "start"),
+    ("note_read", "end_line", "end"),
+    ("note_search", "q", "query"),
+    ("note_search", "text", "query"),
+    ("note_search", "limit", "max_results"),
+    ("note_search", "k", "max_results"),
+    ("note_search", "path", "folder"),
 ];
 
 pub fn coerce_arguments(name: &str, arguments: &Value) -> Value {
@@ -386,6 +408,8 @@ pub fn execute_tool_with_cancel(inv: &ToolInvocation, cancel: &AtomicBool) -> To
     if !r.is_error
         && inv.name != "recall"
         && inv.name != "search"
+        && inv.name != "note_read"
+        && inv.name != "note_search"
         && r.output.chars().count() > toollog::LOGGED_MIN
     {
         if let Some(id) = toollog::save(&r.output) {
@@ -770,6 +794,21 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
             }
         }
 
+        "note_write" | "note_read" | "note_search" if crate::vault::enabled() => match crate::vault::run(&inv.name, &inv.arguments) {
+            Ok(s) => ToolResult {
+                name: inv.name.clone(),
+                output: s,
+                is_error: false,
+                images: vec![],
+            },
+            Err(e) => ToolResult {
+                name: inv.name.clone(),
+                output: format!("error: {e}"),
+                is_error: true,
+                images: vec![],
+            },
+        },
+
         "search" => match crate::semsearch::tool(&inv.arguments, &toollog::ids(), &toollog::load) {
             Ok(s) => ToolResult {
                 name: inv.name.clone(),
@@ -1119,6 +1158,11 @@ fn finish_enabled_from(v: Option<&str>) -> bool {
 /// ShadowZero's own tools and those of the MCP servers that are up (`mcp.rs`).
 pub fn tool_definitions() -> Value {
     let mut v = builtin_tool_definitions_with(finish_tool_enabled());
+    if crate::vault::enabled() {
+        v.as_array_mut()
+            .expect("an array")
+            .extend(crate::vault::tool_definitions());
+    }
     v.as_array_mut()
         .expect("an array")
         .extend(crate::pc_control::tool_definitions());

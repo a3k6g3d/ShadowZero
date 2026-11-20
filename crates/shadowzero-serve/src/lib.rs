@@ -21,6 +21,7 @@ pub mod sampler;
 pub mod semsearch;
 pub mod telemetry;
 pub mod ui;
+pub mod vault;
 pub mod vision;
 pub mod webtools;
 
@@ -310,6 +311,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
         }
         (&Method::GET, "/v1/tools") => json_resp(StatusCode::OK, &orchestrator::tool_definitions()),
         (&Method::GET, "/v1/memory") => json_resp(StatusCode::OK, &memory::list()),
+        (&Method::GET, "/v1/vault") => match tokio::task::spawn_blocking(vault::info).await {
+            Ok(v) => json_resp(StatusCode::OK, &v),
+            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        },
         (&Method::GET, "/v1/browser/screenshot") => {
             // blocking: the browser server answers in a second or two
             match tokio::task::spawn_blocking(mcp::screenshot).await {
@@ -1178,7 +1183,22 @@ async fn projects_api(req: Request<Incoming>, path: &str) -> Response<Body> {
     }
     match method {
         Method::PUT => {
-            match tokio::task::spawn_blocking(move || sessions::update_project(&id, &body)).await {
+            // a renamed project's folder of the notes vault follows it
+            let name_of = |id: &str| sessions::list_projects().into_iter().find(|p| p.get("id").and_then(Value::as_str) == Some(id)).and_then(|p| p.get("name").and_then(Value::as_str).map(str::to_string));
+            match tokio::task::spawn_blocking(move || {
+                let old = name_of(&id);
+                let r = sessions::update_project(&id, &body);
+                if let (Ok(p), Some(old)) = (&r, old) {
+                    if let Some(new) = p.get("name").and_then(Value::as_str) {
+                        if new != old {
+                            vault::rename_project(&old, new);
+                        }
+                    }
+                }
+                r
+            })
+            .await
+            {
                 Ok(Ok(p)) => json_resp(StatusCode::OK, &p),
                 Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -1215,6 +1235,8 @@ async fn tool_execute(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
         .unwrap_or("")
         .to_string();
     let arguments = v.get("arguments").cloned().unwrap_or(Value::Null);
+    // the chat's project (the page sends its id beside the call): the folder of the notes vault the note tools work in
+    let project_id = v.get("project_id").and_then(Value::as_str).map(str::to_string);
     let inv = orchestrator::ToolInvocation { name, arguments };
     // a tool can take a while (a command, a web page, an MCP server): not on the server's async threads.
     // Dropping this handler (e.g. client aborts /v1/tools/execute on Stop / Send now) signals the tool to terminate cleanly.
@@ -1229,7 +1251,13 @@ async fn tool_execute(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
     let cancel_bg = Arc::clone(&cancel);
     let name = inv.name.clone();
     let res = tokio::task::spawn_blocking(move || {
-        orchestrator::execute_tool_with_cancel(&inv, &cancel_bg)
+        let project = project_id.filter(|_| inv.name.starts_with("note_")).and_then(|id| {
+            sessions::list_projects()
+                .into_iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .and_then(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+        });
+        vault::with_project(project, || orchestrator::execute_tool_with_cancel(&inv, &cancel_bg))
     })
     .await
     .unwrap_or_else(|e| orchestrator::ToolResult {

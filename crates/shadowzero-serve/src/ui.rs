@@ -1490,6 +1490,11 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <div id="set-suggest"></div>
         </div>
         <div class="dcard">
+          <h3>Notes vault <span class="tag" id="set-vault-count">--</span></h3>
+          <p class="set-help">Notes ShadowZero writes with its note tools: plain markdown files that last across chats, one folder per project (General for chats outside a project), linked with [[name]]. Open the folder in Obsidian with <strong>Open folder as vault</strong> to read, edit, link and graph them; ShadowZero reads your changes. Deleted notes go to the vault's .trash folder.</p>
+          <div class="set-row"><code id="set-vault-path" style="user-select:all;word-break:break-all">--</code><button class="dash-btn" onclick="copyVaultPath()">Copy path</button></div>
+        </div>
+        <div class="dcard">
           <h3>Remote access <span class="tag" id="set-pair-status">not paired</span></h3>
           <p class="set-help">Let a phone or another machine on your network talk to ShadowZero. Start the server bound to your LAN address (<code>shadowzero serve MODEL --host 0.0.0.0:8081</code>, or a Tailscale address), then pair the device here. A paired device keeps the token it got when it paired and sends it with every request; nothing else can reach the API. This machine (127.0.0.1) always works without a token.</p>
           <div class="set-row">
@@ -1758,9 +1763,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     let toolsEnabled = localStorage.getItem('shadow_tools_enabled') !== 'false';
     // The persona is the part the user edits (who ShadowZero is, how it talks); ENGINE_RULES is how its tools and its small context window work: owned by the app, updated with it, added
     // after the persona when tools are on.  LEGACY_PERSONA is the one-piece default of before STATUS 122 (kept to recognise a saved copy of it and to run the old arm of the A-B test).
-    const LEGACY_PERSONA = "You are ShadowZero, a capable AI assistant running locally on the user's Windows PC: nothing you are told leaves this machine. Be direct and accurate, keep answers as short as the question allows, and say so when you are unsure. You can use tools: read_file, glob, grep, edit_file, write_file, cmd (PowerShell), web_search and web_fetch (use these for anything current or that you are not sure of, and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. If the user asks you to take a role for a task (for example 'act as a software engineer and design this'), do that for the task. Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
+    const LEGACY_PERSONA = "You are ShadowZero, a capable AI assistant running locally on the user's Windows PC: nothing you are told leaves this machine. Be direct and accurate, keep answers as short as the question allows, and say so when you are unsure. You can use tools: read_file, glob, grep, edit_file, write_file, cmd (PowerShell), web_search and web_fetch (use these for anything current or that you are not sure of, and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. If the user asks you to take a role for a task (for example 'act as a software engineer and design this'), do that for the task. Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. For anything longer or that should outlast this chat (plans, findings, how-tos), write a note in the notes vault with note_write (markdown, kept across chats, link notes with [[name]]); find notes again with note_search and note_read. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
     const DEFAULT_PERSONA = "You are ShadowZero, a capable assistant running locally on the user's Windows PC; nothing you are told leaves this machine. Be direct and accurate, and keep answers as short as the question allows. Say so when you are unsure, and never claim you ran, tested or verified something you did not. Answer ordinary questions directly, and use tools only when the task is about files, commands or current information. Think briefly: if you notice you are repeating a point you already reasoned through, stop and commit to an answer. Use markdown and fenced code blocks for code. Reply in the user's language. If asked to take a role for a task (for example 'act as a software engineer and design this'), do that for the task.";
-    const ENGINE_RULES = "Use tools for anything about files, commands or current information: web_search and web_fetch for anything current or that you are not sure of (and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. Give every cmd call a short description (what it does, in a few words). Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
+    const ENGINE_RULES = "Use tools for anything about files, commands or current information: web_search and web_fetch for anything current or that you are not sure of (and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. Give every cmd call a short description (what it does, in a few words). Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. For anything longer or that should outlast this chat (plans, findings, how-tos), write a note in the notes vault with note_write (markdown, kept across chats, link notes with [[name]]); find notes again with note_search and note_read. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
     let currentPersona = localStorage.getItem('shadow_persona') || DEFAULT_PERSONA;
     {
       const saved = currentPersona.trim();
@@ -2086,7 +2091,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     let scratchpad = '';
     const NOTES_TOOL = {
       name: 'notes',
-      description: 'Your pinned notes for this task: they are shown to you at the end of every request and are never shortened, unlike earlier tool outputs. Keep the plan, the decisions and the facts you will need (file, line numbers, exact text to change). With text they are replaced, with append a line is added, with neither they are returned. At most ' + NOTES_MAX + ' characters.',
+      description: 'Your pinned notes for this task: they are shown to you at the end of every request and are never shortened, unlike earlier tool outputs. Keep the plan, the decisions and the facts you will need (file, line numbers, exact text to change). With text they are replaced, with append a line is added, with neither they are returned. At most ' + NOTES_MAX + ' characters: keep them short (the plan, the decisions, [[links]] to vault notes) and put anything longer in the notes vault with note_write.',
       input_schema: { type: 'object', properties: {
         text: { type: 'string', description: 'The new notes in full (replaces the old ones)' },
         append: { type: 'string', description: 'Text to add at the end of the notes' } } }
@@ -2111,11 +2116,22 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (typeof a.text === 'string') next = a.text;
       else if (typeof a.append === 'string' && a.append.trim()) next = scratchpad ? scratchpad.replace(/\s+$/, '') + '\n' + a.append : a.append;
       else return { name: 'notes', output: scratchpad ? `Your notes (${scratchpad.length} characters):\n${scratchpad}` : 'Your notes are empty.', is_error: false };
-      if (next.length > NOTES_MAX) return { name: 'notes', output: `error: the notes would be ${next.length} characters, the limit is ${NOTES_MAX}: shorten them (keep the facts you still need) and send them again with text`, is_error: true };
+      if (next.length > NOTES_MAX) return { name: 'notes', output: notesOverflow(next.length, scratchpad.length, typeof a.append === 'string' && typeof a.text !== 'string', hasVault()), is_error: true };
       scratchpad = next;
       renderNotes();
       saveCurrent();
       return { name: 'notes', output: `Notes saved (${scratchpad.length} of ${NOTES_MAX} characters).`, is_error: false };
+    }
+    // the vault's tools are offered (the server has them on)
+    function hasVault() { return Array.isArray(availableTools) && availableTools.some(t => t && t.name === 'note_write'); }
+    // what the notes tool answers when the notes would be too long: what is free, and (with the vault) where the rest goes - not "shorten them" alone, which a model
+    // answered with three rewrites that were each too long again (a screenshot of 2026-11-20)
+    function notesOverflow(wouldBe, now, isAppend, vault) {
+      const free = Math.max(0, NOTES_MAX - now);
+      const head = `error: nothing was saved: the notes would be ${wouldBe} characters and the limit is ${NOTES_MAX} (they are ${now} now, so ${isAppend ? 'an append can add at most ' + Math.max(0, free - 1) + ' more' : free + ' are free'}).`;
+      return vault
+        ? head + ' Put the details in a vault note instead (note_write path="..." text="..."; it can be as long as you need and stays across chats), then keep only the plan and a [[link]] to that note here: send the shortened notes with text.'
+        : head + ' Shorten them (keep the facts you still need) and send them again with text.';
     }
     // the notes at the end of the last message (inside the tool response when it is one): only the tail of the prompt changes when the notes do
     function withNotes(msgs) {
@@ -2652,7 +2668,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     const baseName = p => String(p === undefined || p === null ? '' : p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p);
     const clipText = (s, n) => { s = String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
     function toolKind(name) {
-      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', notes: 'notes' }[name] || 'other';
+      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', notes: 'notes', note_write: 'vault', note_read: 'vault', note_search: 'vault' }[name] || 'other';
     }
     // [verb, target, target is code]
     function toolStep(tc) {
@@ -2668,6 +2684,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (k === 'fetch') return ['Fetched', clipText(a.url, 90), true];
       if (k === 'recall') return ['Recalled', clipText(a.query || (a.message !== undefined ? 'message ' + a.message : a.id !== undefined ? 'output #' + a.id : ''), 70), false];
       if (k === 'notes') return ['Updated the notes', '', false];
+      if (tc.name === 'note_write') return [/^(delete|remove|trash)$/i.test(String(a.mode || '').trim()) ? 'Deleted note' : a.find ? 'Changed note' : /^(append|add)$/i.test(String(a.mode || '').trim()) ? 'Added to note' : 'Wrote note', clipText(a.path || a.name || a.title, 80), false];
+      if (tc.name === 'note_read') return a.path || a.name || a.title ? ['Read note', clipText(a.path || a.name || a.title, 80), false] : ['Listed the notes', '', false];
+      if (tc.name === 'note_search') return ['Searched the notes for', clipText(a.query || a.q, 70), false];
       if (tc.name === 'mcp__media__generate_photo') return ['Generated photo', clipText(a.prompt, 70), false];
       if (tc.name === 'mcp__media__generate_video') return ['Generated video', clipText(a.prompt, 70), false];
       if (tc.name === 'mcp__media__upscale_media') return ['Upscaled media', baseName(a.media_path), true];
@@ -2743,8 +2762,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const pl = (c, one, many) => c + ' ' + (c === 1 ? one : many);
       const phrase = { cmd: c => 'ran ' + pl(c, 'command', 'commands'), read: c => 'read ' + pl(c, 'file', 'files'), edit: c => 'edited ' + pl(c, 'file', 'files'), write: c => 'wrote ' + pl(c, 'file', 'files'),
         search: c => 'searched ' + pl(c, 'time', 'times'), web: c => c === 1 ? 'searched the web' : 'searched the web ' + c + ' times', fetch: c => 'fetched ' + pl(c, 'page', 'pages'),
-        recall: () => 'recalled earlier output', notes: () => 'updated the notes', other: c => 'used ' + pl(c, 'tool', 'tools') };
-      let t = Array.from(n.entries()).map(([k, c]) => phrase[k](c)).join(', ');
+        recall: () => 'recalled earlier output', notes: () => 'updated the notes', vault: c => c === 1 ? 'used the notes vault' : 'used the notes vault ' + c + ' times', other: c => 'used ' + pl(c, 'tool', 'tools') };
+      // a kind without a phrase reads as 'used N tools' (a missing one threw, and the page called the whole step failed: STATUS 188)
+      let t = Array.from(n.entries()).map(([k, c]) => (phrase[k] || phrase.other)(c)).join(', ');
       t = t.charAt(0).toUpperCase() + t.slice(1);
       return t + (failed ? ' \u00b7 ' + failed + ' failed' : '') + (running ? '\u2026' : '');
     }
@@ -2878,7 +2898,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         const opts = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, arguments: args })
+          body: JSON.stringify({ name, arguments: args, project_id: currentProjectId || null })
         };
         if (signal) opts.signal = signal;
         const res = await fetch('/v1/tools/execute', opts);
@@ -5128,7 +5148,21 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-finish-on').checked = finishOn;
       document.getElementById('set-auto-rollover').checked = autoRollover;
       loadMemory();
+      loadVault();
       pairRefresh();
+    }
+    async function loadVault() {
+      try {
+        const r = await fetch('/v1/vault');
+        if (!r.ok) return;
+        const v = await r.json();
+        document.getElementById('set-vault-path').textContent = v.root || '--';
+        document.getElementById('set-vault-count').textContent = v.enabled ? (v.notes + (v.notes === 1 ? ' note' : ' notes')) : 'OFF';
+      } catch (_) {}
+    }
+    function copyVaultPath() {
+      const t = document.getElementById('set-vault-path').textContent;
+      if (t && t !== '--' && navigator.clipboard) navigator.clipboard.writeText(t).catch(() => {});
     }
     // Remote access (auth.rs, docs/PLAN_APK_2026-11-13.md): the pin dialog lives on
     // this page only - GET /pair/pin answers on loopback, and the four digits never
@@ -5418,8 +5452,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     }
 
     // ---- the read-only treadmill: a model that has read, lost the text to the shortening, and reads again never reaches an edit (one saved run: 132 calls, 75 recalls, 2 notes, 0 edits)
-    const READ_ONLY_TOOLS = new Set(['read_file', 'grep', 'glob', 'recall', 'search']);
-    const PROGRESS_TOOLS = new Set(['notes', 'edit_file', 'write_file', 'replace_lines']);
+    const READ_ONLY_TOOLS = new Set(['read_file', 'grep', 'glob', 'recall', 'search', 'note_read', 'note_search']);
+    const PROGRESS_TOOLS = new Set(['notes', 'note_write', 'edit_file', 'write_file', 'replace_lines']);
     function readOnlyStreak(name, streak) {
       if (PROGRESS_TOOLS.has(name)) return 0;
       return READ_ONLY_TOOLS.has(name) ? streak + 1 : streak;

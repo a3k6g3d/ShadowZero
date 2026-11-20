@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -23,6 +23,8 @@ if (!lev) throw new Error('no ctx levers');
 const LEVERS = { ctxPreviewChars: +lev[1], ctxWorkShare: +lev[2] };
 const factory = new Function('state', `
   const NOTES_MAX = 6000;
+  let availableTools = state.availableTools || [];
+  let currentProjectId = state.currentProjectId || null;
   let scratchpad = state.scratchpad;
   const history = state.history;
   let serverCtx = state.serverCtx;
@@ -35,7 +37,7 @@ const factory = new Function('state', `
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -57,6 +59,37 @@ const w2 = t.withNotes([{ role: 'user', content: 'question' }]);
 ok(w2[0].content.startsWith('question\n\n[Your notes so far'), 'notes are appended to a user message');
 const w3 = t.withNotes([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'x' } }, { type: 'text', text: 'look' }] }]);
 ok(w3[0].content[1].text.startsWith('look\n\n[Your notes so far') && w3[0].content[0].type === 'image_url', 'notes go in the last text part of a message with a picture');
+// ---- the pinned notes when they overflow, and the notes vault (STATUS 188): what is free is said, and with the vault where the rest goes
+t.setNotes('x'.repeat(4751));
+const ov1 = t.runNotesTool({ append: 'y'.repeat(1300) });
+ok(ov1.is_error && t.getNotes().length === 4751, 'vault: an append over the limit is refused and the notes kept');
+ok(ov1.output.includes('at most 1248 more') && ov1.output.includes('Shorten them'), 'vault: without the vault the overflow says how much an append can add and to shorten');
+t.setTools([{ name: 'note_write' }, { name: 'note_read' }]);
+const ov2 = t.runNotesTool({ text: 'z'.repeat(7000) });
+ok(ov2.is_error && ov2.output.includes('1249 are free') && ov2.output.includes('note_write') && ov2.output.includes('[[link]]'), 'vault: with the vault the overflow points to note_write and a [[link]]');
+ok(t.hasVault() === true, 'vault: hasVault sees note_write offered');
+t.setTools([]);
+ok(t.hasVault() === false, 'vault: no note_write, no vault');
+ok(JSON.stringify(t.toolStep({ name: 'note_write', arguments: { path: 'RSI/plan', text: 'x' } })) === JSON.stringify(['Wrote note', 'RSI/plan', false]), 'vault: a write is shown as Wrote note');
+ok(t.toolStep({ name: 'note_write', arguments: { path: 'plan', mode: 'append', text: 'x' } })[0] === 'Added to note', 'vault: an append is shown as Added to note');
+ok(t.toolStep({ name: 'note_write', arguments: { path: 'plan', mode: 'delete' } })[0] === 'Deleted note', 'vault: a delete is shown as Deleted note');
+ok(t.toolStep({ name: 'note_write', arguments: { path: 'plan', find: 'a', text: 'b' } })[0] === 'Changed note', 'vault: a find-and-replace is shown as Changed note');
+ok(t.toolStep({ name: 'note_read', arguments: {} })[0] === 'Listed the notes' && t.toolStep({ name: 'note_read', arguments: { path: 'plan' } })[0] === 'Read note', 'vault: note_read is a list without a path, a read with one');
+ok(t.toolStep({ name: 'note_search', arguments: { query: 'kernels' } })[0] === 'Searched the notes for', 'vault: note_search is shown as a search of the notes');
+ok(t.readOnlyStreak('note_read', 3) === 4 && t.readOnlyStreak('note_search', 4) === 5 && t.readOnlyStreak('note_write', 5) === 0, 'vault: reading notes counts as reading, writing one is progress');
+for (const n of ['cmd', 'read_file', 'edit_file', 'write_file', 'grep', 'search', 'web_search', 'web_fetch', 'recall', 'notes', 'note_write', 'note_read', 'note_search', 'mcp__x__y']) {
+  let label = '';
+  try { label = t.toolGroupText([t.toolKind(n)], 0, false); } catch (e) { label = 'THREW ' + e.message; }
+  ok(label && !label.startsWith('THREW'), 'vault: the group label of ' + n + ' is ' + label);
+}
+ok(t.toolGroupText(['vault', 'vault', 'read'], 1, false) === 'Used the notes vault 2 times, read 1 file · 1 failed', 'vault: two vault calls and a read in one group');
+ok(t.toolGroupText(['no-such-kind'], 0, false) === 'Used 1 tool', 'vault: a kind without a phrase does not throw');
+t.setNotes('');
+{
+  let sent = null;
+  const tp = factory({ ...st, currentProjectId: 'p19abc', fetch: async (url, o) => { sent = JSON.parse(o.body); return { ok: true, json: async () => ({ name: 'note_read', output: 'x', is_error: false }) }; } });
+  tp.executeLocalToolRemote('note_read', { path: 'plan' }).then(() => ok(sent && sent.project_id === 'p19abc' && sent.arguments.path === 'plan', 'vault: a tool call carries the chat\'s project id'));
+}
 // ---- the closing report (`finish`): items that are objects were drawn as "[object Object]" (a screenshot of 2026-11-19)
 ok(JSON.stringify(t.finishItems('- a\n2) b\n')) === JSON.stringify(['a', 'b']), 'finish: lines lose their bullets and numbers');
 ok(JSON.stringify(t.finishItems(['x', 'y'])) === JSON.stringify(['x', 'y']), 'finish: an array of strings is kept');
