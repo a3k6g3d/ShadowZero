@@ -30,3 +30,4 @@ models/mtp-basalt-ft1/*.bin
 /native/*/*.dll
 /native/*/*.exp
 /native/*/*.lib
+/bin/llama-server/

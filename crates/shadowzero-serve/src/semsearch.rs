@@ -90,11 +90,82 @@ impl Embedder for NoEmbedder {
     }
 }
 
-/// `llama-embedding.exe` with the BGE-small model, run as a subprocess.
+/// The embedder: a resident `llama-server --embedding` (`bin/llama-server/`, started on the first call, ended with ShadowZero; STATUS 190: a query 3 ms instead of
+/// ~390 ms, 64 chunks 0.8 s instead of 15 s, the same vectors), else `llama-embedding.exe` run once a call (MiniLM, else BGE-small).
 pub struct Llama {
     exe: PathBuf,
     model: PathBuf,
     threads: usize,
+    /// `llama-server.exe`, when there is one and it is not switched off (`SHADOWZERO_EMBED_SERVER=0`).
+    server: Option<PathBuf>,
+    served: Mutex<Served>,
+}
+
+/// The resident server's state.
+enum Served {
+    NotStarted,
+    Up { port: u16, child: std::process::Child },
+    /// It failed to start or to answer twice: `llama-embedding` from here on.
+    Off,
+}
+
+/// Starts of the resident server before it is given up for this process.
+const SERVER_STARTS: usize = 2;
+
+/// Why the resident server gave no vectors: a text it refuses (too long), or the server itself (no answer, an error, a reply that makes no sense).
+#[derive(Debug)]
+enum Fail {
+    Input(String),
+    Server(String),
+}
+
+/// One request to the resident server: the vectors of `input`, normalized, in order.
+fn served_batch(port: u16, input: &[String]) -> Result<Vec<Vec<f32>>, Fail> {
+    let body = serde_json::to_vec(&serde_json::json!({"input": input, "model": "embed"})).map_err(|e| Fail::Server(e.to_string()))?;
+    let (status, resp) = http_local(port, "POST", "/v1/embeddings", Some(&body), Duration::from_secs(300)).map_err(Fail::Server)?;
+    if status != 200 {
+        let msg = format!("the resident embedder answered {status}: {}", String::from_utf8_lossy(&resp).chars().take(200).collect::<String>());
+        let refused = (400..500).contains(&status) || String::from_utf8_lossy(&resp).contains("too large");
+        return Err(if refused { Fail::Input(msg) } else { Fail::Server(msg) });
+    }
+    let bad = |m: String| Fail::Server(m);
+    let v: Value = serde_json::from_slice(&resp).map_err(|e| bad(format!("the resident embedder's reply is not JSON: {e}")))?;
+    let mut data: Vec<&Value> = v.get("data").and_then(Value::as_array).ok_or_else(|| bad("the resident embedder's reply has no data".into()))?.iter().collect();
+    if data.len() != input.len() {
+        return Err(bad(format!("the resident embedder returned {} vectors for {} texts", data.len(), input.len())));
+    }
+    data.sort_by_key(|d| d.get("index").and_then(Value::as_u64).unwrap_or(0));
+    let mut out = Vec::with_capacity(data.len());
+    for d in data {
+        let mut vec: Vec<f32> = d.get("embedding").and_then(Value::as_array).ok_or_else(|| bad("an item has no embedding".into()))?.iter().filter_map(Value::as_f64).map(|x| x as f32).collect();
+        if vec.len() != DIM {
+            return Err(bad(format!("a vector has {} numbers, not {DIM}", vec.len())));
+        }
+        normalize(&mut vec);
+        out.push(vec);
+    }
+    Ok(out)
+}
+
+/// One text to the resident server, cut to three quarters while it is refused as too long (up to six times).
+fn served_one(port: u16, text: &str) -> Result<Vec<f32>, Fail> {
+    let mut t = text.to_string();
+    let mut last = String::new();
+    for _ in 0..6 {
+        match served_batch(port, std::slice::from_ref(&t)) {
+            Ok(mut v) => return v.pop().ok_or_else(|| Fail::Server("no vector".into())),
+            Err(Fail::Input(e)) => {
+                last = e;
+                let n = t.chars().count();
+                if n < 8 {
+                    break;
+                }
+                t = t.chars().take(n * 3 / 4).collect();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Fail::Input(last))
 }
 
 const MODELS: &[&str] = &[
@@ -120,11 +191,7 @@ impl Llama {
             .unwrap_or(4usize)
             .clamp(1, 16);
         if let (Some(exe), Some(model)) = (exe.clone(), model.clone()) {
-            return Some(Llama {
-                exe,
-                model,
-                threads,
-            });
+            return Some(Llama::new(exe, model, threads));
         }
         let starts = [std::env::current_exe().ok(), std::env::current_dir().ok()];
         for start in starts.into_iter().flatten() {
@@ -133,11 +200,7 @@ impl Llama {
                 let e = p.join("bin").join("llama-embedding.exe");
                 let m = MODELS.iter().map(|f| p.join(f)).find(|f| f.is_file());
                 if let (true, Some(m)) = (e.is_file(), m) {
-                    return Some(Llama {
-                        exe: exe.unwrap_or(e),
-                        model: model.unwrap_or(m),
-                        threads,
-                    });
+                    return Some(Llama::new(exe.unwrap_or(e), model.unwrap_or(m), threads));
                 }
                 d = p.parent();
             }
@@ -147,6 +210,102 @@ impl Llama {
 }
 
 impl Llama {
+    fn new(exe: PathBuf, model: PathBuf, threads: usize) -> Llama {
+        // `SHADOWZERO_EMBED_SERVER`: 0 / off for none, a path for that one, else `llama-server/llama-server.exe` beside `llama-embedding.exe`
+        let server = match std::env::var("SHADOWZERO_EMBED_SERVER").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") | Some("false") => None,
+            Some(p) if !p.is_empty() => Some(PathBuf::from(p)).filter(|p| p.is_file()),
+            _ => exe.parent().map(|d| d.join("llama-server").join("llama-server.exe")).filter(|p| p.is_file()),
+        };
+        Llama { exe, model, threads, server, served: Mutex::new(Served::NotStarted) }
+    }
+
+    /// The resident server's port: started when it is not running (its process tied to ShadowZero's, below normal priority, no window), None when there is
+    /// none or it was given up.
+    fn server_port(&self) -> Option<u16> {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        let exe = self.server.as_ref()?;
+        let mut st = self.served.lock().unwrap();
+        if let Served::Up { port, child } = &mut *st {
+            if matches!(child.try_wait(), Ok(None)) {
+                return Some(*port);
+            }
+            *st = Served::NotStarted; // it ended: started again (up to SERVER_STARTS)
+        }
+        if matches!(*st, Served::Off) {
+            return None;
+        }
+        if STARTS.fetch_add(1, Ordering::SeqCst) >= SERVER_STARTS {
+            eprintln!("search: the resident embedder failed {SERVER_STARTS} times; llama-embedding from now on");
+            *st = Served::Off;
+            return None;
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("-m").arg(&self.model)
+            .args(["--embedding", "--host", "127.0.0.1", "--port", &port.to_string(), "-t", &self.threads.to_string()])
+            // four slots of 512 positions (the model has 512; texts are cut under that), a whole text in one micro-batch (non-causal pooling needs it)
+            .args(["-c", "2048", "-np", "4", "-b", "512", "-ub", "512", "--log-disable"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("search: could not start the resident embedder: {e}");
+                *st = Served::Off;
+                return None;
+            }
+        };
+        crate::mcp::tie_to_shadowzero(&child);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(30) {
+            if matches!(http_local(port, "GET", "/health", None, Duration::from_secs(2)), Ok((200, _))) {
+                *st = Served::Up { port, child };
+                return Some(port);
+            }
+            if !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("search: the resident embedder did not come up");
+        let _ = child.kill();
+        *st = Served::NotStarted;
+        None
+    }
+
+    /// Texts' vectors from the resident server (the same texts `embed` gives `llama-embedding`), normalized.  A batch the server refuses because a text is too
+    /// long (`est_tokens` under-counts some text: a 524-token chunk did, and taking that for a failure of the server switched it off for the rest of an index
+    /// build: STATUS 190) is sent again text by text, and the long one shortened until it fits.
+    fn embed_served(&self, port: u16, texts: &[String]) -> Result<Vec<Vec<f32>>, Fail> {
+        let mut out = Vec::with_capacity(texts.len());
+        for part in texts.chunks(64) {
+            let input: Vec<String> = part
+                .iter()
+                .map(|t| {
+                    let t = fit_tokens(t, EMBED_TOKENS);
+                    if t.trim().is_empty() { " ".to_string() } else { t }
+                })
+                .collect();
+            match served_batch(port, &input) {
+                Ok(v) => out.extend(v),
+                Err(Fail::Input(_)) => {
+                    for t in &input {
+                        out.push(served_one(port, t)?);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
     /// The model's file name: the index of one model's vectors is not another's.
     pub fn model_id(&self) -> String {
         self.model
@@ -188,6 +347,27 @@ impl Embedder for Llama {
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        // the resident server first; a failure of the server ends it (the next call starts it again, up to SERVER_STARTS) and this call goes to llama-embedding;
+        // a text it cannot take is the text's failure (the caller leaves it without a vector), not the server's
+        if let Some(port) = self.server_port() {
+            match self.embed_served(port, texts) {
+                Ok(v) => return Ok(v),
+                Err(Fail::Input(e)) => return Err(e),
+                Err(Fail::Server(e)) => {
+                    eprintln!("search: the resident embedder failed ({e}); llama-embedding for this call");
+                    if let Served::Up { child, .. } = &mut *self.served.lock().unwrap() {
+                        let _ = child.kill();
+                    }
+                }
+            }
+        }
+        self.embed_once(texts)
+    }
+}
+
+impl Llama {
+    /// `llama-embedding.exe` once for `texts` (in batches of `BATCH_TEXTS` / `BATCH_CHARS`).
+    fn embed_once(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let mut out = Vec::with_capacity(texts.len());
         let mut i = 0;
         while i < texts.len() {
@@ -272,6 +452,38 @@ impl Embedder for Llama {
         }
         Ok(out)
     }
+}
+
+/// One HTTP/1.1 request to 127.0.0.1:`port` (`Connection: close`): (status, body).  Only for the resident embedder: a plain or chunked body.
+fn http_local(port: u16, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    s.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    let b = body.unwrap_or(&[]);
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+    s.write_all(head.as_bytes()).and_then(|_| s.write_all(b)).map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no end of the headers")?;
+    let headers = String::from_utf8_lossy(&resp[..split]).to_lowercase();
+    let status: u16 = headers.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("no status")?;
+    let mut body = resp[split + 4..].to_vec();
+    if headers.contains("transfer-encoding: chunked") {
+        let (mut out, mut i) = (Vec::new(), 0usize);
+        while let Some(end) = body[i..].windows(2).position(|w| w == b"\r\n") {
+            let size = usize::from_str_radix(String::from_utf8_lossy(&body[i..i + end]).trim(), 16).map_err(|e| e.to_string())?;
+            i += end + 2;
+            if size == 0 || i + size > body.len() {
+                break;
+            }
+            out.extend_from_slice(&body[i..i + size]);
+            i += size + 2;
+        }
+        body = out;
+    }
+    Ok((status, body))
 }
 
 fn normalize(v: &mut [f32]) {
@@ -2141,5 +2353,46 @@ mod tests {
         assert!(ix.keyword_cover(b, None).1 < 0.7);
         assert_eq!(kw_only(b), "m.md");
         assert_eq!(first(b, Rank::default()), "k.md");
+    }
+
+    /// The resident embedder against `llama-embedding` (needs `bin/llama-embedding.exe`, `bin/llama-server/` and the model: `-- --ignored`).
+    #[test]
+    #[ignore]
+    fn the_resident_embedder_gives_llama_embeddings_vectors_and_falls_back() {
+        let l = Llama::find().expect("the embedder");
+        assert!(l.server.is_some(), "bin/llama-server/llama-server.exe");
+        let texts: Vec<String> = ["docs/STATUS.md\nthe hop ring was never armed", "how does the router pick experts", "fn main() {}", "Größe und Übung"].iter().map(|t| t.to_string()).collect();
+        let once = l.embed_once(&texts).unwrap();
+        let t0 = Instant::now();
+        let served = l.embed(&texts).unwrap();
+        println!("first served call (with the start) {:?}", t0.elapsed());
+        assert!(matches!(*l.served.lock().unwrap(), Served::Up { .. }));
+        for (a, b) in once.iter().zip(&served) {
+            let cos: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            println!("cosine {cos}"); assert!(cos > 0.999, "cosine {cos}");
+        }
+        // a text over the model's 512 positions (sent past the cut): refused, shortened, embedded; the server is not taken for broken
+        let port = l.server_port().unwrap();
+        assert!(matches!(served_batch(port, &["word ".repeat(700)]), Err(Fail::Input(_))));
+        assert_eq!(served_one(port, &"word ".repeat(700)).unwrap().len(), DIM);
+        let mixed = vec!["short text".to_string(), "word ".repeat(700), "another short text".to_string()];
+        assert_eq!(l.embed_served(port, &mixed).unwrap().len(), 3);
+        assert!(matches!(*l.served.lock().unwrap(), Served::Up { .. }), "still up");
+        let t0 = Instant::now();
+        l.embed(&texts[1..2].to_vec()).unwrap();
+        let warm = t0.elapsed();
+        println!("a query, warm: {warm:?}");
+        assert!(warm < Duration::from_millis(100), "{warm:?}");
+        // the server gone: started again; switched off: llama-embedding
+        if let Served::Up { child, .. } = &mut *l.served.lock().unwrap() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(l.embed(&texts[..1].to_vec()).unwrap().len(), 1);
+        assert!(matches!(*l.served.lock().unwrap(), Served::Up { .. }), "started again");
+        *l.served.lock().unwrap() = Served::Off;
+        let v = l.embed(&texts[..1].to_vec()).unwrap();
+        let cos: f32 = v[0].iter().zip(&once[0]).map(|(x, y)| x * y).sum();
+        assert!(cos > 0.9999);
     }
 }
