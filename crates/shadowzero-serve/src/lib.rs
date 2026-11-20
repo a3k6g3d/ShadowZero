@@ -16,6 +16,7 @@ pub mod orchestrator;
 pub mod p2probe;
 pub mod pc_control;
 pub mod sessions;
+pub mod slotsess;
 pub mod sampler;
 pub mod semsearch;
 pub mod telemetry;

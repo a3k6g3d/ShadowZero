@@ -135,3 +135,17 @@ pair, where the stages can overlap; on one card a second request only time-slice
   1.6 MB a slot), (c) the lend of the cache and KV tail (`activate_slot` gives it back first; a long prompt in one slot while the other decodes is untested and needs the stage lock to cover the whole
   prompt or the lend to be refused), (d) `engine.rs`'s request loop, prefix cache and conversation snapshots made per slot.
 * Open: the cold first request of a second slot (graphs are captured per slot at first use), more than two slots.
+
+## 11. Update after P2 (STATUS 183 and 184, same day)
+
+* **The probe passed the gate first** (STATUS 183: two conversations on two threads over the real pair, +37% to +45% tokens a second, both cards busy at once 1% -> 28% of the decode window), so the engine
+  work went ahead.
+* **P2 is built:** `--slots N` on a pair now runs up to N requests at once (`engine.rs` `run_slots`, `slotsess.rs`): a dispatcher, one worker thread and one slot per request, each worker with its own prefix
+  cache and picture state; `answer()` takes a `SessApi` handle (`Direct` = the whole session as before, `Slot` = this request's slot of the shared pair). The handle takes one stage's lock per call in a speculation
+  round and both for a prompt, a reset, a restore, a snapshot or a single-token step (`begin_exclusive` / `end_exclusive` hold both across the prompt phase).
+* **What mattered, found by measuring the engine and not only the probe:** per-call locking gave only +4%: `answer()` asks the second stage for the draft and the snapshot before the first stage can start the
+  next verify pass, so a second request's first half never ran under the first one's second half. The handle therefore keeps the second stage's lock from a verify pass through the accept test, the rollback and
+  the draft (a lease, given up only when the next first-stage half starts), and defers the first stage's half of the rollback to the next snapshot, after the lease is given up (`flush_round` at the two places
+  `answer()` leaves the rounds). That gave +20% on short mixed answers and **+48% on equal-length long answers** (62 -> 92 tok/s).
+* Open: a long prompt in one request stalls the other's decoding; the two stages' host gaps are not all hidden (the second stage is `68%` busy in the probe); picture encoders and prefix snapshots are per slot
+  (RAM); more than two slots; the fast mode's own non-determinism means exactness is shown in `--exact` (with and without the drafter), not in fast mode.

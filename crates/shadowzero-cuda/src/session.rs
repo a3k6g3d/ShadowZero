@@ -1654,6 +1654,17 @@ pub struct Snapshot<'c> {
     peer: Option<Box<Snapshot<'c>>>,
 }
 
+impl<'c> Snapshot<'c> {
+    /// The second stage's part of a pair's snapshot (`GpuSession::snapshot` on a pair takes both).
+    pub fn peer(&self) -> Option<&Snapshot<'c>> {
+        self.peer.as_deref()
+    }
+
+    pub fn peer_mut(&mut self) -> Option<&mut Snapshot<'c>> {
+        self.peer.as_deref_mut()
+    }
+}
+
 struct SnapKv<'c> {
     k: Saved<'c>,
     v: Saved<'c>,

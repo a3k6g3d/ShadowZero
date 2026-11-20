@@ -5,6 +5,7 @@
 //! rewound, so anything less than an exact prefix resets the session and reads the prompt whole.  Decoding is greedy
 //! unless the request carries sampling parameters (`sampler.rs`: temperature, top-k, top-p, min-p, penalties, seed).
 
+use crate::slotsess::{SessApi, SlotPair};
 use shadowzero_cuda::session::{GpuSession, Tiers};
 use shadowzero_model::chat::{render_for_arch, Message, Options};
 use shadowzero_model::forward::{check_layout, Model};
@@ -502,7 +503,14 @@ fn run_cycle(
             a.attach_peer(b)?;
             a
         }
-        _ => GpuSession::with_tiers(&ctx, &model, cfg.n_ctx, cfg.tiers.clone())?,
+        _ => {
+            let mut t = cfg.tiers.clone();
+            if t.slots > 1 {
+                eprintln!("shadowzero serve: --slots {} needs a pair (--gpus A,B): one slot", t.slots);
+                t.slots = 1;
+            }
+            GpuSession::with_tiers(&ctx, &model, cfg.n_ctx, t)?
+        }
     };
     let im_end = tok.id("<|im_end|>");
     let think_end = tok.id("</think>").or_else(|| tok.id("<|/thought|>"));
@@ -540,6 +548,18 @@ fn run_cycle(
             Err(e) => eprintln!("p2 probe: failed: {e}"),
         }
         std::process::exit(0);
+    }
+    // conversation slots on a pair: one worker a slot, the stages shared (`run_slots`)
+    if cfg.tiers.slots > 1 && cfg.pair.is_some() {
+        let parked = run_slots(cfg, rx, status, pending_req, &mut sess, &arch, &tok, &stops, think_end)?;
+        if let Some(reply) = parked {
+            drop(sess);
+            drop((ctx1, ctx, model));
+            shadowzero_cuda::mmq::reset();
+            shadowzero_cuda::fused::reset();
+            return Ok(Some(reply));
+        }
+        return Ok(None);
     }
     let mut last_logits: Vec<f32> = Vec::new();
     let mut prefix = PrefixCache {
@@ -587,7 +607,7 @@ fn run_cycle(
         // a panic inside one answer (an assumption of the cache broken by some state) must not kill the engine thread and leave every later request waiting
         // for ever: it becomes that request's error, and the session starts clean
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            answer(&arch, &req, &tok, &mut sess, &mut last_logits, &stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
+            answer(&arch, &req, &tok, &mut SessApi::Direct(&mut sess), &mut last_logits, &stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
         })).unwrap_or_else(|p| {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             eprintln!("shadowzero serve: the engine hit an internal error ({msg}); the session was reset");
@@ -670,6 +690,189 @@ fn run_cycle(
             }
         }
     }
+}
+
+/// What the status page learns when a request ends in the conversation-slot mode (the one-request loop does this inline): the counters, the session's report, the answer's event.
+fn finish_request(status: &Mutex<Status>, sess: &mut SessApi, r: Result<Stats, String>, req: &Request) {
+    let (tokens, report, mem, cache, ram) = sess.with_session(|s| {
+        use shadowzero_model::forward::Stepper;
+        let report = s.report();
+        // `SHADOWZERO_RECORD_ROUTING=FILE`: the routing counts of everything this server has read, rewritten after each answer
+        if let (Ok(path), Some(rc)) = (std::env::var("SHADOWZERO_RECORD_ROUTING"), s.routing()) {
+            let _ = std::fs::write(path, rc.to_bytes());
+        }
+        (s.tokens().len(), report, s.mem_info(), s.cache_stats(), s.ram_tier_stats())
+    });
+    let mut s = status.lock().unwrap();
+    s.finished += 1;
+    s.session_tokens = tokens;
+    s.report = report;
+    let ((v_free, v_total), (slots, _, hits, misses), (ram_exp, ram_bytes, ram_serv, file_serv)) = (mem, cache, ram);
+    s.vram_free = v_free;
+    s.vram_total = v_total;
+    s.vram_slots = slots;
+    s.vram_hits = hits;
+    s.vram_misses = misses;
+    s.ram_tier_experts = ram_exp;
+    s.ram_tier_bytes = ram_bytes;
+    s.ram_served = ram_serv;
+    s.file_served = file_serv;
+    match r {
+        Ok(st) => {
+            s.requests += 1;
+            s.prompt_tokens += st.prompt_tokens as u64;
+            s.cached_tokens += st.cached_tokens as u64;
+            s.completion_tokens += st.completion_tokens as u64;
+            s.prompt_secs += st.prompt_ms / 1e3;
+            s.decode_secs += st.predicted_ms / 1e3;
+            s.spec_n.0 += st.spec_n.0 as u64;
+            s.spec_n.1 += st.spec_n.1 as u64;
+            s.spec_n.2 += st.spec_n.2 as u64;
+            s.spec_n.3 += st.spec_n.3 as u64;
+            for i in 0..8 {
+                s.spec_pos[i].0 += st.spec_pos[i].0 as u64;
+                s.spec_pos[i].1 += st.spec_pos[i].1 as u64;
+            }
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            if s.recent.len() >= RECENT_MAX {
+                s.recent.pop_front();
+            }
+            s.recent.push_back(Recent {
+                at,
+                prompt_tokens: st.prompt_tokens,
+                cached_tokens: st.cached_tokens,
+                completion_tokens: st.completion_tokens,
+                prompt_ms: st.prompt_ms,
+                predicted_ms: st.predicted_ms,
+                finish: st.finish_reason,
+                pictures: req.images.len(),
+            });
+            let _ = req.tx.send(Event::Done(st));
+        }
+        Err(e) => {
+            let _ = req.tx.send(Event::Error(e));
+        }
+    }
+}
+
+/// One conversation slot's worker: its own prefix cache, last logits and picture state, requests from its channel, answers through its slot of the shared pair.
+#[allow(clippy::too_many_arguments)]
+fn slot_worker<'c, 'm>(
+    slot: usize,
+    pair: &SlotPair<'c, 'm>,
+    rx: std::sync::mpsc::Receiver<Request>,
+    done: std::sync::mpsc::Sender<usize>,
+    cfg: &Config,
+    status: &Mutex<Status>,
+    arch: &str,
+    tok: &Tokenizer,
+    stops: &[u32],
+    think_end: Option<u32>,
+) {
+    let mut sess = SessApi::Slot(pair.handle(slot));
+    let mut last_logits: Vec<f32> = Vec::new();
+    let mut prefix = PrefixCache { snap: None, prev: vec![], convs: vec![], disk: None, pending: None };
+    let mut pics = Pics { enc: None, cache: Default::default(), cur: vec![] };
+    loop {
+        let req = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(r) => r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                spill(&mut prefix);
+                continue;
+            }
+            Err(_) => return,
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            answer(arch, &req, tok, &mut sess, &mut last_logits, stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
+        }))
+        .unwrap_or_else(|p| {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            eprintln!("shadowzero serve: the engine hit an internal error in slot {slot} ({msg}); the slot was reset");
+            sess.end_exclusive();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sess.restore_cache();
+                sess.reset();
+            }));
+            last_logits.clear();
+            prefix.snap = None;
+            prefix.prev.clear();
+            pics.cur.clear();
+            Err(format!("internal error: {msg}. The conversation's cache was reset: send the message again, or start a new chat."))
+        });
+        sess.end_exclusive();
+        finish_request(status, &mut sess, r, &req);
+        let _ = done.send(slot);
+    }
+}
+
+/// The engine of a pair with conversation slots (`--slots N`): up to N requests at once, each on its own slot and thread, taking the two stages in turn, so that while one is in the
+/// second stage another is in the first (`slotsess.rs`; the measurement is STATUS 183).  Returns the reply to a `Park` (the workers have finished) or `None` when the command
+/// channel closed.
+#[allow(clippy::too_many_arguments)]
+fn run_slots<'c, 'm>(
+    cfg: &Config,
+    rx: &std::sync::mpsc::Receiver<Cmd>,
+    status: &Mutex<Status>,
+    pending_req: &mut Option<Request>,
+    sess: &mut GpuSession<'c, 'm>,
+    arch: &str,
+    tok: &Tokenizer,
+    stops: &[u32],
+    think_end: Option<u32>,
+) -> Result<Option<std::sync::mpsc::Sender<Result<(), String>>>, String> {
+    let pair = SlotPair::new(sess)?;
+    let n = pair.slots;
+    eprintln!("shadowzero serve: {n} conversation slots: up to {n} requests at once, one thread each");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    let mut work_txs: Vec<std::sync::mpsc::Sender<Request>> = Vec::new();
+    let mut work_rxs = Vec::new();
+    for _ in 0..n {
+        let (tx, wrx) = std::sync::mpsc::channel::<Request>();
+        work_txs.push(tx);
+        work_rxs.push(wrx);
+    }
+    std::thread::scope(|sc| {
+        for (slot, wrx) in work_rxs.into_iter().enumerate() {
+            let (pair, done) = (&pair, done_tx.clone());
+            std::thread::Builder::new()
+                .name(format!("shadow-slot-{slot}"))
+                .spawn_scoped(sc, move || slot_worker(slot, pair, wrx, done, cfg, status, arch, tok, stops, think_end))
+                .expect("slot worker thread");
+        }
+        drop(done_tx);
+        let mut queue: std::collections::VecDeque<Request> = pending_req.take().into_iter().collect();
+        let mut idle: Vec<usize> = (0..n).collect();
+        let mut parking: Option<std::sync::mpsc::Sender<Result<(), String>>> = None;
+        let mut closed = false;
+        loop {
+            while let Ok(w) = done_rx.try_recv() {
+                idle.push(w);
+            }
+            while !idle.is_empty() && !queue.is_empty() {
+                let w = idle.remove(0);
+                status.lock().unwrap().busy = true;
+                let _ = work_txs[w].send(queue.pop_front().unwrap());
+            }
+            if idle.len() == n && queue.is_empty() {
+                status.lock().unwrap().busy = false;
+                if parking.is_some() || closed {
+                    break;
+                }
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(Cmd::Chat(req)) => queue.push_back(req),
+                Ok(Cmd::Park(reply)) => parking = Some(reply),
+                Ok(Cmd::Resume(reply)) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => closed = true,
+            }
+        }
+        // the workers end when their channels do
+        work_txs.clear();
+        Ok(parking)
+    })
 }
 
 /// Turns bytes into text as whole UTF-8 characters arrive (a token can end inside a character).
@@ -1756,7 +1959,7 @@ fn answer<'c>(
     arch: &str,
     req: &Request,
     tok: &Tokenizer,
-    sess: &mut GpuSession<'c, '_>,
+    sess: &mut SessApi<'_, 'c, '_>,
     last_logits: &mut Vec<f32>,
     stops: &[u32],
     think_end: Option<u32>,
@@ -1766,6 +1969,8 @@ fn answer<'c>(
     model: &std::path::Path,
 ) -> Result<Stats, String> {
     let t_answer = Instant::now();
+    // with conversation slots the prompt phase (it lends the expert cache) holds both stages; the decode loop below takes one stage at a time (`slotsess.rs`)
+    sess.begin_exclusive();
     // a picture's encoder helper needs ~1.8 GiB above the RAM floor; the big RAM tier (up to 45 GiB) can leave less than that free, and a refused picture is worse than a smaller tier:
     // the tier gives back whole chunks to make the room (it does not grow back until the next start)
     if pics.enc.is_none() && req.images.iter().any(|im| !pics.cache.contains_key(&fnv(im))) {
@@ -2070,6 +2275,7 @@ fn answer<'c>(
                   t_before, t_lend, t_passes, t_restore, t_snap0.elapsed().as_secs_f64(), prompt_ms / 1e3, unread.len());
     }
 
+    sess.end_exclusive();
     let t1 = Instant::now();
     // thinking on: the answer opens inside the think block
     let mut em = Emitter {
@@ -2085,8 +2291,8 @@ fn answer<'c>(
     let mut n = 0;
     let mut finish = "length";
     // drafts from the MTP layer when it is loaded (`--mtp DIR`, 3 a pass unless --spec says), else prompt lookup
-    let has_mtp = sess.mtp.is_some();
-    let has_df = sess.drafter().is_some();
+    let has_mtp = sess.has_mtp();
+    let has_df = sess.has_drafter();
     let spec = if has_df && spec == 0 {
         3
     } else if has_mtp && spec == 0 {
@@ -2132,7 +2338,7 @@ fn answer<'c>(
     // per draft position: (tried, right)
     let mut spec_pos = [(0usize, 0usize); 8];
     // `--dflash-min-p`: the DFlash chain stops after a draft the selector gives less than this
-    let df_min_p: f32 = sess.drafter().map_or(0.0, |d| d.min_p);
+    let df_min_p: f32 = sess.drafter_min_p().unwrap_or(0.0);
     let mut spec_t = [0f64; 3]; // seconds drafting, checking, rolling back
     // a verify pass hands over each row's 64 largest logits (the device sorts them) instead of the 1 MiB vocabulary a row: the draw or the argmax is the same (STATUS 159);
     // `SHADOWZERO_TOPK_LOGITS=0` off; not with a penalty or a top-k above 64 (`Sampler::top_ok`)
@@ -2356,6 +2562,7 @@ fn answer<'c>(
             let draft_s = t_d.elapsed().as_secs_f64();
             spec_t[0] += draft_s;
             if draft.is_empty() {
+                sess.flush_round(snap.as_ref())?;
                 match if top_mode { sess.step_top(next) } else { None } {
                     Some(t) => {
                         last_top = Some(t);
@@ -2460,6 +2667,7 @@ fn answer<'c>(
         *last_logits = sess.step(next);
         last_top = None;
     }
+    sess.flush_round(snap.as_ref())?;
     em.flush(&req.tx);
     if spec > 0 {
         eprintln!("shadowzero serve: speculation: {} passes ({} drafted by lookup), {} of {} drafted tokens accepted, {} tokens in {:.1} s                    (drafting {:.2} s, checking {:.2} s, rolling back {:.2} s)",
