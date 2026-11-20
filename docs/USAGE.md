@@ -147,6 +147,7 @@ Defaults are right for normal use; these are for measurement and diagnosis.
 | `SHADOWZERO_HOP_BF16=1` | the same ring for passes up to a chunk, rounded to BF16: inexact, off under `--exact`, opt-in (a hop of one row is 2x faster in isolation, STATUS 180; end to end unmeasured apart from STATUS 181's +1.9% with different replies) |
 | `SHADOWZERO_HOP_P2P=0` | with either ring on, use the pinned-buffer hop anyway |
 | `SHADOWZERO_HOP_FUSED=0` | a one-chunk hop (a token, a verify pass) as one fused copy sequence is the default; `=0` the chunked path |
+| `SHADOWZERO_P2_PROBE=1` | not a server: with `--gpus A,B --slots 2` it loads the pair, decodes `bench/dfdata/varied36.json`'s first prompts as one conversation and as two on two threads, prints each arm's tokens a second and exits (`p2probe.rs`, STATUS 183); `SHADOWZERO_P2_PROMPTS`, `_K` (prompts a conversation, 4), `_GEN` (tokens, 128), `_ARMS=one` or `two` |
 | `SHADOWZERO_PAIR_SPLIT=0` | a pair's token or verify pass as the first stage calling the second inside its own call (default: two calls, stage A's part then stage B's, the same work and the same replies; STATUS 181) |
 | `SHADOWZERO_DF_DUMP=DIR` | write the drafter's features and tokens (`feats.bin`) for training and the reference check; `SHADOWZERO_DF_DUMP_DRAFTS=1` also each draft |
 | `SHADOWZERO_RECORD_ROUTING=FILE` | `serve` rewrites a routing profile of everything it has read after each answer |

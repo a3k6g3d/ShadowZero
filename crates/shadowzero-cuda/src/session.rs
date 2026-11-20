@@ -566,6 +566,9 @@ pub struct GpuSession<'c, 'm> {
     hop_ring_es: usize,
     /// rows of a pass the ring carries (a bigger pass takes the pinned-buffer hop)
     hop_ring_rows: usize,
+    /// per ring slot, the sequence number plus one of the last hop the second stage has issued the unpack of: the first stage does not reuse a slot before the hop four earlier is marked
+    /// (the event the second stage records may not have been recorded yet when the first stage's host thread looks, with two threads: so the host says it)
+    hop_ring_done: Option<std::sync::Arc<[std::sync::atomic::AtomicUsize; 4]>>,
     in_scoped_pipe: bool,
     defer_peer: bool,
     hop_pulled: bool,
@@ -980,7 +983,7 @@ fn hop_chunk_rows() -> usize {
 
 /// What the first stage leaves for the second at the layer boundary: where in its own memory the pass's residual streams are (runs of consecutive rows: first row,
 /// rows, device address) and, for the drafter, its feature rows (consecutive, `NFEAT` floats each).
-pub(crate) struct HopSrc<'c> {
+pub struct HopSrc<'c> {
     ctx: &'c Context,
     down_stream: *mut std::ffi::c_void,
     compute_ev: *mut std::ffi::c_void,
@@ -989,8 +992,12 @@ pub(crate) struct HopSrc<'c> {
     feat_ptr: Option<u64>,
     feat_rows: usize,
     feat_w_bytes: usize,
-    p2p_slot: Option<(usize, usize, usize, usize)>,
+    p2p_slot: Option<(usize, usize, usize, usize, usize)>,
 }
+
+// SAFETY: a `HopSrc` is raw driver handles of the sending stage (`P2` of docs/PLAN_PAIR_PIPELINING_2026-11-19.md hands it from that stage's thread to the receiving stage's); the
+// handles are used by the receiving thread only for event waits and the unpack launch, while the sending stage is never touched.
+unsafe impl Send for HopSrc<'_> {}
 
 struct HopPipe<'c> {
     bufs: [Option<crate::driver::PinnedHost>; 2],
@@ -1001,6 +1008,7 @@ struct HopPipe<'c> {
     /// the ring (`SHADOWZERO_HOP_RING=1` / `SHADOWZERO_HOP_BF16=1`): four slots of `p2p_slot_bytes` in mapped pinned memory, made by `hop_p2p_ensure`, and the element size they carry
     ring: Option<crate::driver::PinnedHost>,
     ring_es: usize,
+    ring_done: Option<std::sync::Arc<[std::sync::atomic::AtomicUsize; 4]>>,
     up_stream: Stream<'c>,
     slot: usize,
 }
@@ -1850,6 +1858,33 @@ pub enum StageOut {
     Streams(Vec<f32>),
     /// the last stage: every row's logits
     Logits(Vec<Vec<f32>>),
+}
+
+/// A pair taken apart (`GpuSession::parts`): raw pointers to the first stage and to the second, each to be used by one thread at a time (a lock per stage), through the
+/// stage-local calls only (`activate_slot`, `section_begin`, `stage_a_verify` / `stage_b_verify`, `snapshot_local` / `snapshot_again_local`, `rollback_replay_local`,
+/// `dflash_draft` on the second): nothing the first stage's section does reaches the second stage's memory.  Calls that take the whole pair (`reset`, `snapshot`, `restore`,
+/// prompts) need both locks.  The pair must outlive the parts.
+pub struct PairParts<'c, 'm> {
+    a: *mut GpuSession<'c, 'm>,
+    b: *mut GpuSession<'c, 'm>,
+}
+
+// SAFETY: see the type's documentation; the pointers are used under the caller's per-stage locks.
+unsafe impl Send for PairParts<'_, '_> {}
+unsafe impl Sync for PairParts<'_, '_> {}
+
+impl<'c, 'm> PairParts<'c, 'm> {
+    /// SAFETY: the caller holds stage A's lock (no other thread is inside the first stage), and the pair is alive.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn a(&self) -> &mut GpuSession<'c, 'm> {
+        unsafe { &mut *self.a }
+    }
+
+    /// SAFETY: the caller holds stage B's lock (no other thread is inside the second stage), and the pair is alive.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn b(&self) -> &mut GpuSession<'c, 'm> {
+        unsafe { &mut *self.b }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -3295,6 +3330,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             hop_p2p_init: false,
             hop_ring_es: 0,
             hop_ring_rows: 0,
+            hop_ring_done: None,
             in_scoped_pipe: false,
             defer_peer: false,
             hop_pulled: false,
@@ -3604,6 +3640,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// `snapshot`, kept in host memory (`host`) or on the device.
     pub fn snapshot_to(&self, with_kv: bool, host: bool) -> Result<Snapshot<'c>, String> {
+        self.snapshot_to_inner(with_kv, host, true)
+    }
+
+    /// `snapshot` of this stage only (a pair's stage on its own thread, `PairParts`): the snapshot has no second stage's part.
+    pub fn snapshot_local(&self, with_kv: bool) -> Result<Snapshot<'c>, String> {
+        self.snapshot_to_inner(with_kv, false, false)
+    }
+
+    fn snapshot_to_inner(&self, with_kv: bool, host: bool, with_peer: bool) -> Result<Snapshot<'c>, String> {
         let copy = |b: &DeviceBuffer<'c>, bytes: usize| Saved::take(self.ctx, b, bytes, host);
         let n = self.tokens.len();
         let c = &self.m.cfg;
@@ -3637,8 +3682,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             None => None,
         };
         let peer = match self.peer.as_ref() {
-            Some(p) => Some(Box::new(p.snapshot_to(with_kv, host)?)),
-            None => None,
+            Some(p) if with_peer => Some(Box::new(p.snapshot_to(with_kv, host)?)),
+            _ => None,
         };
         Ok(Snapshot { tokens: self.tokens.clone(), delta, ple: copy(&self.ple_state, self.ple_state.bytes)?, kv,
                       nblocks: self.attn.iter().map(|a| a.as_ref().map_or(0, |a| a.nblocks)).collect(), mtp, peer })
@@ -3667,8 +3712,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// Takes `snap` again at the current position, into its own buffers: a speculative pass's rollback point, once per
     /// pass without allocating (a device snapshot without the KV, from this session; otherwise a new one).
     pub fn snapshot_again(&self, snap: &mut Snapshot<'c>) -> Result<(), String> {
+        self.snapshot_again_inner(snap, true)
+    }
+
+    /// `snapshot_again` of this stage only (see `snapshot_local`).
+    pub fn snapshot_again_local(&self, snap: &mut Snapshot<'c>) -> Result<(), String> {
+        self.snapshot_again_inner(snap, false)
+    }
+
+    fn snapshot_again_inner(&self, snap: &mut Snapshot<'c>, with_peer: bool) -> Result<(), String> {
         let reusable = snap.kv.iter().all(|k| k.is_none()) && snap.delta.len() == self.delta.len()
-            && snap.peer.is_some() == self.peer.is_some()
+            && (!with_peer || snap.peer.is_some() == self.peer.is_some())
             && matches!(snap.ple, Saved::Dev(..))
             && match (&snap.mtp, &self.mtp) {
                 (Some((Saved::Dev(..), _, None)), Some(_)) | (None, None) => true,
@@ -3682,7 +3736,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 _ => false,
             });
         if !reusable {
-            *snap = self.snapshot(false)?;
+            if with_peer {
+                *snap = self.snapshot(false)?;
+            } else {
+                let peer = snap.peer.take();
+                *snap = self.snapshot_local(false)?;
+                snap.peer = peer;
+            }
             return Ok(());
         }
         let e = |x: crate::driver::CudaError| x.to_string();
@@ -3714,7 +3774,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             d.copy_prefix_from(&mt.bufs.last_r, *n).map_err(e)?;
             *pending = mt.pending;
         }
-        if let (Some(ps), Some(p)) = (snap.peer.as_mut(), self.peer.as_ref()) {
+        if let (true, Some(ps), Some(p)) = (with_peer, snap.peer.as_mut(), self.peer.as_ref()) {
             p.snapshot_again(ps)?;
         }
         Ok(())
@@ -4315,6 +4375,71 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         out
     }
 
+    /// The start of a stage's section of a round on its own thread: binds the stage's context to this thread and, on the first stage, lets the staging cursor start again
+    /// when the stream is idle (what the second stage's return used to tell it; with two requests the stream may still be running the other one's section, then the cursor
+    /// just goes on, and an upload that does not fit goes the slow way).  The second stage's own syncs reset its cursor.
+    pub fn section_begin(&mut self) {
+        self.ctx.bind().unwrap();
+        // SAFETY: a stream query on the default stream of the bound context.
+        if unsafe { (self.ctx.api.cuStreamQuery)(std::ptr::null_mut()) } == 0 {
+            self.stage_at.set(0);
+        }
+    }
+
+    /// Whether a verify pass of `m` rows can come back as the top-64 per row (`stage_b_verify` with `top`): what `step_batch_verify_top` checks.
+    pub fn top_available(&mut self, m: usize) -> bool {
+        !std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") && self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&m) && !self.logits_last && self.top_ready()
+    }
+
+    /// The first stage's part of a verify pass (`step_batch_verify` on a pair, stage A's half): the pass is queued, what a rollback needs is recorded, the hand-over is returned.
+    pub fn stage_a_verify(&mut self, tokens: &[u32]) -> HopSrc<'c> {
+        let p0 = self.tokens.len();
+        let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
+        self.replay.on.set(keep);
+        self.defer_peer = true;
+        let _ = self.batch(tokens, false);
+        self.defer_peer = false;
+        self.replay.on.set(false);
+        self.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        self.hop_src.take().expect("stage A queued a hop_src")
+    }
+
+    /// The second stage's part of a verify pass: the logits of every row (`top`: the top-64 of every row instead, when `top_available`; the logits are then empty).
+    pub fn stage_b_verify(&mut self, src: HopSrc<'c>, tokens: &[u32], top: bool) -> (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>) {
+        let p0 = self.tokens.len();
+        let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
+        self.replay.on.set(keep);
+        if top {
+            self.top_out.clear();
+            self.set_top(true);
+        }
+        self.hop_src = Some(src);
+        self.logits_last = false;
+        let out = self.batch(tokens, true);
+        self.replay.on.set(false);
+        self.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        if top {
+            self.set_top(false);
+            let t = self.take_top();
+            assert_eq!(t.len(), tokens.len(), "the top-64 of a verify pass came back for {} of {} rows", t.len(), tokens.len());
+            return (Vec::new(), t);
+        }
+        (out, Vec::new())
+    }
+
+    /// The pair taken apart for two threads (`PairParts`): makes everything the first stage's sections would otherwise reach into the second stage for (the ring, the hand-over
+    /// buffers) now, so that a section touches only its own stage afterwards.  Needs a pair with conversation slots (the exact ring).
+    pub fn parts(&mut self) -> Result<PairParts<'c, 'm>, String> {
+        self.hop_p2p_ensure();
+        let ready = self.peer.as_mut().is_some_and(|p| p.hop_ensure());
+        if !ready || self.hop_ring_es != 4 || self.hop_p2p_src[0] == 0 {
+            return Err("the pair cannot be taken apart: it needs the exact hop ring (conversation slots)".into());
+        }
+        let a: *mut GpuSession<'c, 'm> = self;
+        let b: *mut GpuSession<'c, 'm> = &mut **self.peer.as_mut().unwrap();
+        Ok(PairParts { a, b })
+    }
+
     fn hop_p2p_ensure(&mut self) {
         if self.hop_p2p_init {
             return;
@@ -4322,7 +4447,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // `SHADOWZERO_HOP_RING=1`: the hop of a small pass (a token, a verify pass: up to `HOP_RING_ROWS` rows) goes through a ring of four mapped pinned slots as the exact FP32 it is,
         // so the first stage's scratch is free again as soon as its part of the pass is queued (the receiver reads the ring, not the scratch).  `SHADOWZERO_HOP_BF16=1`: the same
         // ring for passes up to a chunk, rounded to BF16 (inexact, off under `--exact`).
-        let es = if std::env::var("SHADOWZERO_HOP_RING").is_ok_and(|v| v == "1") {
+        let es = if std::env::var("SHADOWZERO_HOP_RING").is_ok_and(|v| v == "1") || self.parked.len() > 1 {
             4
         } else if std::env::var("SHADOWZERO_HOP_BF16").is_ok_and(|v| v == "1") {
             2
@@ -4376,6 +4501,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             hop.p2p_slot_bytes = slot_b;
             hop.ring = Some(ring);
             hop.ring_es = es;
+            let done = std::sync::Arc::new([const { std::sync::atomic::AtomicUsize::new(0) }; 4]);
+            hop.ring_done = Some(done.clone());
+            self.hop_ring_done = Some(done);
             self.hop_ring_es = es;
             self.hop_ring_rows = rows;
             eprintln!("hop ring: {} through 4 mapped slots of {} KiB, passes up to {rows} rows", if es == 4 { "exact FP32" } else { "BF16 (rounded)" }, slot_b >> 10);
@@ -4400,6 +4528,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.hop_p2p_slot.set(seq.wrapping_add(1));
             let slot = seq & 3;
             if seq >= 4 {
+                if let Some(done) = self.hop_ring_done.as_ref() {
+                    // the hop four before this one has had its unpack issued by the second stage's thread (it always has, with one thread)
+                    let t0 = std::time::Instant::now();
+                    while done[slot].load(std::sync::atomic::Ordering::Acquire) < seq - 3 {
+                        assert!(t0.elapsed().as_secs() < 60, "hop ring: slot {slot} was never released by the second stage (hop {})", seq - 4);
+                        std::thread::yield_now();
+                    }
+                }
                 let done_ev = self.hop_p2p_done_raw[slot];
                 if !done_ev.is_null() {
                     let _ = unsafe { (self.ctx.api.cuStreamWaitEvent)(std::ptr::null_mut(), done_ev, 0) };
@@ -4430,7 +4566,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 feat_ptr: self.tap_feat.as_ref().map(|b| b.ptr),
                 feat_rows,
                 feat_w_bytes: feat_w * 4,
-                p2p_slot: Some((slot, r_rows, packed_feat_rows, feat_w)),
+                p2p_slot: Some((slot, r_rows, packed_feat_rows, feat_w, seq)),
             };
         }
         self.hop_compute_ev.record(None).unwrap();
@@ -4489,6 +4625,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 p2p_slot_bytes: 0,
                 ring: None,
                 ring_es: 0,
+                ring_done: None,
                 up_stream: s,
                 slot: 0,
             });
@@ -4505,7 +4642,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     fn hop_pull_on(&mut self, src: &HopSrc<'c>, row_ptr: &dyn Fn(usize) -> u64, own_feat_rows: usize, use_up_stream: bool) -> bool {
         let row_b = self.m.cfg.hidden * self.m.cfg.streams * 4;
-        if let Some((slot, r_rows, src_feat_rows, src_feat_w)) = src.p2p_slot {
+        if let Some((slot, r_rows, src_feat_rows, src_feat_w, seq)) = src.p2p_slot {
             let contig = r_rows <= 1 || (0..r_rows).all(|j| row_ptr(j) == row_ptr(0) + (j * row_b) as u64);
             let dst_dptr = self.hop.as_ref().map_or(0, |h| h.dst_map[slot]);
             if contig && dst_dptr != 0 {
@@ -4553,6 +4690,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 let hop = self.hop.as_mut().unwrap();
                 let r = unsafe { (self.ctx.api.cuEventRecord)(hop.p2p_done[slot].raw(), up_s_raw) };
                 assert_eq!(r, 0, "hop_p2p: cuEventRecord(p2p_done) failed ({r})");
+                if let Some(done) = hop.ring_done.as_ref() {
+                    done[slot].store(seq + 1, std::sync::atomic::Ordering::Release);
+                }
                 if use_up_stream {
                     let bi = slot & 1;
                     let r = unsafe { (self.ctx.api.cuEventRecord)(hop.up_done[bi].raw(), up_s_raw) };
@@ -4563,6 +4703,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     hop_report();
                 }
                 return feats_ok;
+            }
+        }
+        if let Some((slot, _, _, _, seq)) = src.p2p_slot {
+            if let Some(done) = self.hop.as_ref().and_then(|h| h.ring_done.as_ref()) {
+                done[slot].store(seq + 1, std::sync::atomic::Ordering::Release);
             }
         }
         let feat_ptr = self.dflash.as_ref().map(|d| d.bufs.feat.ptr);
@@ -6749,15 +6894,25 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// `kept` tokens of the last verify pass from what that pass recorded.  `Ok(false)`: the pass did not record them (the kept tokens are not a prefix of
     /// it, or it was not a verify pass), so the session is at `snap` and the caller reads `kept` again (through every stage, for a session with a layer range).
     pub fn rollback_replay(&mut self, snap: &Snapshot<'c>, kept: &[u32]) -> Result<bool, String> {
+        self.rollback_replay_inner(snap, kept, true)
+    }
+
+    /// `rollback_replay` of this stage only (a pair's stage on its own thread): the second stage's rollback is its own call.
+    pub fn rollback_replay_local(&mut self, snap: &Snapshot<'c>, kept: &[u32]) -> Result<bool, String> {
+        self.rollback_replay_inner(snap, kept, false)
+    }
+
+    fn rollback_replay_inner(&mut self, snap: &Snapshot<'c>, kept: &[u32], with_peer: bool) -> Result<bool, String> {
         let pass = self.replay.pass.take();
         let fits = pass.as_ref().is_some_and(|(p0, toks)| {
             *p0 == snap.tokens.len() && !kept.is_empty() && kept.len() <= toks.len() && toks[..kept.len()] == *kept
                 && self.tokens.len() == p0 + toks.len()
         });
         self.restore_local(snap)?;
-        let peer_fits = match (self.peer.as_mut(), snap.peer.as_ref()) {
-            (Some(p), Some(ps)) => Some(p.rollback_replay(ps, kept)?),
-            (None, None) => None,
+        let peer_fits = match (with_peer, self.peer.as_mut(), snap.peer.as_ref()) {
+            (false, _, _) => None,
+            (true, Some(p), Some(ps)) => Some(p.rollback_replay(ps, kept)?),
+            (true, None, None) => None,
             _ => return Err("rollback: the snapshot and the session do not both have a second stage".into()),
         };
         if peer_fits.is_some_and(|pf| pf != fits) {

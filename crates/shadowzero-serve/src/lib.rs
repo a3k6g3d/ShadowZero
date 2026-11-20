@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod memory;
 
 pub mod orchestrator;
+pub mod p2probe;
 pub mod pc_control;
 pub mod sessions;
 pub mod sampler;

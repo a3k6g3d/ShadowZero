@@ -533,6 +533,14 @@ fn run_cycle(
     for r in resume_waiters.drain(..) {
         let _ = r.send(Ok(()));
     }
+    // `SHADOWZERO_P2_PROBE=1` (with `--gpus A,B --slots 2`): not a server, a measurement of two conversations on two threads over the pair (`p2probe.rs`)
+    if std::env::var("SHADOWZERO_P2_PROBE").is_ok_and(|v| v == "1") {
+        match crate::p2probe::run(&mut sess, &tok, &arch) {
+            Ok(()) => eprintln!("p2 probe: done"),
+            Err(e) => eprintln!("p2 probe: failed: {e}"),
+        }
+        std::process::exit(0);
+    }
     let mut last_logits: Vec<f32> = Vec::new();
     let mut prefix = PrefixCache {
         snap: None,
