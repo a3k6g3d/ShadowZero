@@ -19,7 +19,6 @@ pub struct SlotPair<'c, 'm> {
     b_lock: Mutex<()>,
     pub slots: usize,
     capacity: usize,
-    batch_rows: usize,
     batch_max: usize,
     top_ok: bool,
     has_mtp: bool,
@@ -31,12 +30,12 @@ impl<'c, 'm> SlotPair<'c, 'm> {
     pub fn new(sess: &mut GpuSession<'c, 'm>) -> Result<Self, String> {
         let slots = sess.slots();
         let parts = sess.parts()?;
-        let (capacity, batch_rows, batch_max) = (sess.capacity(), sess.batch_rows(), sess.batch_max);
+        let (capacity, batch_max) = (sess.capacity(), sess.batch_max);
         let has_mtp = sess.mtp.is_some();
         let drafter_min_p = sess.drafter().map(|d| d.min_p);
         // SAFETY: nothing else is running yet.
         let top_ok = unsafe { parts.b() }.top_available(2);
-        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_rows, batch_max, top_ok, has_mtp, drafter_min_p })
+        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_max, top_ok, has_mtp, drafter_min_p })
     }
 
     pub fn handle(&self, slot: usize) -> SlotHandle<'_, 'c, 'm> {
@@ -237,8 +236,9 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     pub fn capacity(&self) -> usize {
         both!(self, s => s.capacity(), h => h.pair.capacity)
     }
-    pub fn batch_rows(&self) -> usize {
-        both!(self, s => s.batch_rows(), h => h.pair.batch_rows)
+    /// The rows a pass may have now: it grows when a long prompt has lent the expert cache and the KV tail (`lend_cache`), so it is read off the session, not remembered.
+    pub fn batch_rows(&mut self) -> usize {
+        both!(self, s => s.batch_rows(), h => h.excl(|a| a.batch_rows()))
     }
     pub fn has_mtp(&self) -> bool {
         both!(self, s => s.mtp.is_some(), h => h.pair.has_mtp)

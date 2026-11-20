@@ -755,6 +755,17 @@ fn finish_request(status: &Mutex<Status>, sess: &mut SessApi, r: Result<Stats, S
     }
 }
 
+/// What identifies a conversation across its turns: its first two messages (the system prompt and the first question), which every later request of it repeats.
+fn conversation_key(req: &Request) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for m in req.messages.iter().take(2) {
+        format!("{:?}", m.role).hash(&mut h);
+        m.content.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// One conversation slot's worker: its own prefix cache, last logits and picture state, requests from its channel, answers through its slot of the shared pair.
 #[allow(clippy::too_many_arguments)]
 fn slot_worker<'c, 'm>(
@@ -842,6 +853,11 @@ fn run_slots<'c, 'm>(
         drop(done_tx);
         let mut queue: std::collections::VecDeque<Request> = pending_req.take().into_iter().collect();
         let mut idle: Vec<usize> = (0..n).collect();
+        // which conversation each slot last served (`conversation_key`), and when: a follow-up goes back to the slot that holds its conversation, a new conversation to a slot
+        // nobody owns or the least recently used one
+        let mut owner: Vec<Option<u64>> = vec![None; n];
+        let mut used_at: Vec<u64> = vec![0; n];
+        let mut clock = 0u64;
         let mut parking: Option<std::sync::mpsc::Sender<Result<(), String>>> = None;
         let mut closed = false;
         loop {
@@ -849,9 +865,17 @@ fn run_slots<'c, 'm>(
                 idle.push(w);
             }
             while !idle.is_empty() && !queue.is_empty() {
-                let w = idle.remove(0);
+                let req = queue.pop_front().unwrap();
+                let key = conversation_key(&req);
+                let pos = idle.iter().position(|&w| owner[w] == Some(key)).unwrap_or_else(|| {
+                    idle.iter().enumerate().min_by_key(|&(_, &w)| (owner[w].is_some(), used_at[w])).map(|(i, _)| i).unwrap()
+                });
+                let w = idle.remove(pos);
+                clock += 1;
+                owner[w] = Some(key);
+                used_at[w] = clock;
                 status.lock().unwrap().busy = true;
-                let _ = work_txs[w].send(queue.pop_front().unwrap());
+                let _ = work_txs[w].send(req);
             }
             if idle.len() == n && queue.is_empty() {
                 status.lock().unwrap().busy = false;

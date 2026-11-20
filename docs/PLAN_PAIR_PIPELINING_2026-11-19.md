@@ -149,3 +149,12 @@ pair, where the stages can overlap; on one card a second request only time-slice
   `answer()` leaves the rounds). That gave +20% on short mixed answers and **+48% on equal-length long answers** (62 -> 92 tok/s).
 * Open: a long prompt in one request stalls the other's decoding; the two stages' host gaps are not all hidden (the second stage is `68%` busy in the probe); picture encoders and prefix snapshots are per slot
   (RAM); more than two slots; the fast mode's own non-determinism means exactness is shown in `--exact` (with and without the drafter), not in fast mode.
+
+## 12. The default (STATUS 185, same day)
+
+* Measured before the change: a lone request, a chat's follow-up turns and a long prompt cost nothing with a second slot once two bugs of the first multi-request build were fixed (a remembered `batch_rows` that is not
+  constant: prompts `6x` slower; a dispatcher that sent a conversation's next turn to the other slot: its cache missed). The one real trade is the stall: a long prompt arriving during another request's decoding
+  holds both stages for its length (`6.2 s` for `8,836` tokens) while it would otherwise have waited in the queue (`9.6 s`).
+* `--slots 2` is therefore the default on a pair in the fast mode (`--slots 1` = the old behaviour; not with `--exact`, `--mtp`, one card).
+* If the stall matters: let a prompt's chunks yield the stages between chunks (a prompt takes both locks per chunk, not for its whole length), at the price of more lock hand-offs in the prompt path and of the
+  lend of the expert cache, which a prompt holds from its first chunk to its last.
