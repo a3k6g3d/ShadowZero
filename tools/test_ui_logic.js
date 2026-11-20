@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -35,7 +35,7 @@ const factory = new Function('state', `
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -57,6 +57,15 @@ const w2 = t.withNotes([{ role: 'user', content: 'question' }]);
 ok(w2[0].content.startsWith('question\n\n[Your notes so far'), 'notes are appended to a user message');
 const w3 = t.withNotes([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'x' } }, { type: 'text', text: 'look' }] }]);
 ok(w3[0].content[1].text.startsWith('look\n\n[Your notes so far') && w3[0].content[0].type === 'image_url', 'notes go in the last text part of a message with a picture');
+// ---- the closing report (`finish`): items that are objects were drawn as "[object Object]" (a screenshot of 2026-11-19)
+ok(JSON.stringify(t.finishItems('- a\n2) b\n')) === JSON.stringify(['a', 'b']), 'finish: lines lose their bullets and numbers');
+ok(JSON.stringify(t.finishItems(['x', 'y'])) === JSON.stringify(['x', 'y']), 'finish: an array of strings is kept');
+ok(JSON.stringify(t.finishItems([{ item: 'built the APK', status: 'ok' }, { text: 'edited Screens.kt' }])) === JSON.stringify(['built the APK (ok)', 'edited Screens.kt']), 'finish: objects with a text field are read, the other plain fields in brackets');
+ok(JSON.stringify(t.finishItems('[{"what":"ran the tests","result":"not run"}]')) === JSON.stringify(['ran the tests (not run)']), 'finish: a JSON array of objects given as a string');
+ok(JSON.stringify(t.finishItems([{ foo: 'one', bar: 'two' }])) === JSON.stringify(['one - two']), 'finish: an object with no known field joins its values');
+ok(!t.finishItems([{ a: { b: 'deep' } }, {}, null, 7]).some(x => x.includes('[object')), 'finish: nothing is ever drawn as [object Object]');
+ok(t.parseFinish({ done: [{ item: 'x' }], pending: [{ item: 'y' }, { item: 'z' }] }).pending.length === 2, 'finish: parseFinish takes the object items too');
+
 t.setNotes('');
 ok(t.withNotes([{ role: 'user', content: 'hi' }])[0].content === 'hi', 'no notes, no change');
 

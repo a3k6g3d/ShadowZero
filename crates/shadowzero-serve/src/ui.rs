@@ -2235,6 +2235,27 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       'done: what you actually did, a short item a line. pending: what is NOT done, NOT tested or NOT verified, an item a line (say so if you did not run the code; never claim what you did not run). ' +
       'question and options: only if you cannot go on without the user (the answers a line each, your recommendation first). ' +
       'For a plain question or chat, answer in text.';
+    // one item of a status list as text: a string as it is; an object (a model that sends {"item": "...", "status": "..."} for each line) as its main text field and the other plain
+    // fields in brackets, else its values joined (never "[object Object]")
+    function finishItemText(x) {
+      if (x === null || x === undefined) return '';
+      if (typeof x === 'string') return x;
+      if (typeof x === 'number' || typeof x === 'boolean') return String(x);
+      if (Array.isArray(x)) return x.map(finishItemText).filter(Boolean).join('; ');
+      if (typeof x === 'object') {
+        const plain = v => (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') && String(v).trim() !== '';
+        for (const k of ['text', 'item', 'description', 'what', 'summary', 'title', 'task', 'step', 'detail', 'details', 'name', 'content', 'message']) {
+          if (typeof x[k] === 'string' && x[k].trim()) {
+            const rest = Object.entries(x).filter(([kk, vv]) => kk !== k && plain(vv)).map(([, vv]) => String(vv));
+            return rest.length ? x[k] + ' (' + rest.join(', ') + ')' : x[k];
+          }
+        }
+        const vals = Object.values(x).map(finishItemText).filter(Boolean);
+        if (vals.length) return vals.join(' - ');
+        try { return JSON.stringify(x); } catch (_) { return ''; }
+      }
+      return String(x);
+    }
     // a status field as a list: a JSON array or lines (bullets and numbers stripped), at most 12 items of 400 characters
     function finishItems(v) {
       if (v === undefined || v === null) return [];
@@ -2245,7 +2266,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         if (typeof a === 'string') a = t.split(/\r?\n/);
       }
       if (!Array.isArray(a)) a = [a];
-      return a.map(x => String(x === null || x === undefined ? '' : x).replace(/^\s*(?:[-*\u2022]|\d+[.)])\s+/, '').trim()).filter(Boolean).slice(0, 12).map(x => x.slice(0, 400));
+      return a.map(x => finishItemText(x).replace(/^\s*(?:[-*\u2022]|\d+[.)])\s+/, '').trim()).filter(Boolean).slice(0, 12).map(x => x.slice(0, 400));
     }
     function parseFinish(args) {
       const a = args && typeof args === 'object' ? args : {};

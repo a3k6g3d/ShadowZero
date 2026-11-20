@@ -1496,15 +1496,20 @@ fn builtin_tool_definitions_with(finish: bool) -> Value {
 /// The acknowledgement of `finish`: short and not an error (the page ends the task and never reads it; an API client executing the call through `/v1/tools/execute` gets
 /// it, and its own arguments are the status).
 fn finish_ack(args: &Value) -> ToolResult {
+    // an item of a list as text: a string, or an object's first string field (a model that sends {"item": "...", "status": "..."} for each line)
+    fn item_text(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Object(o) => o.values().find_map(|x| x.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string)),
+            _ => None,
+        }
+    }
     let text = |k: &str| {
         args.get(k)
             .map(|v| match v {
                 Value::String(s) => s.trim().to_string(),
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                Value::Array(a) => a.iter().filter_map(item_text).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             })
             .unwrap_or_default()
@@ -1747,6 +1752,9 @@ b"}));
         assert!(!q.is_error && q.output.contains("waiting"), "{}", q.output);
         // an array as the status of an API client works too
         assert!(!finish_ack(&json!({"done": ["a", "b"]})).is_error);
+        // a model that sends each item as an object ({"item": "...", "status": "..."}) has still said something (the page drew these as "[object Object]")
+        assert!(!finish_ack(&json!({"done": [{"item": "built the APK", "status": "ok"}], "pending": [{"text": "tests not run"}]})).is_error);
+        assert!(finish_ack(&json!({"done": [{}, {"n": 3}]})).is_error, "objects with no text say nothing");
         // nothing said: the model is told what is missing and the task stays open
         for empty in [json!({}), json!({"done": "  "}), json!({"done": ""})] {
             let e = finish_ack(&empty);
