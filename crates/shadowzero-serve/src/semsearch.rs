@@ -30,7 +30,9 @@ const CHUNK_TOKENS: usize = 340;
 const EMBED_TOKENS: usize = 400;
 const BATCH_TEXTS: usize = 32;
 const BATCH_CHARS: usize = 20_000;
-const MAGIC: &[u8; 8] = b"SHSIDX01";
+const MAGIC: &[u8; 8] = b"SHSIDX02";
+/// The format before prose was wrapped (STATUS 189): read, and its prose files read again (their chunks were clipped); the vectors of the rest are kept.
+const MAGIC_V1: &[u8; 8] = b"SHSIDX01";
 const EXTS: &[&str] = &[
     "rs", "md", "py", "js", "ts", "json", "toml", "txt", "cu", "cuh", "c", "cpp", "h", "hpp",
     "bat", "ps1", "sh", "html", "css", "yml", "yaml",
@@ -99,6 +101,8 @@ const MODELS: &[&str] = &[
     "models/embed-minilm/all-MiniLM-L6-v2-Q8_0.gguf",
     "models/bge-small-en-v1.5-q8_0.gguf",
 ];
+/// Queries whose vectors `Llama::embed_query` keeps.
+const QUERY_CACHE: usize = 256;
 const BGE_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 
 impl Llama {
@@ -152,15 +156,35 @@ impl Llama {
 }
 
 impl Embedder for Llama {
+    /// A query's vector; the last `QUERY_CACHE` queries' are kept (a query costs a start of `llama-embedding`, ~0.4 s; a model searching again with the same words, or
+    /// two searches of the vault and the project, pay it once; STATUS 189).
     fn embed_query(&self, q: &str) -> Result<Vec<f32>, String> {
+        static CACHE: Mutex<Vec<(String, Vec<f32>)>> = Mutex::new(Vec::new());
+        let key = format!("{}\u{1}{q}", self.model_id());
+        {
+            let mut c = CACHE.lock().unwrap();
+            if let Some(i) = c.iter().position(|(k, _)| *k == key) {
+                let hit = c.remove(i);
+                let v = hit.1.clone();
+                c.push(hit); // the most recently used last
+                return Ok(v);
+            }
+        }
         let text = if self.model_id().to_lowercase().contains("bge") {
             format!("{BGE_QUERY_PREFIX}{q}")
         } else {
             q.to_string()
         };
-        self.embed(&[text])?
+        let v = self
+            .embed(&[text])?
             .pop()
-            .ok_or_else(|| "no vector for the query".to_string())
+            .ok_or_else(|| "no vector for the query".to_string())?;
+        let mut c = CACHE.lock().unwrap();
+        c.push((key, v.clone()));
+        if c.len() > QUERY_CACHE {
+            c.remove(0);
+        }
+        Ok(v)
     }
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
@@ -317,8 +341,36 @@ fn fit_tokens(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-/// How a source's text is cut into chunks: (first line number, 1-indexed; the chunk's text).
-pub type Chunker = fn(&str) -> Vec<(u32, String)>;
+/// How a source's text is cut into chunks, from its name and its text: (first line number, 1-indexed; the chunk's text).
+pub type Chunker = fn(&str, &str) -> Vec<(u32, String)>;
+
+/// Extensions of prose (`chunk_prose`; up to `MAX_PROSE_BYTES`): everything else is cut as code (`chunk_text`).
+const PROSE_EXTS: &[&str] = &["md", "markdown", "txt"];
+/// A prose file may be this large (this repo's docs/STATUS.md is 764 KB, over `MAX_FILE_BYTES`, and was not searched at all; STATUS 189).
+pub const MAX_PROSE_BYTES: u64 = 2_000_000;
+
+fn is_prose(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| PROSE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The project's files: prose wrapped (`chunk_prose`), code clipped (`chunk_text`).
+pub fn chunk_file(src: &str, text: &str) -> Vec<(u32, String)> {
+    if is_prose(src) {
+        chunk_prose(text)
+    } else {
+        chunk_text(text)
+    }
+}
+
+/// The notes of the vault: prose.
+pub fn chunk_note(_src: &str, text: &str) -> Vec<(u32, String)> {
+    chunk_prose(text)
+}
+
+/// The session's tool outputs: as code.
+fn chunk_output(_src: &str, text: &str) -> Vec<(u32, String)> {
+    chunk_text(text)
+}
 
 /// `text` cut into chunks of ~`CHUNK_LINES` lines / `CHUNK_CHARS` characters with `OVERLAP_LINES` of overlap: (first line number, 1-indexed; the chunk's text).  A line longer than
 /// `LINE_CLIP` characters is clipped (code: the start of a long line says what it is).
@@ -481,6 +533,48 @@ fn term_hash(t: &str) -> u64 {
     t.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
+/// Options of `Index::hybrid_with`.
+#[derive(Clone, Copy)]
+pub struct Rank<'a> {
+    /// Sources starting with this get `PREFER_BONUS` (half the score of a first place in one ranking): the chat's project folder of the notes vault comes first
+    /// when it matches about as well, not over a far better match elsewhere.
+    pub prefer: Option<&'a str>,
+    /// Only the best chunk of each source (a long note fills the answer with its pieces otherwise).
+    pub one_per_source: bool,
+    /// The weight of the meaning ranking in the fusion (the keywords' is 1).
+    pub meaning_weight: f32,
+    /// When the keywords lead (their best hit holds the query and stands out), the meaning ranking has `Adaptive::low` instead of `meaning_weight`.
+    pub adaptive: Option<Adaptive>,
+}
+
+/// `Rank::adaptive`: the keywords lead when their best hit holds at least `cover` of the query's weight (the idf of its terms).  A second condition, the best hit
+/// scoring some times the second's, was measured and dropped: at 1.2 and over it cost word queries (38, 37, 35 of 40 first) and helped nothing (STATUS 189).
+#[derive(Clone, Copy, Debug)]
+pub struct Adaptive {
+    pub cover: f32,
+    pub low: f32,
+}
+
+impl Rank<'_> {
+    fn keywords_lead(&self, cover: f32) -> bool {
+        self.adaptive.is_some_and(|a| cover >= a.cover)
+    }
+}
+
+impl Default for Rank<'_> {
+    fn default() -> Self {
+        Rank { prefer: None, one_per_source: false, meaning_weight: MEANING_WEIGHT, adaptive: ADAPTIVE }
+    }
+}
+
+const PREFER_BONUS: f32 = 0.5 / 60.0;
+/// `Rank::meaning_weight` by default, and `Rank::adaptive`: the keywords alone when their best hit holds 70% of the query's weight, else the meaning ranking at
+/// twice the keywords' weight.  Measured (STATUS 189; 190 notes, 40 queries of a note's own rare words and 40 questions the model wrote in other words, the right
+/// note first / in the first five): keywords alone 39 / 40 and 5 / 12; fused at equal weight (the default before) 25 / 35 and 7 / 16; this 39 / 40 and 6 / 19,
+/// the same for a threshold of 0.5 to 0.8.
+pub const MEANING_WEIGHT: f32 = 2.0;
+pub const ADAPTIVE: Option<Adaptive> = Some(Adaptive { cover: 0.7, low: 0.0 });
+
 /// One answer of `hybrid`.
 pub struct Hit<'a> {
     pub src: &'a str,
@@ -532,15 +626,16 @@ impl Index {
             .collect()
     }
 
-    /// BM25 over the chunks (only sources starting with `under` when given): the best 60 as (score, chunk index), best first.  The terms are the query's (`terms`, at most 24).
-    fn keyword(&self, query: &str, under: Option<&str>) -> Vec<(f32, usize)> {
+    /// BM25 over the chunks (only sources starting with `under` when given): the best 60 as (score, chunk index), best first, the terms the query's (`terms`, at most 24); and the share of the query's weight (the idf of its terms) that the best hit holds: near 1 when one chunk has the query's rare words (the
+    /// keywords know the answer), low when the words are common or spread (a question in other words than the text's).
+    fn keyword_cover(&self, query: &str, under: Option<&str>) -> (Vec<(f32, usize)>, f32) {
         let mut q: Vec<u64> = terms(query).iter().map(|t| term_hash(t)).collect();
         q.sort_unstable();
         q.dedup();
         q.truncate(24);
         let live: Vec<usize> = (0..self.chunks.len()).filter(|&i| under.is_none_or(|u| self.chunks[i].src.starts_with(u))).collect();
         if q.is_empty() || live.is_empty() {
-            return vec![];
+            return (vec![], 0.0);
         }
         let n = live.len() as f32;
         let avg = live.iter().map(|&i| self.chunks[i].len as f32).sum::<f32>() / n;
@@ -567,7 +662,12 @@ impl Index {
             .collect();
         hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         hits.truncate(60);
-        hits
+        let total: f32 = idf.iter().sum();
+        let cover = match hits.first() {
+            Some(&(_, i)) if total > 0.0 => q.iter().zip(&idf).filter(|(&h, _)| tf_of(&self.chunks[i], h) > 0.0).map(|(_, w)| w).sum::<f32>() / total,
+            _ => 0.0,
+        };
+        (hits, cover)
     }
 
     /// The best `k` chunks for a query: the keyword ranking (`keyword`) and, with a query vector, the meaning ranking (cosine, over the chunks that have a vector), fused by reciprocal
@@ -577,8 +677,14 @@ impl Index {
     /// a few, every chunk that had one got a rank's worth of score whatever it said and pushed the right keyword hits down (a vault of 189 notes searched while its
     /// vectors were being made: the note a query was taken from came first for 1 of 27 queries; STATUS 188).
     pub fn hybrid(&self, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>) -> Vec<Hit<'_>> {
-        let kw = self.keyword(query, under);
+        self.hybrid_with(query, qv, k, under, Rank::default())
+    }
+
+    /// `hybrid` with `rank`'s options: a bonus for the sources under a folder (the chat's project in the vault), one hit a source.
+    pub fn hybrid_with(&self, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, rank: Rank<'_>) -> Vec<Hit<'_>> {
+        let (kw, cover) = self.keyword_cover(query, under);
         let qv = qv.filter(|_| kw.is_empty() || self.meaning_ready(under));
+        let meaning_weight = if rank.keywords_lead(cover) { rank.adaptive.map_or(rank.meaning_weight, |a| a.low) } else { rank.meaning_weight };
         let mut sem: Vec<(f32, usize)> = match qv {
             Some(q) => (0..self.chunks.len())
                 .filter(|&i| self.chunks[i].has_vector() && under.is_none_or(|u| self.chunks[i].src.starts_with(u)))
@@ -596,11 +702,22 @@ impl Index {
         }
         for (r, (s, i)) in sem.iter().enumerate() {
             let e = fused.entry(*i).or_insert((0.0, None, None));
-            e.0 += 1.0 / (60.0 + r as f32);
+            e.0 += meaning_weight / (60.0 + r as f32);
             e.2 = Some(*s);
+        }
+        if let Some(p) = rank.prefer {
+            for (i, e) in fused.iter_mut() {
+                if self.chunks[*i].src.starts_with(p) {
+                    e.0 += PREFER_BONUS;
+                }
+            }
         }
         let mut v: Vec<(usize, (f32, Option<f32>, Option<f32>))> = fused.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        if rank.one_per_source {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            v.retain(|(i, _)| seen.insert(self.chunks[*i].src.as_str()));
+        }
         v.into_iter()
             .take(k)
             .map(|(i, (_, kw, sem))| Hit { src: &self.chunks[i].src, line: self.chunks[i].line, text: &self.chunks[i].text, keywords: kw, meaning: sem })
@@ -656,9 +773,10 @@ impl Index {
 
     pub fn load(path: &Path) -> Option<Index> {
         let b = std::fs::read(path).ok()?;
-        if b.len() < 12 || &b[..8] != MAGIC {
+        if b.len() < 12 || (&b[..8] != MAGIC && &b[..8] != MAGIC_V1) {
             return None;
         }
+        let v1 = &b[..8] == MAGIC_V1;
         let mut p = 8usize;
         let u32_at = |p: &mut usize| -> Option<u32> {
             let v = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?);
@@ -694,6 +812,10 @@ impl Index {
                 v.clear();
             }
             idx.chunks.push(Chunk::new(src, line, text, v));
+        }
+        if v1 {
+            // its prose files were cut by clipping: forgotten as seen, so the next refresh cuts them again (a chunk whose text is the same keeps its vector)
+            idx.seen.retain(|s, _| !is_prose(s));
         }
         Some(idx)
     }
@@ -748,7 +870,7 @@ pub fn scan_files(root: &Path) -> Vec<(String, PathBuf, (u64, u64))> {
                     continue;
                 }
                 stack.push(path);
-            } else if meta.len() > 0 && meta.len() <= MAX_FILE_BYTES && !name.contains("tables") {
+            } else if meta.len() > 0 && meta.len() <= (if is_prose(&name) { MAX_PROSE_BYTES } else { MAX_FILE_BYTES }) && !name.contains("tables") {
                 let ext = path
                     .extension()
                     .and_then(|x| x.to_str())
@@ -785,7 +907,7 @@ fn wordy(t: &str) -> bool {
 /// A source's text cut into chunks (without vectors, except those `old` holds for the same chunk text: only what changed in a file is embedded again).  A table of numbers is not
 /// worth a vector, and has no words to search for either: it is left out.
 fn chunks_of(src: &str, text: &str, old: &HashMap<String, Vec<i8>>, chunker: Chunker) -> Vec<Chunk> {
-    chunker(text)
+    chunker(src, text)
         .into_iter()
         .filter(|(_, t)| wordy(t))
         .map(|(line, t)| {
@@ -930,7 +1052,7 @@ pub fn build(
     pause: Duration,
     save_to: Option<&Path>,
 ) -> Result<usize, String> {
-    build_files(index, progress, root, scan_files(root), chunk_text, emb, pause, save_to)
+    build_files(index, progress, root, scan_files(root), chunk_file, emb, pause, save_to)
 }
 
 /// `build` over a list of files already found (`scan_files`, or the notes vault's own scan).
@@ -1031,7 +1153,7 @@ pub fn add_outputs(index: &Mutex<Index>, ids: &[u64], load: &dyn Fn(u64) -> Opti
             continue;
         }
         let Some(text) = load(*id) else { continue };
-        let chunks = chunks_of(&src, &text, &HashMap::new(), chunk_text);
+        let chunks = chunks_of(&src, &text, &HashMap::new(), chunk_output);
         added += chunks.len();
         index.lock().unwrap().replace(&src, (0, text.len() as u64), chunks);
     }
@@ -1063,12 +1185,13 @@ const FILE_HINT: &str = "(read more of a file with read_file path=..., start=...
 
 /// A query answered: the best chunks as text.
 pub fn answer(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, note: &str) -> String {
-    answer_with(index, query, qv, k, under, note, FILE_HINT)
+    answer_with(index, query, qv, k, under, note, FILE_HINT, Rank::default())
 }
 
 /// `answer`, with `hint` (how to read more of a hit) after the hits.
-pub fn answer_with(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, note: &str, hint: &str) -> String {
-    let hits = index.hybrid(query, qv, k, under);
+#[allow(clippy::too_many_arguments)]
+pub fn answer_with(index: &Index, query: &str, qv: Option<&[f32]>, k: usize, under: Option<&str>, note: &str, hint: &str, rank: Rank<'_>) -> String {
+    let hits = index.hybrid_with(query, qv, k, under, rank);
     if hits.is_empty() {
         return format!("nothing indexed matches{}{}", under.map_or(String::new(), |u| format!(" under {u}")), note);
     }
@@ -1294,11 +1417,13 @@ impl Corpus {
     }
 
     /// The best `k` hits for `query` as text (`answer_with`), with notes on what the answer could not cover (keywords only, an index still being built, a failed refresh).
-    pub fn answer(&self, emb: &dyn Embedder, query: &str, k: usize, under: Option<&str>, hint: &str) -> String {
+    pub fn answer(&self, emb: &dyn Embedder, query: &str, k: usize, under: Option<&str>, hint: &str, rank: Rank<'_>) -> String {
         // the query's vector only when the meaning ranking will be used (`hybrid`): making it is half a second of the embedder
         let wanted = {
             let ix = self.index.lock().unwrap();
-            ix.meaning_ready(under) || ix.keyword(query, under).is_empty()
+            let (kw, cover) = ix.keyword_cover(query, under);
+            let keywords_lead = rank.keywords_lead(cover) && rank.adaptive.is_some_and(|a| a.low == 0.0);
+            kw.is_empty() || (ix.meaning_ready(under) && !keywords_lead)
         };
         let (qv, why_not) = if wanted { self.query_vector(emb, query) } else { (None, None) };
         let ix = self.index.lock().unwrap();
@@ -1320,7 +1445,7 @@ impl Corpus {
         } else if let Some(e) = self.progress.error.lock().unwrap().clone() {
             note.push_str(&format!("\n(the last refresh of the index failed: {e})"));
         }
-        answer_with(&ix, query, qv.as_deref(), k, under, &note, hint)
+        answer_with(&ix, query, qv.as_deref(), k, under, &note, hint, rank)
     }
 }
 
@@ -1335,12 +1460,12 @@ pub fn tool(args: &Value, output_ids: &[u64], load_output: &dyn Fn(u64) -> Optio
     let under = args.get("path").and_then(Value::as_str).map(|p| p.replace('\\', "/").trim_start_matches("./").to_string()).filter(|p| !p.is_empty());
     let (emb, _) = embedder();
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let g = Corpus::of(&root, scan_files, chunk_text, Duration::from_secs(30));
+    let g = Corpus::of(&root, scan_files, chunk_file, Duration::from_secs(30));
     // refresh: a scan at most every 30 s, on a thread; the first call waits a while for the text to be in, later ones for a short while
     g.refresh(emb, 12, 6);
     add_outputs(&g.index, output_ids, load_output);
     embed_outputs(&g.index, emb, &g.progress, 40);
-    Ok(g.answer(emb, &query, k, under.as_deref(), FILE_HINT))
+    Ok(g.answer(emb, &query, k, under.as_deref(), FILE_HINT, Rank::default()))
 }
 
 #[cfg(test)]
@@ -1857,7 +1982,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("sz-burst-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(d.clone(), d.join("ix.bin"), scan_files, chunk_text, Duration::from_secs(3600))));
+        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(d.clone(), d.join("ix.bin"), scan_files, chunk_file, Duration::from_secs(3600))));
         let emb: &'static OneAtATime = Box::leak(Box::new(OneAtATime { calls: AtomicUsize::new(0), now: AtomicUsize::new(0), most: AtomicUsize::new(0) }));
         for i in 0..100 {
             c.upsert(&format!("n{i}.md"), &format!("note number {i} about kernels and experts and slots"), (1, 1), emb);
@@ -1889,5 +2014,132 @@ mod tests {
         // an unclosed --- is not front matter; short text is as chunk_text has it
         assert_eq!(chunk_prose("---\nnot front matter")[0].1, "---\nnot front matter");
         assert_eq!(chunk_prose("a\nb"), chunk_text("a\nb"));
+    }
+
+    #[test]
+    fn the_projects_prose_files_are_wrapped_and_may_be_large_and_an_old_index_reads_them_again() {
+        let long: String = (0..200).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let all = |c: Vec<(u32, String)>| c.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n");
+        assert!(all(chunk_file("docs/STATUS.md", &long)).contains("w199"), "markdown is wrapped");
+        assert!(all(chunk_file("notes.TXT", &long)).contains("w199"), "text is wrapped");
+        assert!(!all(chunk_file("src/main.rs", &long)).contains("w199"), "code is clipped");
+        // a prose file over MAX_FILE_BYTES is scanned, a code file is not
+        let d = std::env::temp_dir().join(format!("sz-prose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let big = "word ".repeat((MAX_FILE_BYTES as usize) / 5 + 10);
+        std::fs::write(d.join("big.md"), &big).unwrap();
+        std::fs::write(d.join("big.rs"), &big).unwrap();
+        std::fs::write(d.join("small.rs"), "fn main() {}").unwrap();
+        let names: Vec<String> = scan_files(&d).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, vec!["big.md".to_string(), "small.rs".to_string()]);
+        // an index of the old format: its prose files are not "seen" any more (cut again), the rest keep their stamps
+        let mut ix = Index::default();
+        ix.replace("a.md", (1, 1), vec![Chunk::new("a.md".into(), 1, "x".into(), vec![])]);
+        ix.replace("b.rs", (2, 2), vec![Chunk::new("b.rs".into(), 1, "y".into(), vec![])]);
+        let f = d.join("ix.bin");
+        ix.save(&f).unwrap();
+        assert_eq!(Index::load(&f).unwrap().seen.len(), 2, "the current format keeps both");
+        let mut b = std::fs::read(&f).unwrap();
+        b[..8].copy_from_slice(MAGIC_V1);
+        std::fs::write(&f, &b).unwrap();
+        let old = Index::load(&f).unwrap();
+        assert!(!old.seen.contains_key("a.md") && old.seen.get("b.rs") == Some(&(2, 2)) && old.len() == 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The fusion measured on a saved index (STATUS 189): `SZ_EVAL_INDEX` (an index file, e.g. the notes vault's of a test server) and `SZ_EVAL_QUERIES` (JSON lines
+    /// `{"src": "...", "q": "...", "kind": "..."}`): for each kind of query, how often its source is first and in the first five, by keywords alone, by meaning alone and
+    /// fused at several weights of the meaning ranking.  Needs the embedder.  `cargo test --release -p shadowzero-serve --lib eval_fusion -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eval_fusion_on_a_saved_index() {
+        let (Ok(ixp), Ok(qp)) = (std::env::var("SZ_EVAL_INDEX"), std::env::var("SZ_EVAL_QUERIES")) else {
+            println!("set SZ_EVAL_INDEX and SZ_EVAL_QUERIES");
+            return;
+        };
+        let ix = Index::load(Path::new(&ixp)).expect("the index");
+        let emb = Llama::find().expect("the embedder");
+        let qs: Vec<Value> = std::fs::read_to_string(&qp).unwrap().lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+        let texts: Vec<String> = qs.iter().map(|q| q["q"].as_str().unwrap().to_string()).collect();
+        let t0 = Instant::now();
+        let vecs: Vec<Vec<f32>> = texts.iter().map(|t| emb.embed_query(t).unwrap()).collect();
+        println!("{} queries embedded in {:.1} s; index: {:?} chunks (with a vector)", qs.len(), t0.elapsed().as_secs_f32(), ix.counts());
+        let mut kinds: Vec<String> = qs.iter().map(|q| q["kind"].as_str().unwrap_or("").to_string()).collect();
+        kinds.sort();
+        kinds.dedup();
+        let place = |hits: Vec<&str>, want: &str| hits.iter().position(|h| *h == want);
+        for kind in &kinds {
+            let mut rows: Vec<(String, usize, usize)> = Vec::new();
+            let mut tally = |name: &str, f: &dyn Fn(usize) -> Option<usize>| {
+                let (mut one, mut five, mut n) = (0, 0, 0);
+                for (i, q) in qs.iter().enumerate() {
+                    if q["kind"].as_str().unwrap_or("") != kind {
+                        continue;
+                    }
+                    n += 1;
+                    match f(i) {
+                        Some(0) => { one += 1; five += 1; }
+                        Some(r) if r < 5 => five += 1,
+                        _ => {}
+                    }
+                }
+                rows.push((name.to_string(), one, five));
+                n
+            };
+            let n = tally("keywords", &|i| {
+                let h = ix.hybrid_with(&texts[i], None, 20, None, Rank { one_per_source: true, adaptive: None, ..Rank::default() });
+                place(h.iter().map(|x| x.src).collect(), qs[i]["src"].as_str().unwrap())
+            });
+            tally("meaning", &|i| {
+                let mut seen = std::collections::HashSet::new();
+                let h: Vec<&str> = ix.search(&vecs[i], 200, None).into_iter().map(|x| x.1).filter(|s| seen.insert(*s)).collect();
+                place(h, qs[i]["src"].as_str().unwrap())
+            });
+            for w in [0.25f32, 0.5, 1.0, 2.0] {
+                tally(&format!("fused, meaning x{w}"), &|i| {
+                    let h = ix.hybrid_with(&texts[i], Some(&vecs[i]), 20, None, Rank { one_per_source: true, meaning_weight: w, adaptive: None, ..Rank::default() });
+                    place(h.iter().map(|x| x.src).collect(), qs[i]["src"].as_str().unwrap())
+                });
+            }
+            for (at, high) in [(0.5f32, 2.0f32), (0.6, 2.0), (0.7, 2.0), (0.8, 2.0), (0.7, 1.0)] {
+                tally(&format!("adaptive {at}: x{high}"), &|i| {
+                    let h = ix.hybrid_with(&texts[i], Some(&vecs[i]), 20, None, Rank { one_per_source: true, meaning_weight: high, adaptive: Some(Adaptive { cover: at, low: 0.0 }), ..Rank::default() });
+                    place(h.iter().map(|x| x.src).collect(), qs[i]["src"].as_str().unwrap())
+                });
+            }
+            println!("{kind} ({n} queries):");
+            for (name, one, five) in rows {
+                println!("  {name:<22} first {one:>3} / {n}   in the first five {five:>3} / {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_keywords_lead_when_their_best_hit_holds_the_query_and_meaning_counts_when_not() {
+        // the fake embedder counts shared words; k.md and m.md each hold one rare word
+        let mut ix = Index::default();
+        let v = |t: &str| quantize(&Fake.embed(&[t.to_string()]).unwrap()[0]);
+        let k = "zygomorphic flowers grow here";
+        let m = "engine engine engine speed";
+        ix.replace("k.md", (1, 1), vec![Chunk::new("k.md".into(), 1, k.into(), v(k))]);
+        ix.replace("m.md", (1, 1), vec![Chunk::new("m.md".into(), 1, m.into(), v(m))]);
+        for i in 0..20 {
+            let t = format!("filler {i} about speed");
+            ix.replace(&format!("f{i}.md"), (1, 1), vec![Chunk::new(format!("f{i}.md"), 1, t.clone(), v(&t))]);
+        }
+        let q = |t: &str| Fake.embed(&[t.to_string()]).unwrap().pop().unwrap();
+        let first = |t: &str, r: Rank| ix.hybrid_with(t, Some(&q(t)), 3, None, r)[0].src.to_string();
+        let kw_only = |t: &str| ix.hybrid_with(t, None, 3, None, Rank::default())[0].src.to_string();
+        // the query's weight is its rare word, all in k.md: the keywords alone answer, though meaning (the many "speed"s) prefers m.md
+        let a = "zygomorphic speed";
+        assert!(ix.keyword_cover(a, None).1 >= 0.7);
+        assert_eq!(first(a, Rank::default()), "k.md");
+        assert_ne!(first(a, Rank { adaptive: None, meaning_weight: 4.0, ..Rank::default() }), "k.md", "a fixed fusion lets meaning pull it down");
+        // two rare words in two notes: the best keyword hit holds half, so meaning counts and turns the order around
+        let b = "flowers flowers flowers engine";
+        assert!(ix.keyword_cover(b, None).1 < 0.7);
+        assert_eq!(kw_only(b), "m.md");
+        assert_eq!(first(b, Rank::default()), "k.md");
     }
 }

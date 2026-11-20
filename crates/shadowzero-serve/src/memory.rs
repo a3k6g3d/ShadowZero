@@ -2,6 +2,9 @@
 //! `SHADOWZERO_MEMORY_FILE`), local to this PC.  The model writes them with the tools `memory_save` / `memory_list` / `memory_forget`; the page
 //! lists, edits and deletes them (Settings) and puts them in the start of every chat's prompt.  A note is a sentence or two; the whole set is
 //! capped so the prompt stays small.
+//!
+//! With the notes vault on (`vault.rs`, STATUS 189): every change also writes the vault's `Memory/Memory.md` (the notes by kind, for Obsidian and `note_search`;
+//! written from this file, so an edit there is replaced), and a note saved when memory is full moves the oldest note to `Memory/Archive.md` instead of being refused.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -81,12 +84,52 @@ fn save(notes: &[Note]) {
     {
         let _ = std::fs::rename(&tmp, &p);
     }
+    mirror(notes);
 }
+
+/// The vault's copy of the notes, newest first (not in the unit tests: the vault is the user's folder).
+fn mirror(notes: &[Note]) {
+    #[cfg(not(test))]
+    {
+        let mut v: Vec<&Note> = notes.iter().collect();
+        v.sort_by(|a, b| b.at.partial_cmp(&a.at).unwrap_or(std::cmp::Ordering::Equal));
+        let rows: Vec<(String, String)> = v.into_iter().map(|n| (n.kind.clone(), n.text.clone())).collect();
+        crate::vault::mirror_memory(&rows);
+    }
+    #[cfg(test)]
+    let _ = notes;
+}
+
+/// Where a note that memory has no room for goes: the vault's archive (false when the vault is off: the note is refused as before).
+fn archive(kind: &str, text: &str) -> bool {
+    #[cfg(not(test))]
+    {
+        crate::vault::archive_memory(kind, text)
+    }
+    #[cfg(test)]
+    {
+        ARCHIVED.lock().unwrap().push(format!("({kind}) {text}"));
+        true
+    }
+}
+
+#[cfg(test)]
+static ARCHIVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+thread_local! {
+    /// The note the last `add` on this thread moved to the vault's archive (its answer says so).
+    static LAST_MOVED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The note the last `add` on this thread moved to the vault's archive to make room, if it did.
+pub fn last_moved() -> Option<String> {
+    LAST_MOVED.with(|m| m.borrow_mut().take())
 }
 
 pub fn list() -> Value {
@@ -115,10 +158,20 @@ pub fn add(kind: &str, text: &str) -> Result<Note, String> {
             save(notes);
             return Ok(out);
         }
+        let mut moved = None;
         if notes.len() >= MAX_NOTES {
-            return Err(format!(
-                "memory is full ({MAX_NOTES} notes): forget one first (memory_list shows them)"
-            ));
+            // the oldest note (the longest without being saved or used again) moves to the vault's archive, where note_search still finds it
+            let (i, _) = notes
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.at.partial_cmp(&b.1.at).unwrap_or(std::cmp::Ordering::Equal))
+                .expect("a full memory has notes");
+            if !archive(&notes[i].kind, &notes[i].text) {
+                return Err(format!(
+                    "memory is full ({MAX_NOTES} notes): forget one first (memory_list shows them)"
+                ));
+            }
+            moved = Some(notes.remove(i).text);
         }
         let id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
         let note = Note {
@@ -129,6 +182,7 @@ pub fn add(kind: &str, text: &str) -> Result<Note, String> {
         };
         notes.push(note.clone());
         save(notes);
+        LAST_MOVED.with(|m| *m.borrow_mut() = moved);
         Ok(note)
     })
 }
@@ -209,6 +263,17 @@ mod tests {
         forget(1).unwrap();
         assert!(forget(1).is_err());
         assert_eq!(list().as_array().unwrap().len(), 1);
+        // full: the oldest note moves to the archive, the new one is kept (STATUS 189)
+        for i in 0..(MAX_NOTES - 1) {
+            add("user", &format!("fact number {i}")).unwrap();
+        }
+        assert_eq!(list().as_array().unwrap().len(), MAX_NOTES);
+        let _ = last_moved();
+        add("project", "one more fact").unwrap();
+        assert_eq!(list().as_array().unwrap().len(), MAX_NOTES);
+        assert_eq!(last_moved().as_deref(), Some("Works on ShadowZero, a Rust + CUDA engine"), "the oldest went");
+        assert!(ARCHIVED.lock().unwrap().iter().any(|a| a == "(user) Works on ShadowZero, a Rust + CUDA engine"));
+        assert!(as_text().contains("one more fact") && !as_text().contains("Rust + CUDA"));
         let _ = std::fs::remove_file(&p);
     }
 }

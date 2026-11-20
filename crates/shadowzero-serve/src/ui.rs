@@ -1475,7 +1475,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         <div class="dcard">
           <h3>Memory <span class="tag" id="set-mem-count">--</span></h3>
           <label class="set-toggle"><input type="checkbox" id="set-mem-on" onchange="setMemoryOn(this.checked)"> Use memory in chats</label>
-          <p class="set-help">Short notes about you that ShadowZero reads at the start of every chat. It adds notes itself when you tell it something lasting about you or your work (or say "remember ..."); edit one by clicking it, delete with the cross. Kept on this PC only, in %APPDATA%\ShadowZero\memory.json.</p>
+          <p class="set-help">Short notes about you that ShadowZero reads at the start of every chat. It adds notes itself when you tell it something lasting about you or your work (or say "remember ..."); edit one by clicking it, delete with the cross. Kept on this PC only, in %APPDATA%\ShadowZero\memory.json. With the notes vault, a copy is kept in its Memory folder (Memory.md, to read and search; change the notes here), and when memory is full the oldest note moves to Memory/Archive.md instead of the new one being refused.</p>
           <div id="set-mem-list"></div>
           <div class="set-row">
             <input type="text" id="set-mem-new" aria-label="Add a memory note" placeholder="Add a note, e.g. I prefer short answers with the code first" onkeydown="if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addMemory(); }">

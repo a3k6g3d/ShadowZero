@@ -563,7 +563,10 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
             match crate::memory::add(kind, text) {
                 Ok(n) => ToolResult {
                     name: inv.name.clone(),
-                    output: format!("Saved note {}: {}", n.id, n.text),
+                    output: format!("Saved note {}: {}", n.id, n.text)
+                        + &crate::memory::last_moved().map_or(String::new(), |m| {
+                            format!(" (memory was full: the oldest note, \"{m}\", moved to the notes vault's Memory/Archive.md, where note_search finds it)")
+                        }),
                     is_error: false,
                     images: vec![],
                 },

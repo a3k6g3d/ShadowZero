@@ -12,7 +12,7 @@
 //! Writes are atomic (a temporary file renamed over the note), one at a time in this process (two slots can serve two requests at once), and a note
 //! changed on disk between the read and the write (the user saving it in Obsidian) is read again and the change applied to the new text.
 
-use crate::semsearch::{self, Corpus};
+use crate::semsearch::{self, Corpus, Rank};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -269,7 +269,7 @@ pub fn scan_notes(root: &Path) -> Vec<(String, PathBuf, (u64, u64))> {
 }
 
 fn corpus(root: &Path) -> &'static Corpus {
-    Corpus::of(root, scan_notes, semsearch::chunk_prose, RESCAN)
+    Corpus::of(root, scan_notes, semsearch::chunk_note, RESCAN)
 }
 
 /// The text of a file with `\r\n` made `\n`, and whether it had `\r\n`.
@@ -769,7 +769,11 @@ pub fn search(root: &Path, folder: &str, args: &Value) -> Result<String, String>
     let (emb, _) = semsearch::embedder();
     let c = corpus(root);
     c.refresh(emb, 10, 3);
-    Ok(c.answer(emb, &query, k, under.as_deref(), NOTE_HINT))
+    // the whole vault, the chat's project folder first when it matches about as well (not `General`: a chat outside a project is in no project, and the
+    // catch-all folder outranked the vault's other notes, its Memory among them: STATUS 189); one hit a note
+    let prefer = format!("{folder}/");
+    let prefer = (folder != DEFAULT_FOLDER).then_some(prefer.as_str());
+    Ok(c.answer(emb, &query, k, under.as_deref(), NOTE_HINT, Rank { prefer, one_per_source: true, ..Rank::default() }))
 }
 
 /// The three tools for the project of the request (`with_project`), in the vault (`root()`).  A note written goes into the search index at once.
@@ -795,18 +799,80 @@ pub fn run(name: &str, args: &Value) -> Result<String, String> {
 
 /// A project was renamed: its folder follows (when the old one is there and the new name is free).
 pub fn rename_project(old_name: &str, new_name: &str) {
-    let root = root();
-    let (Some(a), Some(b)) = (clean_name(old_name), clean_name(new_name)) else { return };
+    if let Some((a, _)) = rename_folder(&root(), old_name, new_name) {
+        // the old paths leave the index now (a search must not answer with them); the new ones come in with the next refresh
+        corpus(&root()).remove_prefix(&format!("{a}/"));
+    }
+}
+
+/// The folder of project `old_name` renamed to `new_name`'s under `root`: (old folder, new folder) when it was moved.  Not when there is no old folder, the
+/// names make the same folder, or the new one is taken (a case-only change is made).
+fn rename_folder(root: &Path, old_name: &str, new_name: &str) -> Option<(String, String)> {
+    let (Some(a), Some(b)) = (clean_name(old_name), clean_name(new_name)) else { return None };
     if a == b {
-        return;
+        return None;
     }
     let (from, to) = (root.join(&a), root.join(&b));
     let case_only = a.eq_ignore_ascii_case(&b);
     let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if from.is_dir() && (case_only || !to.exists()) && std::fs::rename(&from, &to).is_ok() {
-        // the old paths leave the index now (a search must not answer with them); the new ones come in with the next refresh
-        corpus(&root).remove_prefix(&format!("{a}/"));
+    (from.is_dir() && (case_only || !to.exists()) && std::fs::rename(&from, &to).is_ok()).then_some((a, b))
+}
+
+// ---- the memory notes (memory.rs) in the vault: a copy to read and search, and an archive for what memory has no room for
+
+/// The vault's folder of the memory notes.
+pub const MEMORY_FOLDER: &str = "Memory";
+
+fn kind_heading(kind: &str) -> &'static str {
+    match kind {
+        "preference" => "Preferences",
+        "project" => "Projects",
+        "reference" => "References",
+        _ => "About you",
     }
+}
+
+/// `Memory/Memory.md`: the notes (kind, text; newest first) under a heading a kind.
+pub fn memory_markdown(notes: &[(String, String)]) -> String {
+    let mut out = String::from("# Memory\n\nWhat ShadowZero remembers about you, at the start of every chat. This note is written from its memory: change the notes in Settings -> Memory (an edit here is replaced). Notes moved out when memory was full: [[Archive]].\n");
+    for kind in ["user", "preference", "project", "reference"] {
+        let rows: Vec<&(String, String)> = notes.iter().filter(|n| kind_heading(&n.0) == kind_heading(kind)).collect();
+        if !rows.is_empty() {
+            out.push_str(&format!("\n## {}\n", kind_heading(kind)));
+            for (_, text) in rows {
+                out.push_str(&format!("- {text}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn write_memory_in(root: &Path, notes: &[(String, String)]) -> Result<(), String> {
+    write(root, MEMORY_FOLDER, &json!({"path": format!("/{MEMORY_FOLDER}/Memory"), "text": memory_markdown(notes)})).map(|_| ())
+}
+
+fn archive_memory_in(root: &Path, kind: &str, text: &str) -> Result<(), String> {
+    let line = format!("- ({}) {text} (moved here {})", kind_heading(kind).to_lowercase(), now_stamp());
+    let path = format!("/{MEMORY_FOLDER}/Archive");
+    if !root.join(MEMORY_FOLDER).join("Archive.md").is_file() {
+        let head = format!("# Memory archive\n\nNotes ShadowZero's memory had no room for (it keeps {} at most), oldest first. They are not read at the start of a chat; note_search finds them. Back to [[Memory]].\n\n{line}", crate::memory::MAX_NOTES);
+        return write(root, MEMORY_FOLDER, &json!({"path": path, "text": head})).map(|_| ());
+    }
+    write(root, MEMORY_FOLDER, &json!({"path": path, "text": line, "mode": "append"})).map(|_| ())
+}
+
+/// The vault's copy of the memory notes, rewritten (nothing when the vault is off; a failure is only logged: memory itself is saved).
+pub fn mirror_memory(notes: &[(String, String)]) {
+    if enabled() {
+        if let Err(e) = write_memory_in(&root(), notes) {
+            eprintln!("vault: could not write {MEMORY_FOLDER}/Memory.md: {e}");
+        }
+    }
+}
+
+/// A memory note moved to the vault's archive; false when the vault is off or the write failed (the caller then refuses the new note, as before).
+pub fn archive_memory(kind: &str, text: &str) -> bool {
+    enabled() && archive_memory_in(&root(), kind, text).map_err(|e| eprintln!("vault: could not archive a memory note: {e}")).is_ok()
 }
 
 /// For the page (Settings): where the vault is, whether it is on, how many notes it holds.
@@ -1065,23 +1131,86 @@ mod tests {
     fn a_note_is_searchable_the_moment_it_is_written_and_an_outside_edit_after_a_rescan() {
         let root = vault();
         let cache = root.join(".idx.bin");
-        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(root.to_path_buf(), cache, scan_notes, semsearch::chunk_prose, Duration::from_millis(0))));
+        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(root.to_path_buf(), cache, scan_notes, semsearch::chunk_note, Duration::from_millis(0))));
         let none = semsearch::no_embedder();
         let wr = write(&root, "P", &json!({"path": "flash attention", "text": "the tiling of the softmax rows in shared memory"})).unwrap();
         let st = semsearch::stamp_of(&std::fs::metadata(root.join(&wr.rel)).unwrap());
         c.upsert(&wr.rel, wr.text.as_deref().unwrap(), st, none);
-        let a = c.answer(none, "softmax tiling", 3, None, NOTE_HINT);
+        let a = c.answer(none, "softmax tiling", 3, None, NOTE_HINT, Rank::default());
         assert!(a.starts_with("1. P/flash attention.md:"), "{a}");
         // written by the user (Obsidian), found after the next refresh
         std::fs::create_dir_all(root.join("Q")).unwrap();
         std::fs::write(root.join("Q/gardening.md"), "tomatoes need deep watering").unwrap();
         c.refresh(none, 10, 10);
-        let a = c.answer(none, "watering tomatoes", 3, None, NOTE_HINT);
+        let a = c.answer(none, "watering tomatoes", 3, None, NOTE_HINT, Rank::default());
         assert!(a.starts_with("1. Q/gardening.md:"), "{a}");
-        assert!(c.answer(none, "watering tomatoes", 3, Some("P/"), NOTE_HINT).starts_with("nothing indexed matches"));
+        assert!(c.answer(none, "watering tomatoes", 3, Some("P/"), NOTE_HINT, Rank::default()).starts_with("nothing indexed matches"));
         // deleted: gone from the answers at once
         let d = write(&root, "Q", &json!({"path": "gardening", "mode": "delete"})).unwrap();
         c.remove(&d.rel);
-        assert!(c.answer(none, "watering tomatoes", 3, None, NOTE_HINT).starts_with("nothing indexed matches"));
+        assert!(c.answer(none, "watering tomatoes", 3, None, NOTE_HINT, Rank::default()).starts_with("nothing indexed matches"));
+    }
+
+    #[test]
+    fn a_renamed_projects_folder_follows_it_unless_the_name_is_taken() {
+        let root = vault();
+        w(&root, "Old name", json!({"path": "plan", "text": "x"})).unwrap();
+        assert_eq!(rename_folder(&root, "Old name", "New: name"), Some(("Old name".into(), "New name".into())));
+        assert!(root.join("New name/plan.md").is_file() && !root.join("Old name").exists());
+        // taken: left where it is
+        w(&root, "A", json!({"path": "a", "text": "x"})).unwrap();
+        w(&root, "B", json!({"path": "b", "text": "x"})).unwrap();
+        assert_eq!(rename_folder(&root, "A", "B"), None);
+        assert!(root.join("A/a.md").is_file() && root.join("B/b.md").is_file());
+        // no folder yet, the same folder: nothing to do; a change of case is made
+        assert_eq!(rename_folder(&root, "Never used", "Other"), None);
+        assert_eq!(rename_folder(&root, "B", "B?"), None);
+        assert!(rename_folder(&root, "B", "b").is_some());
+        assert!(scan_notes(&root).iter().any(|n| n.0 == "b/b.md"));
+    }
+
+    #[test]
+    fn the_projects_folder_comes_first_when_it_matches_about_as_well_and_a_note_is_one_hit() {
+        let root = vault();
+        let none = semsearch::no_embedder();
+        let c: &'static Corpus = Box::leak(Box::new(Corpus::new(root.to_path_buf(), root.join(".idx.bin"), scan_notes, semsearch::chunk_note, Duration::from_secs(3600))));
+        let put = |folder: &str, name: &str, text: &str| {
+            let wr = write(&root, folder, &json!({"path": name, "text": text})).unwrap();
+            let st = semsearch::stamp_of(&std::fs::metadata(root.join(&wr.rel)).unwrap());
+            c.upsert(&wr.rel, wr.text.as_deref().unwrap(), st, none);
+        };
+        put("General", "router bench", "the router picks the top ten experts of 512 for each token, measured on the bench");
+        put("RSI", "moe", "the router picks the top ten experts for a token");
+        // a long note: many chunks, one hit
+        let long: String = (0..60).map(|i| format!("line {i}: the router and the experts again\n")).collect();
+        put("Other", "long", &long);
+        let first = |a: String| a.lines().next().unwrap_or("").to_string();
+        let plain = c.answer(none, "router top ten experts token", 5, None, NOTE_HINT, Rank::default());
+        let rsi = c.answer(none, "router top ten experts token", 5, None, NOTE_HINT, Rank { prefer: Some("RSI/"), one_per_source: true, ..Rank::default() });
+        let gen = c.answer(none, "router top ten experts token", 5, None, NOTE_HINT, Rank { prefer: Some("General/"), one_per_source: true, ..Rank::default() });
+        assert!(first(rsi.clone()).starts_with("1. RSI/moe.md:"), "{rsi}");
+        assert!(first(gen).starts_with("1. General/router bench.md:"));
+        assert_eq!(rsi.matches("Other/long.md").count(), 1, "one hit a note: {rsi}");
+        assert!(plain.matches("Other/long.md").count() > 1, "without it a long note fills the answer: {plain}");
+        // a far better match elsewhere still wins over the project's folder
+        put("RSI", "unrelated", "gardening and tomatoes");
+        let a = c.answer(none, "deep watering of tomatoes in the garden", 3, None, NOTE_HINT, Rank { prefer: Some("General/"), one_per_source: true, ..Rank::default() });
+        assert!(first(a.clone()).starts_with("1. RSI/unrelated.md:"), "{a}");
+    }
+
+    #[test]
+    fn the_memory_notes_are_copied_by_kind_and_the_archive_grows() {
+        let root = vault();
+        let notes = vec![("preference".to_string(), "short answers".to_string()), ("user".to_string(), "works in Rust".to_string()), ("odd".to_string(), "x".to_string())];
+        write_memory_in(&root, &notes).unwrap();
+        let m = body(&root, "Memory/Memory.md");
+        assert!(m.contains("## About you\n- works in Rust\n- x\n") && m.contains("## Preferences\n- short answers\n") && !m.contains("## Projects"), "{m}");
+        write_memory_in(&root, &notes[..1]).unwrap();
+        assert!(!body(&root, "Memory/Memory.md").contains("works in Rust"), "rewritten, not appended");
+        archive_memory_in(&root, "user", "first old fact").unwrap();
+        archive_memory_in(&root, "project", "second old fact").unwrap();
+        let a = body(&root, "Memory/Archive.md");
+        assert!(a.contains("# Memory archive") && a.contains("- (about you) first old fact (moved here ") && a.contains("- (projects) second old fact"), "{a}");
+        assert_eq!(a.matches("# Memory archive").count(), 1);
     }
 }
