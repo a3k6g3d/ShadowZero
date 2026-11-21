@@ -1525,7 +1525,7 @@ fn finish_tool_definition() -> Value {
                 "done": { "type": "string", "description": "What is finished, one short item per line (file names, what changed). Only what you actually did." },
                 "pending": { "type": "string", "description": "What is NOT done, NOT tested or NOT verified (say so if you did not run the code or the tests), one item per line. Leave empty only when nothing is left." },
                 "question": { "type": "string", "description": "Only when you need the user's input to go on: one question. Leave empty otherwise." },
-                "options": { "type": "string", "description": "With a question: the answers you offer, one per line (the first is the one you recommend)." }
+                "options": { "type": "string", "description": "With a question: the answers you offer, one per line: the one you recommend first, then the real alternatives the user may pick (the page adds a Not now button)." }
             },
             "required": ["done"]
         }

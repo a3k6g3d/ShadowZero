@@ -2250,7 +2250,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     function requestTools() { return filterRequestTools(availableTools, finishOn, !!pcControlState.enabled); }
     const FINISH_HINT = 'End a task that used your tools with one call to finish (alone, after you have seen the results of your other calls), not with a closing message. ' +
       'done: what you actually did, a short item a line. pending: what is NOT done, NOT tested or NOT verified, an item a line (say so if you did not run the code; never claim what you did not run). ' +
-      'question and options: only if you cannot go on without the user (the answers a line each, your recommendation first). ' +
+      'question and options: only if you cannot go on without the user (the answers a line each, your recommendation first, then the real alternatives; the page adds a Not now button). ' +
       'For a plain question or chat, answer in text.';
     // one item of a status list as text: a string as it is; an object (a model that sends {"item": "...", "status": "..."} for each line) as its main text field and the other plain
     // fields in brackets, else its values joined (never "[object Object]")
@@ -2320,9 +2320,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       else if (!f.question) h += '<div class="fin-pending"><div class="fin-h">Not done / not verified</div><div>Nothing was reported as left.</div></div>';
       if (f.question) {
         h += '<div class="fin-h">Needs your answer</div><div class="fin-q">' + escapeHtml(f.question) + '</div>';
-        if (f.options.length) h += '<div class="fin-opts">' + f.options.map(o => '<button type="button" class="fin-opt" onclick="useSuggestion(this)">' + escapeHtml(o) + '</button>').join('') + '</div>';
+        if (f.options.length) h += '<div class="fin-opts">' + f.options.map(o => '<button type="button" class="fin-opt" onclick="useSuggestion(this)">' + escapeHtml(o) + '</button>').join('')
+          + (finishHasDecline(f.options) ? '' : '<button type="button" class="fin-opt fin-decline" onclick="useSuggestion(this)">Not now</button>') + '</div>';
       }
       return '<div class="finish-card' + (f.question ? ' open' : '') + '">' + h + '</div>';
+    }
+    // whether one of the offered answers already says no (else the card adds a Not now button: a model that offered only its recommendation left no way to decline, a screenshot of 2026-11-21)
+    function finishHasDecline(options) {
+      return (options || []).some(o => /^\s*(no\b|nope|not now|not yet|later\b|skip|stop|cancel|leave it|keep (it )?as (it )?is|do nothing|nothing\b|none\b|don'?t\b)/i.test(String(o)));
     }
     function finishCardEl(f) {
       const d = document.createElement('div');

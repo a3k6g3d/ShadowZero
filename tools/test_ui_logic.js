@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -37,7 +37,7 @@ const factory = new Function('state', `
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -100,6 +100,17 @@ ok(t.toolGroupText(['no-such-kind'], 0, false) === 'Used 1 tool', 'vault: a kind
   ok(eq(t.finishItems('["valid", "json"]'), ['valid', 'json']), 'finish: valid JSON is read as before');
   ok(t.finishJsonArray('[1, 2,]').length === 2 && t.finishJsonArray('[not json') === null, 'finish: the lenient JSON reader');
   ok(t.finishLooseLine(']') === '' && t.finishLooseLine('["x",') === 'x', 'finish: a bare bracket line is empty');
+}
+// ---- the closing card always lets the user decline (a screenshot of 2026-11-21: one option, the recommendation, and no way to say no)
+{
+  const card = (options, question = 'Which path should I implement first?') => t.finishCardHtml({ done: ['x'], pending: [], question, options });
+  const one = card(['A + B: the no-rebuild levers (recommended)']);
+  ok(one.includes('>A + B: the no-rebuild levers (recommended)</button>') && one.includes('>Not now</button>'), 'finish card: one offered answer gets a Not now button beside it');
+  ok((card(['Yes, do it', 'Not now']).match(/Not now/g) || []).length === 1, 'finish card: an offered Not now is not doubled');
+  for (const d of ['No, leave it', 'Skip this', 'Keep it as is', 'Do nothing', 'not yet', 'Later']) ok(!card(['Yes', d]).includes('fin-decline'), 'finish card: "' + d + '" already declines');
+  ok(card(['Yes, commit it', 'Nobody else']).includes('fin-decline'), 'finish card: a word that only starts like no ("Nobody") is not a decline');
+  ok(!t.finishCardHtml({ done: ['x'], pending: [], question: 'What name should it have?', options: [] }).includes('Not now'), 'finish card: a question without answers to click gets no button (the user types)');
+  ok(!t.finishCardHtml({ done: ['x'], pending: ['y'], question: '', options: [] }).includes('fin-opts'), 'finish card: no question, no buttons');
 }
 // ---- Settings -> Remote access: the addresses to type into the app (STATUS 191)
 {
