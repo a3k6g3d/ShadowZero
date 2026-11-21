@@ -2274,13 +2274,28 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       return String(x);
     }
     // a status field as a list: a JSON array or lines (bullets and numbers stripped), at most 12 items of 400 characters
+    // a list written as JSON text: as it is, else without the trailing commas models leave (`["a",\n]`); null when it is still not a JSON array
+    function finishJsonArray(t) {
+      for (const s of [t, t.replace(/,\s*(?=[\]\x7d])/g, '')]) {
+        try { const j = JSON.parse(s); if (Array.isArray(j)) return j; } catch (_) {}
+      }
+      return null;
+    }
+    // one line of a list that only looks like JSON (an unescaped quote inside, single quotes): its brackets, wrapping quotes and trailing comma off; '' for a bare bracket
+    function finishLooseLine(s) {
+      let x = String(s).trim().replace(/^\[\s*/, '').replace(/\s*\]$/, '').replace(/,\s*$/, '').trim();
+      if (x.length >= 2 && ((x[0] === '"' && x[x.length - 1] === '"') || (x[0] === "'" && x[x.length - 1] === "'"))) x = x.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, ' ');
+      return x.trim();
+    }
     function finishItems(v) {
       if (v === undefined || v === null) return [];
       let a = v;
       if (typeof a === 'string') {
         const t = a.trim();
-        if (t.startsWith('[')) { try { const j = JSON.parse(t); if (Array.isArray(j)) a = j; } catch (_) {} }
-        if (typeof a === 'string') a = t.split(/\r?\n/);
+        const looksJson = t.startsWith('[') && t.endsWith(']');
+        if (looksJson) a = finishJsonArray(t) || t;
+        // a list that looked like JSON and did not parse (a screenshot of 2026-11-21 showed '["...",' and a lone ']' as two items): one item a line, the JSON marks off
+        if (typeof a === 'string') a = looksJson ? t.split(/\r?\n/).map(finishLooseLine) : t.split(/\r?\n/);
       }
       if (!Array.isArray(a)) a = [a];
       return a.map(x => finishItemText(x).replace(/^\s*(?:[-*\u2022]|\d+[.)])\s+/, '').trim()).filter(Boolean).slice(0, 12).map(x => x.slice(0, 400));

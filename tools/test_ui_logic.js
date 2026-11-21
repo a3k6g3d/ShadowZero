@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -37,7 +37,7 @@ const factory = new Function('state', `
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -84,6 +84,23 @@ for (const n of ['cmd', 'read_file', 'edit_file', 'write_file', 'grep', 'search'
 }
 ok(t.toolGroupText(['vault', 'vault', 'read'], 1, false) === 'Used the notes vault 2 times, read 1 file · 1 failed', 'vault: two vault calls and a read in one group');
 ok(t.toolGroupText(['no-such-kind'], 0, false) === 'Used 1 tool', 'vault: a kind without a phrase does not throw');
+// ---- the closing report when a list is JSON text with a trailing comma (a screenshot of 2026-11-21: '["Identified ...",' and a lone ']' drawn as two items, and as two answer buttons)
+{
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const done = '[\n  "Identified the root cause of the slowdown in code",\n]';
+  ok(eq(t.finishItems(done), ['Identified the root cause of the slowdown in code']), 'finish: a JSON list with a trailing comma is one item, no lone bracket');
+  const f = t.parseFinish({ done, pending: '["Nothing implemented or measured yet",\n]', question: 'Which path should I implement first?', options: '["A + B: the no-rebuild levers now (recommended)",\n]' });
+  ok(eq(f.options, ['A + B: the no-rebuild levers now (recommended)']) && eq(f.pending, ['Nothing implemented or measured yet']), 'finish: the answer buttons and the pending list from such text have no bracket button');
+  ok(eq(t.finishItems('["a", "b",]'), ['a', 'b']) && eq(t.finishItems('[{"item": "x"},\n]'), ['x']), 'finish: trailing commas in one line and after an object');
+  // not JSON at all inside the brackets (an unescaped quote): one item a line, the marks off
+  ok(eq(t.finishItems('[\n"A: the "no-rebuild" levers",\n"C: the 128k fix"\n]'), ['A: the "no-rebuild" levers', 'C: the 128k fix']), 'finish: a list that only looks like JSON loses its brackets, quotes and commas');
+  ok(eq(t.finishItems("['one',\n'two']"), ['one', 'two']), 'finish: single quotes');
+  // plain text is left as it was: a line may end with a comma, a bracket in the middle is text
+  ok(eq(t.finishItems('first thing,\nsecond [draft] thing'), ['first thing,', 'second [draft] thing']), 'finish: plain lines keep their commas and brackets');
+  ok(eq(t.finishItems('["valid", "json"]'), ['valid', 'json']), 'finish: valid JSON is read as before');
+  ok(t.finishJsonArray('[1, 2,]').length === 2 && t.finishJsonArray('[not json') === null, 'finish: the lenient JSON reader');
+  ok(t.finishLooseLine(']') === '' && t.finishLooseLine('["x",') === 'x', 'finish: a bare bracket line is empty');
+}
 // ---- Settings -> Remote access: the addresses to type into the app (STATUS 191)
 {
   const info = { port: 8081, reachable_from_network: true, tailscale: true, addresses: [{ kind: 'tailnet', host: '100.95.23.34', url: 'http://100.95.23.34:8081' }, { kind: 'lan', host: '10.0.0.2', url: 'http://10.0.0.2:8081' }] };
