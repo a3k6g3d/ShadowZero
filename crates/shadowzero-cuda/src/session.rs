@@ -37,7 +37,7 @@ struct Attn<'c> {
 }
 
 /// The layers' state of one conversation: DeltaNet states and conv windows, attention K/V (and their virtual-memory regions), the PLE conv state.
-type ConvAlloc<'c> = (Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>>, Vec<Option<Attn<'c>>>, Vec<crate::kvvmm::VmmRegion<'c>>, DeviceBuffer<'c>);
+type ConvAlloc<'c> = (Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>>, Vec<Option<Attn<'c>>>, Vec<crate::kvvmm::VmmRegion<'c>>, DeviceBuffer<'c>, Vec<crate::driver::PinnedHost>);
 
 /// Everything of a `GpuSession` that belongs to one conversation (conversation slots, `Tiers::slots`): the fields a parked slot keeps here while another slot's are in the
 /// session.  `GpuSession::swap_conv` exchanges them handle for handle (nothing is copied).  The CUDA graphs, the rollback inputs and the job tables are in it because they
@@ -46,6 +46,7 @@ struct ConvState<'c> {
     delta: Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>>,
     attn: Vec<Option<Attn<'c>>>,
     kv_regions: Vec<crate::kvvmm::VmmRegion<'c>>,
+    kv_host: Vec<crate::driver::PinnedHost>,
     ple_state: DeviceBuffer<'c>,
     tokens: Vec<u32>,
     reset_tokens: Vec<u32>,
@@ -514,6 +515,9 @@ pub struct GpuSession<'c, 'm> {
     dp_lay: DeviceBuffer<'c>,
     /// `SHADOWZERO_KV_LEND=1`: the KV window's buffers are virtual-memory regions, and a long prompt borrows the unfilled tail of them (`lend_kv`) for its batch buffers
     kv_regions: Vec<crate::kvvmm::VmmRegion<'c>>,
+    /// `SHADOWZERO_KV_RAM` (`kv_ram_for`): the attention layers' K, V and raw indexer keys live in this pinned RAM (mapped: the kernels read and write it over PCIe), not in
+    /// VRAM; the indexer's block keys stay in VRAM (every query scores all of them).  Empty when off.
+    kv_host: Vec<crate::driver::PinnedHost>,
     /// Packed 16-byte-aligned symmetric Q8_KV cache (`SHADOWZERO_KV_Q8=0` off; default ON with `--tensor-prompt` when `head_dim % 64 == 0`)
     kv_q8: bool,
     /// Packed per-32 symmetric Q8 hyper-connection weights (`SHADOWZERO_HC_Q8=0` off; default ON with `--tensor-prompt`).
@@ -780,6 +784,16 @@ impl SpecBytes {
                  copied only for rejected rows {:.1} MB a pass ({:.1}%); by the lowest row that routes to the expert: {}; a rank-1 verify would skip {}",
                 self.passes, self.rows as f64 / n, self.kept as f64 / n, mb(all), mb(file), all as f64 / self.kept.max(1) as f64 / 1e6,
                 mb(waste), 100.0 * waste as f64 / all.max(1) as f64, rows.join(", "), cf.join(", "))
+    }
+}
+
+/// `SHADOWZERO_KV_RAM` (STATUS 192): whether the stage holding layers `layers` keeps its attention K/V in pinned RAM.  `1` / `on`: the stage that holds the last layer (a
+/// single card's only stage; of a pair the second, which on this PC is the RTX 5070 on PCIe 4.0 x16), `all`: every stage; anything else (the default): none.
+pub fn kv_ram_for(layers: (usize, usize), n_layer: usize) -> bool {
+    match std::env::var("SHADOWZERO_KV_RAM").as_deref().map(str::trim) {
+        Ok("all") => true,
+        Ok("1") | Ok("on") | Ok("true") => layers.1 >= n_layer,
+        _ => false,
     }
 }
 
@@ -2756,13 +2770,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let (mut dp_tidx, mut dp_cnt, mut dp_gstart, mut dp_copied, mut dp_eaddr, mut dp_lay) = (a(BIG_BATCH_MAX * 16)?, a(1024)?, a(3072)?, a(256)?, a(6144)?, a(32)?);
         dp_copied.zero().map_err(e)?;
         let _ = (&mut dp_tidx, &mut dp_cnt, &mut dp_gstart, &mut dp_eaddr, &mut dp_lay);
-        let kv_lend = !std::env::var("SHADOWZERO_KV_LEND").is_ok_and(|v| v == "0");
+        let kv_ram = kv_ram_for(layers, c.n_layer);
+        // a K/V in RAM is not VRAM to lend: the prompt borrows from the expert cache instead (as with `SHADOWZERO_KV_LEND=0`)
+        let kv_lend = !kv_ram && !std::env::var("SHADOWZERO_KV_LEND").is_ok_and(|v| v == "0");
         let kv_q8 = kv_q8_enabled(c.head_dim, tiers.tensor_prompt);
         let kv_row_bytes = if kv_q8 { kv_q8_row_bytes(c.n_kv_head, c.head_dim) } else { kvd * 4 };
         let kv_extra_reg: Option<crate::kvvmm::VmmRegion<'c>> = None; // made at the first lend, when the slot size is known
         // one conversation's layers' state; made once, and once more for every further conversation slot
         let conv_alloc = || -> Result<ConvAlloc<'c>, String> {
         let mut kv_regions: Vec<crate::kvvmm::VmmRegion<'c>> = Vec::new();
+        let mut kv_host: Vec<crate::driver::PinnedHost> = Vec::new();
         let mut delta = Vec::new();
         let mut attn = Vec::new();
         for l in 0..c.n_layer {
@@ -2774,7 +2791,21 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             if c.is_attention(l) {
                 delta.push(None);
                 let blocks = if id > 0 { cap / c.compress[l].max(1) + 1 } else { 0 };
-                let at = if kv_lend {
+                let at = if kv_ram {
+                    // pinned and mapped RAM, zeroed on the host; the kernels get its device address
+                    let mut mk = |bytes: usize| -> Result<DeviceBuffer<'c>, String> {
+                        let h = crate::driver::PinnedHost::new(ctx, bytes.max(4)).map_err(|x| format!("K/V in RAM (SHADOWZERO_KV_RAM): {x}"))?;
+                        // SAFETY: `h.p` is `h.bytes` of host memory this allocation owns
+                        unsafe { std::ptr::write_bytes(h.p as *mut u8, 0, h.bytes) };
+                        let d = h.dev_ptr_at(ctx, 0).ok_or("K/V in RAM (SHADOWZERO_KV_RAM): the card cannot map pinned RAM")?;
+                        // SAFETY: a view of mapped pinned memory that `kv_host` keeps for as long as the session (or the slot) holds this buffer
+                        let v = unsafe { DeviceBuffer::view(ctx, d, bytes.max(4)) };
+                        kv_host.push(h);
+                        Ok(v)
+                    };
+                    let (k, v, raw) = (mk(cap * kv_row_bytes)?, mk(cap * kv_row_bytes)?, mk(cap * id * 4)?);
+                    Attn { k, v, raw, blocks: a(blocks * id)?, nblocks: 0 }
+                } else if kv_lend {
                     let mk = |per_pos: usize, regs: &mut Vec<crate::kvvmm::VmmRegion<'c>>| -> Result<DeviceBuffer<'c>, String> {
                         let r = crate::kvvmm::VmmRegion::new(ctx, per_pos, cap)?;
                         // SAFETY: a view of the region's address range; the session owns the region for as long as the view lives.
@@ -2810,9 +2841,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let mut ple_state = a((c.ple_conv_k.max(1) - 1) * c.ple_ngram * ch)?;
         let pb = ple_state.bytes;
         ple_state.zero().map_err(|x| format!("zeroing the PLE state of {pb} bytes on {}: {x}", ctx.name))?;
-        Ok((delta, attn, kv_regions, ple_state))
+        Ok((delta, attn, kv_regions, ple_state, kv_host))
         };
-        let (delta, attn, kv_regions, ple_state) = conv_alloc()?;
+        let (delta, attn, kv_regions, ple_state, kv_host) = conv_alloc()?;
+        if kv_ram {
+            let bytes: usize = kv_host.iter().map(|h| h.bytes).sum();
+            eprintln!(
+                "{}: K/V of {} attention layers in pinned RAM: {:.2} GiB a conversation slot ({} positions; SHADOWZERO_KV_RAM)",
+                ctx.name, attn.iter().flatten().count(), bytes as f64 / 1073741824.0, cap
+            );
+        }
 
         let mtp = match tiers.mtp_dir.as_ref() {
             Some(p) => match crate::mtp::MtpModel::load(ctx, p, cap, c.vocab) {
@@ -2858,14 +2896,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         let mut parked: Vec<Option<ConvState<'c>>> = vec![None];
         for _ in 1..n_slots {
-            let (delta, attn, kv_regions, ple_state) = conv_alloc()?;
+            let (delta, attn, kv_regions, ple_state, kv_host) = conv_alloc()?;
             let replay = make_replay()?;
             let df = match dflash.as_ref() {
                 Some(d) => Some(d.new_conv(ctx)?),
                 None => None,
             };
             parked.push(Some(ConvState {
-                delta, attn, kv_regions, ple_state, tokens: Vec::new(), reset_tokens: Vec::new(), pictures: Vec::new(), rope_tab: None, rope_on: false, replay,
+                delta, attn, kv_regions, kv_host, ple_state, tokens: Vec::new(), reset_tokens: Vec::new(), pictures: Vec::new(), rope_tab: None, rope_on: false, replay,
                 graphs: HashMap::new(), batch_graphs: HashMap::new(), multi: HashMap::new(), df,
             }));
         }
@@ -3282,7 +3320,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let mut s = GpuSession {
             ctx, m, mvp, ex3, exl3_rot, head_proxy, fw, w, v, b, bb, replay, dscr, mmq, mmq_y, mmq_y_tag: std::cell::Cell::new((0, 0, 0, 0, 0)), fused,
             rparts: Vec::new(), bb_sig: 0, logits_last: false, sub_last: true, sub_first: true,
-            devplan: tiers.tensor_prompt && !std::env::var("SHADOWZERO_PREFILL_DEVPLAN").is_ok_and(|v| v == "0"), dp_tidx, dp_cnt, dp_gstart, dp_copied, dp_copied_dirty: false, dp_eaddr, res_eaddr, dp_lay, kv_regions, kv_q8, hc_q8: hc_q8_ok, kv_row_bytes, kv_extra: None, kv_extra_reg, vmm_pool: Vec::new(), prompt_hint: 0, kv_rows: 0, kv_halves: false, router_bias: std::env::var("SHADOWZERO_ROUTER_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), batch_scratch, delta, attn, ple_state, ple_tickets: std::collections::VecDeque::new(), tokens: vec![], layers, layers_in: None, layers_out: None, peer: None, reset_tokens: vec![], pictures: vec![], rope_tab: None, rope_on: false, cap, trace: None, stop_after: None,
+            devplan: tiers.tensor_prompt && !std::env::var("SHADOWZERO_PREFILL_DEVPLAN").is_ok_and(|v| v == "0"), dp_tidx, dp_cnt, dp_gstart, dp_copied, dp_copied_dirty: false, dp_eaddr, res_eaddr, dp_lay, kv_regions, kv_host, kv_q8, hc_q8: hc_q8_ok, kv_row_bytes, kv_extra: None, kv_extra_reg, vmm_pool: Vec::new(), prompt_hint: 0, kv_rows: 0, kv_halves: false, router_bias: std::env::var("SHADOWZERO_ROUTER_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), batch_scratch, delta, attn, ple_state, ple_tickets: std::collections::VecDeque::new(), tokens: vec![], layers, layers_in: None, layers_out: None, peer: None, reset_tokens: vec![], pictures: vec![], rope_tab: None, rope_on: false, cap, trace: None, stop_after: None,
             resident_bytes, expert_uploads: 0, cache, ram, copy_stream, copy_stream2, copy_ev2, copy_event, staging,
             pending: vec![], routing: RoutingCounts::new(c.n_layer, c.n_expert),
             prof: std::env::var("SHADOWZERO_PROFILE").is_ok_and(|v| v == "1")
@@ -3596,6 +3634,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         std::mem::swap(&mut self.delta, &mut c.delta);
         std::mem::swap(&mut self.attn, &mut c.attn);
         std::mem::swap(&mut self.kv_regions, &mut c.kv_regions);
+        std::mem::swap(&mut self.kv_host, &mut c.kv_host);
         std::mem::swap(&mut self.ple_state, &mut c.ple_state);
         std::mem::swap(&mut self.tokens, &mut c.tokens);
         std::mem::swap(&mut self.reset_tokens, &mut c.reset_tokens);
@@ -3620,9 +3659,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             s.zero().unwrap_or_else(|e| panic!("reset: zeroing a DeltaNet state of {sb} bytes on {card}: {e}"));
             conv.zero().unwrap_or_else(|e| panic!("reset: zeroing a conv state of {cb} bytes on {card}: {e}"));
         }
+        if self.kv_host.is_empty() {
+            for a in self.attn.iter_mut().flatten() {
+                a.k.zero().unwrap();
+                a.v.zero().unwrap();
+            }
+        } else {
+            let _ = self.ctx.synchronize();
+            for h in &self.kv_host {
+                // SAFETY: the pinned RAM the attention buffers are views of; the device is idle
+                unsafe { std::ptr::write_bytes(h.p as *mut u8, 0, h.bytes) };
+            }
+        }
         for a in self.attn.iter_mut().flatten() {
-            a.k.zero().unwrap();
-            a.v.zero().unwrap();
             a.nblocks = 0;
         }
         self.ple_state.zero().unwrap();
