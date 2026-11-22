@@ -421,3 +421,22 @@ fun parseMarkdown(raw: String): List<MdBlock> {
     }
     return out
 }
+
+/** What long-pressing a tool call line copies: the call's name and the arguments it was given. */
+fun callText(name: String, args: String): String =
+    if (args.isBlank()) "Called $name" else "Called $name\n$args"
+
+/** What long-pressing a folded tool run copies: the header line, then each call with its
+ *  arguments and the result that followed it - everything the group shows when opened.  The
+ *  page's copy button (ui.rs:1890) copies what is visible in the bubble; on a phone the whole
+ *  run is the useful thing to have on the clipboard. */
+fun toolGroupText(header: String, steps: List<RenderItem.ToolStep>): String = buildString {
+    append(header)
+    for (s in steps) {
+        append("\n\n")
+        append(if (s.name.isEmpty()) "tool result" else "Called ${s.name}")
+        if (s.result == null) append(" (running)")
+        if (s.args.isNotBlank()) append("\n").append(s.args)
+        s.result?.let { append("\n").append(it) }
+    }
+}

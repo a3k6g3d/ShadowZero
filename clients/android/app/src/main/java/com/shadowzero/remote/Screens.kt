@@ -1,7 +1,12 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package com.shadowzero.remote
 
+import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
@@ -183,6 +189,7 @@ fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color) {
         Modifier
             .fillMaxWidth()
             .background(bg, RoundedCornerShape(12.dp))
+            .combinedClickable(onClick = {}, onLongClick = copyHint(text, "the message"))
             .padding(10.dp)
     ) {
         Text(who, style = MaterialTheme.typography.labelSmall)
@@ -246,6 +253,7 @@ fun ToolCallLine(name: String, args: String) {
         Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .combinedClickable(onClick = {}, onLongClick = copyHint(callText(name, args), "the tool call"))
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -262,7 +270,22 @@ fun ToolCallLine(name: String, args: String) {
     }
 }
 
-/** The result of a call, without its wrapper: a quiet card, tap to read the whole output. */
+/** A long-press handler: puts the text on the clipboard and says so, the way the page's copy
+ *  button copies what is visible in the bubble (ui.rs:1890) - on a phone a long-press is the
+ *  natural equivalent.  The card builds this during composition and hands it to onLongClick. */
+@Composable
+@Suppress("DEPRECATION")
+fun copyHint(text: String, what: String): () -> Unit {
+    val ctx = LocalContext.current
+    val clip = LocalClipboardManager.current
+    return {
+        clip.setText(AnnotatedString(text))
+        Toast.makeText(ctx, "Copied $what to the clipboard", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** The result of a call, without its wrapper: a quiet card, tap to read the whole output,
+ *  long-press to copy the whole thing. */
 @Composable
 fun ToolResultCard(text: String, error: Boolean) {
     var open by remember(text) { mutableStateOf(false) }
@@ -276,7 +299,7 @@ fun ToolResultCard(text: String, error: Boolean) {
                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                 RoundedCornerShape(10.dp)
             )
-            .clickable { open = !open }
+            .combinedClickable(onClick = { open = !open }, onLongClick = copyHint(text, "the tool result"))
             .padding(horizontal = 10.dp, vertical = 7.dp)
     ) {
         Text(
@@ -306,7 +329,7 @@ fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int)
                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 RoundedCornerShape(10.dp)
             )
-            .clickable { open = !open }
+            .combinedClickable(onClick = { open = !open }, onLongClick = copyHint(toolGroupText(header, steps), "the tool run"))
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -359,7 +382,7 @@ fun ThinkingCard(text: String, forSecs: Double, live: Boolean) {
         Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
-            .clickable(enabled = !live) { open = !open }
+            .combinedClickable(onClick = { if (!live) open = !open }, onLongClick = copyHint(text, "the thinking"))
             .padding(horizontal = 10.dp, vertical = 7.dp)
     ) {
         Text(

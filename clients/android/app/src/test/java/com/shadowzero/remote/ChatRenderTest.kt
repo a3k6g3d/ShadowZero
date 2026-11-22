@@ -349,4 +349,27 @@ class ChatRenderTest {
         assertTrue(renderMessage(Msg("assistant", "Plain reply.")).none { it is RenderItem.Thinking })
         assertTrue(renderMessage(Msg("user", "hi", "", "the user does not think")).none { it is RenderItem.Thinking })
     }
+
+    // ---- what a long-press copies (the page's copy button, ui.rs:1890) ----
+
+    @Test
+    fun aToolCallCopiesItsNameAndArguments() {
+        assertEquals("Called read_file\na.txt", callText("read_file", "a.txt"))
+        assertEquals("Called ping", callText("ping", "   "))
+    }
+
+    @Test
+    fun aToolRunCopiesEverythingItShowsWhenOpened() {
+        val g = toolGroupText(
+            "Ran 2 commands",
+            listOf(
+                RenderItem.ToolStep("cmd", "dir", "(output #12) 9 files", false),
+                RenderItem.ToolStep("", "raw text", null, true)
+            )
+        )
+        assertEquals(
+            "Ran 2 commands\n\nCalled cmd\ndir\n(output #12) 9 files\n\ntool result (running)\nraw text",
+            g
+        )
+    }
 }
