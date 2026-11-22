@@ -47,6 +47,12 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     val error: StateFlow<String?> = _error
     private val _title = MutableStateFlow("New chat")
     val title: StateFlow<String> = _title
+    /** Which chat is open right now.  Changes only when a chat is OPENED (a new one, a saved
+     *  session, a history handed over), never when the first reply is saved and gives the chat
+     *  its real title - so the screen can scroll to the newest message on opening a chat without
+     *  yanking the view down out of what the user is reading when a run finishes. */
+    private val _epoch = MutableStateFlow(0)
+    val epoch: StateFlow<Int> = _epoch
     /** The thinking effort sent with every request: off / low / medium / high / xhigh, read back
      *  from Settings - the page keeps the same choice in localStorage 'shadow_effort' (ui.rs:1779)
      *  and defaults to medium, so the phone starts on medium too. */
@@ -148,6 +154,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         _msgs.value = emptyList(); _cards.value = emptyList(); pending = emptyList()
         _thinking.value = ""; _thinkingStart.value = 0L
         sessionId = null; projectId = project; _title.value = "New chat"
+        _epoch.value = _epoch.value + 1
     }
 
     /** Open an existing saved session (from the Projects tab) so the user can keep it going. */
@@ -164,8 +171,8 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                     o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
             }
             _cards.value = emptyList(); pending = emptyList()
-            sessionId = id; projectId = project
             _title.value = title ?: "Chat"
+            _epoch.value = _epoch.value + 1
         } catch (e: Exception) {
             _error.value = explain(e)
         }
@@ -181,6 +188,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
         }
         _cards.value = emptyList(); pending = emptyList()
+        _epoch.value = _epoch.value + 1
     }
 
     fun setSession(id: String?, title: String?) {

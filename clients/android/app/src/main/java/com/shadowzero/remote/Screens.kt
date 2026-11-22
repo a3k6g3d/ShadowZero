@@ -52,7 +52,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
-    val title by model.title.collectAsState()
+    val epoch by model.epoch.collectAsState()
     // what is shown: unwrapped tool results, prose plus a line per call, a run of consecutive
     // steps folded into one group (ChatRender, like the desktop page)
     val rendered = remember(msgs) { groupToolSteps(msgs.flatMap { renderMessage(it) }) }
@@ -86,8 +86,10 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 )
             }
     }
-    // opening a new chat or a saved session always starts at its newest message
-    LaunchedEffect(title) {
+    // opening a new chat or a saved session always starts at its newest message: the key is the
+    // epoch, which moves only when a chat is OPENED - not when the first reply is saved and gives
+    // the chat its real title, which used to yank the view back down out of what was being read
+    LaunchedEffect(epoch) {
         stick = true
         if (last >= 0) listState.scrollToItem(last, 1_000_000)
     }
