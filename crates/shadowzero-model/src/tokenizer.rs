@@ -280,17 +280,7 @@ impl Tokenizer {
             out.push(id);
             return;
         }
-        let mut syms: Vec<String> = mapped.chars().map(String::from).collect();
-        loop {
-            let best = syms.windows(2).enumerate()
-                .filter_map(|(i, w)| self.ranks.get(&(w[0].clone(), w[1].clone())).map(|&r| (r, i)))
-                .min();
-            let Some((_, i)) = best else { break };
-            let merged = format!("{}{}", syms[i], syms[i + 1]);
-            syms[i] = merged;
-            syms.remove(i + 1);
-        }
-        for s in syms {
+        for s in self.merge_symbols(&mapped) {
             match self.ids.get(&s) {
                 Some(&id) => out.push(id),
                 // A symbol the vocabulary does not have: fall back to its single bytes, which every byte-level vocab
@@ -298,6 +288,64 @@ impl Tokenizer {
                 None => out.extend(s.chars().filter_map(|c| self.ids.get(&c.to_string()).copied())),
             }
         }
+    }
+
+    fn pair_rank(&self, a: &str, b: &str) -> Option<u32> {
+        self.ranks.get(&(a.to_string(), b.to_string())).copied()
+    }
+
+    /// The merges of byte-level BPE over one piece (already mapped to the byte characters): the pair of lowest rank first, the leftmost of equal ranks, until none is
+    /// left.  A heap of the adjacent pairs over a linked list of the symbols, so a piece of n characters costs about n log n (the first version rescanned every pair
+    /// after every merge, n squared: a 70,000-character piece in a tool output kept the engine at 100% of a core for minutes).
+    fn merge_symbols(&self, mapped: &str) -> Vec<String> {
+        use std::cmp::Reverse;
+        let mut syms: Vec<String> = mapped.chars().map(String::from).collect();
+        let n = syms.len();
+        if n < 2 {
+            return syms;
+        }
+        const NONE: usize = usize::MAX;
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (1..=n).collect(); // n: no next
+        let mut alive = vec![true; n];
+        let mut heap = std::collections::BinaryHeap::new();
+        for i in 0..n - 1 {
+            if let Some(r) = self.pair_rank(&syms[i], &syms[i + 1]) {
+                heap.push(Reverse((r, i, i + 1)));
+            }
+        }
+        while let Some(Reverse((r, i, j))) = heap.pop() {
+            // an entry is stale when either symbol is gone, they are no longer neighbours, or a merge changed one of them
+            if !alive[i] || !alive[j] || next[i] != j || self.pair_rank(&syms[i], &syms[j]) != Some(r) {
+                continue;
+            }
+            let right = std::mem::take(&mut syms[j]);
+            syms[i].push_str(&right);
+            alive[j] = false;
+            let after = next[j];
+            next[i] = after;
+            if after < n {
+                prev[after] = i;
+            }
+            let before = prev[i];
+            if before != NONE {
+                if let Some(r) = self.pair_rank(&syms[before], &syms[i]) {
+                    heap.push(Reverse((r, before, i)));
+                }
+            }
+            if after < n {
+                if let Some(r) = self.pair_rank(&syms[i], &syms[after]) {
+                    heap.push(Reverse((r, i, after)));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            out.push(std::mem::take(&mut syms[i]));
+            i = next[i];
+        }
+        out
     }
 
     fn encode_plain(&self, plain: &str, out: &mut Vec<u32>) {
@@ -315,27 +363,33 @@ impl Tokenizer {
     /// With `special`, special-token strings in the text become their ids (a chat template's `<|im_start|>`); without it they are tokenized as the plain text they are.
     pub fn encode(&self, text: &str, special: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            let hit = if special {
-                // the earliest special token in the rest, longest at a tie
-                self.specials.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id)))
-                    .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-            } else {
-                None
-            };
-            let (plain, after) = match hit {
-                Some((p, len, id)) => {
-                    self.encode_plain(&rest[..p], &mut out);
-                    out.push(id);
-                    rest = &rest[p + len..];
+        if !special || self.specials.is_empty() {
+            self.encode_plain(text, &mut out);
+            return out;
+        }
+        // one pass: at every byte that can begin a special token, the specials (longest first) are tried in place.  The first version searched the whole rest of the text
+        // for every special after every hit: a chat of 1,500 messages read the text 40,000 times over.
+        let mut first = [false; 256];
+        for (s, _) in &self.specials {
+            if let Some(&b) = s.as_bytes().first() {
+                first[b as usize] = true;
+            }
+        }
+        let bytes = text.as_bytes();
+        let (mut start, mut p) = (0, 0);
+        while p < bytes.len() {
+            if first[bytes[p] as usize] {
+                if let Some((s, id)) = self.specials.iter().find(|(s, _)| bytes[p..].starts_with(s.as_bytes())) {
+                    self.encode_plain(&text[start..p], &mut out);
+                    out.push(*id);
+                    p += s.len();
+                    start = p;
                     continue;
                 }
-                None => (rest, ""),
-            };
-            self.encode_plain(plain, &mut out);
-            rest = after;
+            }
+            p += 1;
         }
+        self.encode_plain(&text[start..], &mut out);
         out
     }
 
@@ -409,5 +463,123 @@ mod tests {
         assert_eq!(t.encode("abc a", false), [5, 6]);
         assert_eq!(t.encode("ab<|s|>c", true), [4, 7, 2]);
         assert_eq!(t.decode(&[5, 6, 7]), "abc a<|s|>");
+    }
+
+    /// A vocabulary shaped like the real one for speed: the 256 byte characters, a few merges, and 30 special tokens.
+    fn speed_tokenizer() -> Tokenizer {
+        let bc = byte_chars();
+        let mut tokens: Vec<String> = bc.iter().map(|c| c.to_string()).collect();
+        let mut types = vec![1; 256];
+        let mut merges: Vec<String> = Vec::new();
+        for (a, b) in [("a", "b"), ("ab", "c"), ("t", "h"), ("th", "e"), ("e", "r"), ("i", "n"), ("o", "n"), ("a", "n"), ("e", "s"), ("r", "e")] {
+            tokens.push(format!("{a}{b}"));
+            types.push(1);
+            merges.push(format!("{a} {b}"));
+        }
+        for s in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"].iter().map(|s| s.to_string())
+            .chain((0..22).map(|i| format!("<|special_{i}|>")))
+        {
+            tokens.push(s);
+            types.push(3);
+        }
+        Tokenizer::new(tokens, types, &merges, None, None)
+    }
+
+    /// The first version of the merge loop (rescan every pair after every merge): the heap version must give exactly its symbols.
+    fn merge_symbols_naive(t: &Tokenizer, mapped: &str) -> Vec<String> {
+        let mut syms: Vec<String> = mapped.chars().map(String::from).collect();
+        loop {
+            let best = syms.windows(2).enumerate()
+                .filter_map(|(i, w)| t.ranks.get(&(w[0].clone(), w[1].clone())).map(|&r| (r, i)))
+                .min();
+            let Some((_, i)) = best else { break };
+            let merged = format!("{}{}", syms[i], syms[i + 1]);
+            syms[i] = merged;
+            syms.remove(i + 1);
+        }
+        syms
+    }
+
+    /// The first version of `encode`'s special-token search: the earliest in the rest, the longest at a tie.
+    fn encode_naive(t: &Tokenizer, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let hit = t.specials.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id)))
+                .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            match hit {
+                Some((p, len, id)) => {
+                    t.encode_plain(&rest[..p], &mut out);
+                    out.push(id);
+                    rest = &rest[p + len..];
+                }
+                None => {
+                    t.encode_plain(rest, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_fast_merge_and_special_search_give_what_the_first_versions_gave() {
+        // a vocabulary with overlapping merges and equal-looking ranks, over three letters
+        let mut tokens: Vec<String> = byte_chars().iter().map(|c| c.to_string()).collect();
+        let mut types = vec![1; 256];
+        let merges_src = ["a b", "b a", "a a", "ab a", "b ab", "aa b", "ab ab", "c a", "ca b", "b c", "bc a", "abab a", "a bc", "aa aa", "c c", "cc a"];
+        let mut merges = Vec::new();
+        for m in merges_src {
+            let (a, b) = m.split_once(' ').unwrap();
+            tokens.push(format!("{a}{b}"));
+            types.push(1);
+            merges.push(m.to_string());
+        }
+        for s in ["<|s|>", "<|s|><|s|>", "<|", "ab<|s|>"] {
+            tokens.push(s.to_string());
+            types.push(3);
+        }
+        let t = Tokenizer::new(tokens, types, &merges, None, None);
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let len = (next() % 40) as usize;
+            let piece: String = (0..len).map(|_| ['a', 'b', 'c'][(next() % 3) as usize]).collect();
+            assert_eq!(t.merge_symbols(&piece), merge_symbols_naive(&t, &piece), "merges of {piece:?}");
+        }
+        for _ in 0..1500 {
+            let len = (next() % 30) as usize;
+            let text: String = (0..len)
+                .map(|_| ["a", "b", "c", " ", "<|s|>", "<|", "|>", "ab<|s|>", "<|s|><|s|>", "é", "\n"][(next() % 11) as usize])
+                .collect();
+            assert_eq!(t.encode(&text, true), encode_naive(&t, &text), "encode of {text:?}");
+        }
+    }
+
+    /// The speed of `encode` on what a long agent chat looks like: hundreds of messages, each opened by a special token (a stalled server spent minutes here), and one
+    /// long piece with no spaces (a base64 line, minified code).
+    #[test]
+    fn encoding_a_long_chat_takes_a_moment_not_minutes() {
+        let t = speed_tokenizer();
+        let mut chat = String::new();
+        for i in 0..1500 {
+            chat.push_str(&format!("<|im_start|>user\nmessage {i}: the answer is in the other one, then on and on {}\n<|im_end|>\n", "words and more words ".repeat(12)));
+        }
+        let t0 = std::time::Instant::now();
+        let ids = t.encode(&chat, true);
+        let chat_s = t0.elapsed().as_secs_f64();
+        assert_eq!(ids.iter().filter(|&&i| i == t.id("<|im_start|>").unwrap()).count(), 1500);
+        let long = "abcabcthe".repeat(8000); // 72,000 characters, one piece
+        let t1 = std::time::Instant::now();
+        let ids2 = t.encode(&long, false);
+        let long_s = t1.elapsed().as_secs_f64();
+        eprintln!("encode: {} bytes of chat -> {} tokens in {chat_s:.3} s; one {}-character piece -> {} tokens in {long_s:.3} s", chat.len(), ids.len(), long.len(), ids2.len());
+        assert!(chat_s < 2.0, "the chat took {chat_s} s");
+        assert!(long_s < 2.0, "the long piece took {long_s} s");
     }
 }
