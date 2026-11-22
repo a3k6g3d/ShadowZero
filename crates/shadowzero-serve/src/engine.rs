@@ -931,6 +931,10 @@ struct Emitter {
     pending_tool: Option<String>,
     /// the think block was left by a `<tool_call>`, so a `</think>` that follows is not shown
     left_for_tool: bool,
+    /// a `</think>` token arrived while thinking and waits for the next piece: the template's real close is followed by a newline
+    /// ("</think>\n\n"), while the model quoting the marker in its own reasoning ("a string ending in `</think>`") is followed by a
+    /// quote, a bracket or a word, and must not end the thinking (the rest of the reasoning used to stream as the reply)
+    pending_close: bool,
 }
 
 /// What token `t` does to the think block: `(still reasoning, left for a tool call, token is a marker to swallow)`.  `</think>` closes it and is swallowed;
@@ -962,12 +966,32 @@ impl Emitter {
         think_end: Option<u32>,
         tx: &tokio::sync::mpsc::UnboundedSender<Event>,
     ) -> bool {
-        if Some(t) == think_end && (self.reasoning || self.left_for_tool) {
+        if self.pending_close {
+            if piece.is_empty() && Some(t) != think_end {
+                return true; // half a character: wait for the rest
+            }
+            self.pending_close = false;
+            if Some(t) == think_end {
+                // two markers in a row: the first was text
+                if !tx.send(Event::Reasoning("</think>".to_string())).is_ok() {
+                    return false;
+                }
+            } else if piece.starts_with('\n') || piece.starts_with("\r\n") || Some(t) == self.tool_open {
+                self.reasoning = false; // the real close
+            } else if !tx.send(Event::Reasoning("</think>".to_string())).is_ok() {
+                return false; // quoted inside the reasoning: it stays there
+            }
+        }
+        if Some(t) == think_end && self.reasoning {
             if let Some(buf) = self.pending_tool.take() {
                 if !buf.is_empty() && !tx.send(Event::Reasoning(buf)).is_ok() {
                     return false;
                 }
             }
+            self.pending_close = true;
+            return true;
+        }
+        if Some(t) == think_end && self.left_for_tool {
             self.reasoning = false;
             return true;
         }
@@ -1039,6 +1063,10 @@ impl Emitter {
 
     /// Flushes any buffered `<tool_call>` lookahead at end of generation.
     fn flush(&mut self, tx: &tokio::sync::mpsc::UnboundedSender<Event>) {
+        if self.pending_close {
+            self.pending_close = false;
+            self.reasoning = false; // nothing came after the marker: it was the close
+        }
         if let Some(buf) = self.pending_tool.take() {
             if !buf.is_empty() {
                 let ev = if self.reasoning {
@@ -2311,6 +2339,7 @@ fn answer<'c>(
         tool_open: tok.id("<tool_call>"),
         pending_tool: None,
         left_for_tool: false,
+        pending_close: false,
     };
     let mut n = 0;
     let mut finish = "length";
@@ -2814,6 +2843,7 @@ mod tests {
                 tool_open: Some(TOOL),
                 pending_tool: None,
                 left_for_tool: false,
+                pending_close: false,
             };
             for &(t, s) in seq {
                 assert!(em.push_piece(t, s.to_string(), Some(END), &tx));
@@ -2854,6 +2884,27 @@ mod tests {
         ]);
         assert_eq!(r2, "Let me write it.");
         assert_eq!(c2, "<tool_call>\n<function=write_file>ok");
+
+        // the model quoting the marker inside its reasoning (a screenshot of 2026-11-21: a test string ending in `</think>`) does not end the
+        // thinking: the real close is followed by a newline
+        let (r3, c3) = run(&[
+            (WORD, "the input is \"x\\n"),
+            (END, "</think>"),
+            (WORD, "\". startsWith(\"a\") gives b. "),
+            (END, "</think>"),
+            (WORD, "\n\n"),
+            (WORD, "Done."),
+        ]);
+        assert_eq!(r3, "the input is \"x\\n</think>\". startsWith(\"a\") gives b. ");
+        assert_eq!(c3, "Done.");
+        // two markers in a row: the first was text, the second closes
+        let (r4, c4) = run(&[(WORD, "a"), (END, "</think>"), (END, "</think>"), (WORD, "\n\nok")]);
+        assert_eq!((r4.as_str(), c4.as_str()), ("a</think>", "ok"));
+        // a marker that ends the generation, or sits before a tool call, is the close
+        let (r5, c5) = run(&[(WORD, "thought"), (END, "</think>")]);
+        assert_eq!((r5.as_str(), c5.as_str()), ("thought", ""));
+        let (r6, c6) = run(&[(WORD, "thought"), (END, "</think>"), (TOOL, "<tool_call>"), (WORD, "x")]);
+        assert_eq!((r6.as_str(), c6.as_str()), ("thought", "<tool_call>x"));
     }
 
     #[test]
