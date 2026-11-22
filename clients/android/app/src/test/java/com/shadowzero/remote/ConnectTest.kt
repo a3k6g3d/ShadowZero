@@ -1,5 +1,8 @@
 package com.shadowzero.remote
 
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,5 +118,21 @@ class ConnectTest {
         assertEquals("some other failure", explainFailure("http://100.95.23.34:8081", IllegalStateException("some other failure"), true))
         // an address that does not parse: the exception's own words
         assertEquals("timeout", explainFailure("", SocketTimeoutException("timeout"), false))
+    }
+
+    @Test
+    fun aToolCallGoesOverAsAnObjectNotAString() {
+        val api = Api("http://10.0.0.2:8081", "t")
+        val b = api.toolExecuteBody("cmd", """{"command":"echo hello"}""", "p1")
+        // the server hands this value straight to the tool (lib.rs:1254), so it must be an object
+        assertEquals("cmd", b["name"]!!.jsonPrimitive.content)
+        assertEquals("echo hello", b["arguments"]!!.jsonObject["command"]!!.jsonPrimitive.content)
+        assertEquals("p1", b["project_id"]!!.jsonPrimitive.content)
+        assertEquals(setOf("name", "arguments", "project_id"), b.keys)
+        // a chat with no project: the key is absent, the way the page sends null only when it has none
+        assertFalse(api.toolExecuteBody("ping", "{}", null).containsKey("project_id"))
+        // arguments that are not a JSON object go over as null, which the tool reports as its own
+        // missing-argument error instead of silently mis-reading a string
+        assertTrue(api.toolExecuteBody("cmd", "not json", null)["arguments"] is JsonNull)
     }
 }

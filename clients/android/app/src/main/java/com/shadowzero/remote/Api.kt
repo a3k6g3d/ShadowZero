@@ -116,11 +116,26 @@ class Api(var baseUrl: String, var token: String) {
         }))
     suspend fun projectDelete(id: String) = json("DELETE", "/v1/projects/$id")
 
-    suspend fun executeTool(name: String, arguments: String): JsonObject =
-        json("POST", "/v1/tools/execute", JSON.encodeToString(JsonObject.serializer(), buildJsonObject {
+    suspend fun executeTool(name: String, arguments: String, project: String? = null): JsonObject =
+        json("POST", "/v1/tools/execute", JSON.encodeToString(JsonObject.serializer(), toolExecuteBody(name, arguments, project))).jsonObject
+
+    /** The body of POST /v1/tools/execute, the same shape the page sends (ui.rs:2943): the call's
+     *  name, its arguments as the JSON OBJECT the server hands straight to the tool (lib.rs:1254),
+     *  and the chat's project when there is one (the folder the note tools work in).  Sending the
+     *  arguments as a string instead - what this app did at first - hides every parameter from the
+     *  tool: the server looks `command` up inside that value and finds a string, so the run dies
+     *  with "missing required argument 'command'" even though the card showed the right arguments.
+     *  Arguments that are not a JSON object go over as null, which the tool reports as its own
+     *  missing-argument error instead of silently mis-reading a string. */
+    fun toolExecuteBody(name: String, arguments: String, project: String?): JsonObject =
+        buildJsonObject {
             put("name", name)
-            put("arguments", JsonPrimitive(arguments))
-        })).jsonObject
+            put(
+                "arguments",
+                try { JSON.parseToJsonElement(arguments).jsonObject } catch (e: Exception) { JsonNull }
+            )
+            project?.let { put("project_id", it) }
+        }
 
     /** OpenAI-style agentic single step: streams SSE, returns content + reasoning + tool calls +
      *  finish reason.  The engine sends the model's thinking on its own channel as

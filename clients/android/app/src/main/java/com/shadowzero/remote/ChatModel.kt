@@ -256,7 +256,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             "tool_response\nuser denied this tool; it did not run.\n$TOOL_CLOSE"
         } else {
             try {
-                val r = api.executeTool(card.name, card.args)
+                val r = api.executeTool(card.name, card.args, projectId)
                 val txt = r["output"]?.jsonPrimitive?.contentOrNull ?: ""
                 val isErr = r["is_error"]?.jsonPrimitive?.booleanOrNull == true
                 card.state = if (isErr) "error" else "done"
