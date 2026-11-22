@@ -33,6 +33,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
@@ -50,6 +52,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
+    val title by model.title.collectAsState()
     // what is shown: unwrapped tool results, prose plus a line per call, a run of consecutive
     // steps folded into one group (ChatRender, like the desktop page)
     val rendered = remember(msgs) { groupToolSteps(msgs.flatMap { renderMessage(it) }) }
@@ -57,9 +60,50 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val calling = streamingCallName(stream)
     // the live row shows the thinking on its own too, so a turn that is only thinking is drawn
     val live = (stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())) || thinking.isNotBlank()
-    LaunchedEffect(rendered.size, stream, thinking, cards.size, err, imeVisible) {
-        val last = rendered.size + (if (live) 1 else 0) + cards.size + (if (err != null) 1 else 0) - 1
+    // the rows on screen right now: the rendered messages, the live streaming row when there is
+    // one, the tool cards and the error line - exactly the LazyColumn's item count
+    val total = rendered.size + (if (live) 1 else 0) + cards.size + (if (err != null) 1 else 0)
+    val last = total - 1
+    // follow the newest answer only while its bottom is on screen.  The watcher judges that when
+    // the VIEWPORT moves (the user scrolls), not when rows are added or grow taller as a reply
+    // streams, so scrolling up to read earlier messages - or up inside one long reply taller than
+    // the screen - is not yanked back down halfway through it; returning to the bottom picks the
+    // follow-up back up.  A row taller than the screen reaches below the viewport until the user
+    // scrolls to its end, which is why the check reads the newest row's bottom edge and not just
+    // its index: a long answer is ONE row, so its index never changes while the user scrolls in it.
+    var stick by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect {
+                val info = listState.layoutInfo
+                val newest = info.visibleItemsInfo.lastOrNull()
+                stick = atBottomOf(
+                    info.totalItemsCount,
+                    newest?.index ?: -1,
+                    (newest?.offset ?: 0) + (newest?.size ?: 0),
+                    info.viewportEndOffset - info.viewportStartOffset
+                )
+            }
+    }
+    // opening a new chat or a saved session always starts at its newest message
+    LaunchedEffect(title) {
+        stick = true
         if (last >= 0) listState.scrollToItem(last, 1_000_000)
+    }
+    // your own message always brings the view back down to the newest row, wherever the reading
+    // was (the way every chat app behaves), and the follow-up picks up from there as the answer
+    LaunchedEffect(msgs.size) {
+        if (msgs.lastOrNull()?.role == "user") {
+            stick = true
+            if (last >= 0) listState.scrollToItem(last, 1_000_000)
+        }
+    }
+    // the keyboard opening always reveals the composer (the user just tapped it to send), so it
+    // scrolls wherever the reading was; new content only pulls the view down while following
+    LaunchedEffect(imeVisible) { if (imeVisible && last >= 0) listState.scrollToItem(last, 1_000_000) }
+    LaunchedEffect(total, stream, thinking, err) {
+        if (stick && last >= 0) listState.scrollToItem(last, 1_000_000)
     }
 
     Column(mod) {

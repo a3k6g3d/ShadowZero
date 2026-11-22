@@ -372,4 +372,28 @@ class ChatRenderTest {
             g
         )
     }
+
+    // ---- following the newest answer (Screens.ChatScreen decides with this) ----
+
+    @Test
+    fun theChatFollowsOnlyWhileTheBottomOfTheNewestRowIsShown() {
+        // an empty chat counts as being at the bottom, so the first message still pulls the view down
+        assertTrue(atBottomOf(totalItems = 0, lastVisibleIndex = -1, lastBottom = 0, viewportHeight = 1000))
+        // the newest row ends inside the visible area: keep following as a reply streams
+        assertTrue(atBottomOf(totalItems = 5, lastVisibleIndex = 4, lastBottom = 1000, viewportHeight = 1000))
+        assertTrue(atBottomOf(totalItems = 5, lastVisibleIndex = 4, lastBottom = 900, viewportHeight = 1000))
+        // a row whose last line is just clipped past the viewport still counts (within the slack)
+        assertTrue(atBottomOf(totalItems = 5, lastVisibleIndex = 4, lastBottom = 1020, viewportHeight = 1000))
+        // a long reply taller than the screen: its bottom reaches below the viewport until the user
+        // scrolls to its end - reading the middle of it is not the bottom, so the app stops following
+        assertFalse(atBottomOf(totalItems = 1, lastVisibleIndex = 0, lastBottom = 2600, viewportHeight = 1000))
+        // scrolled to the very end of that same long reply: follow again
+        assertTrue(atBottomOf(totalItems = 1, lastVisibleIndex = 0, lastBottom = 1000, viewportHeight = 1000))
+        // scrolled up so the newest row is off screen entirely: stop following
+        assertFalse(atBottomOf(totalItems = 12, lastVisibleIndex = 3, lastBottom = 1000, viewportHeight = 1000))
+        // returning to the bottom picks the follow-up back up
+        assertTrue(atBottomOf(totalItems = 12, lastVisibleIndex = 11, lastBottom = 1000, viewportHeight = 1000))
+        // nothing on screen at all with rows still there (mid fling): not at the bottom
+        assertFalse(atBottomOf(totalItems = 12, lastVisibleIndex = -1, lastBottom = 0, viewportHeight = 1000))
+    }
 }

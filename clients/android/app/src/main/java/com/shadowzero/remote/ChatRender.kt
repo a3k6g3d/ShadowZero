@@ -474,3 +474,20 @@ fun effortDesc(level: String): String = when (level) {
     else -> "Exhaustive rigor, validates all assumptions"
 }
 
+/** Is the chat showing the very bottom of its newest row?  The list follows the answer as it
+ *  streams only while this is true, so scrolling up to read earlier messages - or up INSIDE one
+ *  long reply taller than the screen - is not yanked back down halfway through it (the way every
+ *  chat app behaves).  `lastBottom` is the bottom edge of the last row on screen measured from the
+ *  top of the visible area (that row's offset plus its height), `viewportHeight` the height of the
+ *  visible area: a row taller than the screen reaches below it until the user scrolls to its end,
+ *  so being at the bottom means that edge has come back up to the viewport - which is why this
+ *  reads the newest row's bottom edge and not just its index (a long answer is ONE row, so its
+ *  index never changes while the user scrolls inside it).  `slack` lets a row whose last line is a
+ *  little clipped still count as the bottom.  An empty chat counts as being at the bottom, so the
+ *  very first message still pulls the view down. */
+fun atBottomOf(
+    totalItems: Int, lastVisibleIndex: Int, lastBottom: Int, viewportHeight: Int, slack: Int = 24
+): Boolean =
+    totalItems == 0 || (lastVisibleIndex >= totalItems - 1 && lastBottom <= viewportHeight + slack)
+
+
