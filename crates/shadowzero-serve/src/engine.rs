@@ -2407,6 +2407,7 @@ fn answer<'c>(
         thinking_budget(req.opts.effort).min(max_tokens - 1_200)
     };
     let mut forced = false;
+    let mut stray_end = false; // the think block was closed once for an end-of-turn token inside it
     // the loop guard: while it thinks, the generated tokens are looked at every 32 tokens, and a reply that has fallen into repeating the same stretch gets its think block
     // closed at once instead of at the budget (a 4,000-token loop cost a minute at Medium).  Only in the fast modes (`--exact` stays bit for bit: `spec` is 0 there);
     // `SHADOWZERO_LOOP_GUARD=0` turns it off.
@@ -2475,6 +2476,35 @@ fn answer<'c>(
             (None, None) => argmax(last_logits),
         };
         if tok.is_eog(next) || stops.contains(&next) {
+            // the end-of-turn token inside the think block (no `</think>` first) is not an answer: the page shows "ended its turn without writing
+            // a reply" and an agent stops mid-task (STATUS 194: the model had copied the abrupt ends of its own earlier turns in a long chat).
+            // Once a turn, the think block is closed for it and it goes on to the answer or the next tool call.
+            if em.reasoning && !em.pending_close && !stray_end && n > 0 && n + 64 < max_tokens {
+                stray_end = true;
+                eprintln!("shadowzero serve: the model ended its turn inside the think block after {n} tokens: the think block is closed and it goes on");
+                let closer = tok.encode("\n\nI should now give my answer or call the next tool.\n</think>\n\n", true);
+                let mut gone = false;
+                for &t in &closer {
+                    n += 1;
+                    if !em.push(tok, t, think_end, &req.tx) {
+                        gone = true;
+                        break;
+                    }
+                }
+                if gone {
+                    finish = "cancelled";
+                    break;
+                }
+                if spec > 0 {
+                    hist.extend_from_slice(&closer);
+                    if let Some(sd) = suffix_drafter.as_mut() {
+                        sd.extend(&closer);
+                    }
+                }
+                *last_logits = sess.step_batch(&closer).pop().unwrap();
+                last_top = None;
+                continue;
+            }
             finish = "stop";
             break;
         }
