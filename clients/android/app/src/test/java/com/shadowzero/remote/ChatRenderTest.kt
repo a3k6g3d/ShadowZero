@@ -280,4 +280,34 @@ class ChatRenderTest {
         assertEquals("unknown tool", grp.steps[0].name)
         assertEquals("Used 1 tool", grp.header)
     }
+
+    // the real crasher (logcat 11-22 06:51, IndexOutOfBoundsException start 2338 end 112): a
+    // genuine call whose content quotes the tool_call tag.  The quote used to be read as a
+    // mis-emitted call reaching all the way to the block's close tag, so the unknown span
+    // covered the genuine one and stripToolCalls appended with a start behind the cursor.
+    @Test
+    fun aCallWhoseContentQuotesTheTagIsNotSeenAsASecondCall() {
+        val quoted = "<tool_call>\n<function=write_file>\n<parameter=content>\n" +
+            "Write-Output \"the <tool_call> tag\"\n" +
+            "</parameter>\n<parameter=path>\nscan.ps1\n</parameter>\n</function>\n</tool_call>"
+        assertTrue(findUnknownCallSpans(quoted).isEmpty())
+        assertEquals(1, findToolCallSpans(quoted).size)
+        // the whole message is one call, so no prose is left, and nothing raw is shown
+        val items = renderMessage(Msg("assistant", quoted))
+        assertEquals(1, items.size)
+        assertTrue(items[0] is RenderItem.ToolCall)
+        assertEquals("write_file", (items[0] as RenderItem.ToolCall).name)
+        assertTrue(items.none { it is RenderItem.Text && it.text.contains("tool_call") })
+    }
+
+    // two calls sharing one close tag: the mis-emitted one swallows the whole text, the
+    // genuine span behind it must not make stripToolCalls append backwards
+    @Test
+    fun overlappingSpansAreSkippedInsteadOfThrowing() {
+        val overlap = "<tool_call>\n<parameter=cmd>\ndir\n</parameter>\n" +
+            "<tool_call>\n<function=cmd>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+        assertEquals("", stripToolCalls(overlap))
+        val items = renderMessage(Msg("assistant", overlap))
+        assertTrue(items.none { it is RenderItem.Text && it.text.contains("tool_call") })
+    }
 }

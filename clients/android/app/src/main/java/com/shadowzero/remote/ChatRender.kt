@@ -124,7 +124,10 @@ fun findUnknownCallSpans(text: String): List<ParsedCall> {
     while (pos < s.length) {
         val (openIdx, openLen) = findOpenCall(s, pos)
         if (openIdx == -1) break
-        if (genuine.any { it.start == openIdx }) { pos = (genuine.first { it.start == openIdx }).end; continue }
+        // an open tag that sits inside an accepted call (the model quoting the tag in a file it
+        // writes) belongs to that call, so it is never a call of its own
+        val covering = genuine.firstOrNull { it.start <= openIdx && it.end >= openIdx + openLen }
+        if (covering != null) { pos = covering.end; continue }
         val (closeIdx, closeLen) = findCloseCall(s, openIdx + openLen)
         if (closeIdx == -1) break
         val body = s.substring(openIdx + openLen, closeIdx)
@@ -180,7 +183,14 @@ fun stripToolCalls(text: String): String {
     val spans = (findToolCallSpans(text) + findUnknownCallSpans(text)).sortedBy { it.start }
     val sb = StringBuilder()
     var cursor = 0
-    for (sp in spans) { sb.append(text, cursor, sp.start); cursor = sp.end }
+    // the spans may overlap (an unknown call found inside a genuine one), so they are taken in
+    // order and any that already lies behind the cursor is skipped - appending with a start
+    // before the cursor threw IndexOutOfBoundsException and killed the app on such a session
+    for (sp in spans) {
+        if (sp.end <= cursor) continue
+        if (sp.start > cursor) sb.append(text, cursor, sp.start)
+        cursor = maxOf(cursor, sp.end)
+    }
     var tail = text.substring(cursor)
     val (open, len) = findOpenCall(tail, 0)
     if (open != -1) {
