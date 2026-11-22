@@ -137,19 +137,32 @@ class Api(var baseUrl: String, var token: String) {
             project?.let { put("project_id", it) }
         }
 
+    /** The body of POST /v1/chat/completions for one agentic step: the messages, the tools when
+     *  there are any, and the thinking effort.  Mirrors the page (ui.rs:2980, ui.rs:3557), which
+     *  ALWAYS sends both effort keys together - `reasoning_effort` and `chat_template_kwargs.
+     *  enable_thinking` - because the server reads the first as a level (lib.rs:1028) and the
+     *  second as a plain switch (lib.rs:1023); sending only one of them leaves the other at the
+     *  engine's own default, so "off" on its own still lets the model think.  An unknown level
+     *  goes over unchanged: the server maps anything it does not know to X-High (lib.rs:1038). */
+    fun chatStepBody(messages: JsonArray, tools: JsonElement, effort: String): JsonObject =
+        buildJsonObject {
+            put("messages", messages)
+            put("stream", true)
+            if (tools.jsonArray.isNotEmpty()) put("tools", tools)
+            put("reasoning_effort", effort)
+            put("chat_template_kwargs", buildJsonObject { put("enable_thinking", effort != "off") })
+        }
+
     /** OpenAI-style agentic single step: streams SSE, returns content + reasoning + tool calls +
      *  finish reason.  The engine sends the model's thinking on its own channel as
-     *  `reasoning_content` deltas (lib.rs:805), the way the page collects rawThinking (ui.rs:3635). */
+     *  `reasoning_content` deltas (lib.rs:805), the way the page collects rawThinking (ui.rs:3635)
+     *  - and stops sending them at all when the effort is off. */
     suspend fun chatStep(
-        messages: JsonArray, tools: JsonElement,
+        messages: JsonArray, tools: JsonElement, effort: String = "medium",
         onText: (String) -> Unit, onReasoning: (String) -> Unit = {}
     ): ChatStep =
         withContext(Dispatchers.IO) {
-            val payload = buildJsonObject {
-                put("messages", messages)
-                put("stream", true)
-                if (tools.jsonArray.isNotEmpty()) put("tools", tools)
-            }
+            val payload = chatStepBody(messages, tools, effort)
             val req = build("POST", "/v1/chat/completions", JSON.encodeToString(JsonObject.serializer(), payload))
             OK.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw ApiException(resp.code, resp.body!!.string())

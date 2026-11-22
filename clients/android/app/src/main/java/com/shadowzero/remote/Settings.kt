@@ -12,13 +12,16 @@ private val Context.dataStore by preferencesDataStore(name = "settings")
 val KEY_URL = stringPreferencesKey("url")
 val KEY_TOKEN = stringPreferencesKey("token")
 val KEY_THEME = stringPreferencesKey("theme")
+val KEY_EFFORT = stringPreferencesKey("effort")
 
-/** Saved server address, pairing token and appearance theme. */
+/** Saved server address, pairing token, appearance theme and thinking effort. */
 class Settings(private val ctx: Context) {
     val url: Flow<String> = ctx.dataStore.data.map { it[KEY_URL] ?: "" }
     val token: Flow<String> = ctx.dataStore.data.map { it[KEY_TOKEN] ?: "" }
     /** "system" (follow the device), "light" or "dark". */
     val theme: Flow<String> = ctx.dataStore.data.map { it[KEY_THEME] ?: "system" }
+    /** "off", "low", "medium", "high" or "xhigh"; the page defaults to medium. */
+    val effort: Flow<String> = ctx.dataStore.data.map { it[KEY_EFFORT] ?: "medium" }
 
     suspend fun save(url: String, token: String) {
         ctx.dataStore.edit {
@@ -29,6 +32,10 @@ class Settings(private val ctx: Context) {
 
     suspend fun setTheme(mode: String) {
         ctx.dataStore.edit { it[KEY_THEME] = mode }
+    }
+
+    suspend fun setEffort(level: String) {
+        ctx.dataStore.edit { it[KEY_EFFORT] = level }
     }
 
     /** Unpair: drop the address and token but keep the chosen theme. */

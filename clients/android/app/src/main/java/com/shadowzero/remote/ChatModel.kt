@@ -24,7 +24,7 @@ data class Msg(
 data class ToolCard(val name: String, val args: String, var state: String = "waiting", var output: String = "")
 
 /** Drives one client-side tool loop against shadowzero-serve, the way the embedded UI does. */
-class ChatModel(private val api: Api, private val app: Application) : ViewModel() {
+class ChatModel(private val api: Api, private val app: Application, private val settings: Settings) : ViewModel() {
 
     private val _msgs = MutableStateFlow<List<Msg>>(emptyList())
     val msgs: StateFlow<List<Msg>> = _msgs
@@ -47,6 +47,19 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     val error: StateFlow<String?> = _error
     private val _title = MutableStateFlow("New chat")
     val title: StateFlow<String> = _title
+    /** The thinking effort sent with every request: off / low / medium / high / xhigh, read back
+     *  from Settings - the page keeps the same choice in localStorage 'shadow_effort' (ui.rs:1779)
+     *  and defaults to medium, so the phone starts on medium too. */
+    private val _effort = MutableStateFlow("medium")
+    val effort: StateFlow<String> = _effort
+    /** Change the effort for the next step and remember it for the next start of the app. */
+    fun setEffort(level: String) {
+        _effort.value = level
+        viewModelScope.launch { settings.setEffort(level) }
+    }
+    init {
+        viewModelScope.launch { settings.effort.collect { _effort.value = it } }
+    }
 
     private var sessionId: String? = null
     private var projectId: String? = null
@@ -205,7 +218,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             _cards.value = emptyList()
             var thinkStart = 0L
             var thinkEnd = 0L
-            val step = api.chatStep(historyForModel(), tools,
+            val step = api.chatStep(historyForModel(), tools, _effort.value,
                 onText = { c ->
                     _stream.value = _stream.value + c
                     if (thinkStart != 0L && thinkEnd == 0L) thinkEnd = android.os.SystemClock.elapsedRealtime()
@@ -337,7 +350,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     }
 }
 
-class ChatModelFactory(private val api: Api, private val app: Application) : ViewModelProvider.Factory {
+class ChatModelFactory(private val api: Api, private val app: Application, private val settings: Settings) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatModel(api, app) as T
+    override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatModel(api, app, settings) as T
 }

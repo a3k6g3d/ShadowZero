@@ -115,7 +115,7 @@ fun PairScreen(settings: Settings, api: Api, onPaired: () -> Unit) {
 @Composable
 fun MainScreen(api: Api, settings: Settings, onUnpair: () -> Unit) {
     val app = (LocalContext.current.applicationContext as android.app.Application)
-    val model: ChatModel = viewModel(factory = ChatModelFactory(api, app))
+    val model: ChatModel = viewModel(factory = ChatModelFactory(api, app, settings))
     val tab = remember { mutableStateOf(0) }
     Scaffold(
         bottomBar = {

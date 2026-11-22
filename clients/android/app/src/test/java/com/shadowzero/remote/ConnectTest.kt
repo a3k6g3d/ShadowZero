@@ -1,8 +1,6 @@
 package com.shadowzero.remote
 
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -134,5 +132,54 @@ class ConnectTest {
         // arguments that are not a JSON object go over as null, which the tool reports as its own
         // missing-argument error instead of silently mis-reading a string
         assertTrue(api.toolExecuteBody("cmd", "not json", null)["arguments"] is JsonNull)
+    }
+
+    @Test
+    fun everyChatStepCarriesBothThinkingKeys() {
+        val api = Api("http://10.0.0.2:8081", "t")
+        val msgs = buildJsonArray { add(buildJsonObject { put("role", "user"); put("content", "hi") }) }
+        val withTools = buildJsonArray { add(buildJsonObject { put("type", "function") }) }
+        // the page always sends BOTH effort keys (ui.rs:2980, ui.rs:3557): reasoning_effort is the
+        // level (lib.rs:1028) and chat_template_kwargs.enable_thinking the plain switch (lib.rs:1023)
+        val off = api.chatStepBody(msgs, withTools, "off")
+        assertEquals("off", off["reasoning_effort"]!!.jsonPrimitive.content)
+        assertFalse(off["chat_template_kwargs"]!!.jsonObject["enable_thinking"]!!.jsonPrimitive.boolean)
+        assertEquals(setOf("messages", "stream", "tools", "reasoning_effort", "chat_template_kwargs"), off.keys)
+        // every other level turns thinking on; the level itself is what the engine reads
+        for (l in listOf("low", "medium", "high", "xhigh"))
+            assertTrue(l, api.chatStepBody(msgs, buildJsonArray {}, l)["chat_template_kwargs"]!!
+                .jsonObject["enable_thinking"]!!.jsonPrimitive.boolean)
+        assertEquals("medium", api.chatStepBody(msgs, buildJsonArray {}, "medium")["reasoning_effort"]!!.jsonPrimitive.content)
+        assertEquals("xhigh", api.chatStepBody(msgs, buildJsonArray {}, "xhigh")["reasoning_effort"]!!.jsonPrimitive.content)
+        // an unknown level goes over unchanged - the server maps anything it does not know to XHigh
+        assertEquals("ultra", api.chatStepBody(msgs, buildJsonArray {}, "ultra")["reasoning_effort"]!!.jsonPrimitive.content)
+        assertTrue(api.chatStepBody(msgs, buildJsonArray {}, "ultra")["chat_template_kwargs"]!!
+            .jsonObject["enable_thinking"]!!.jsonPrimitive.boolean)
+        // tools go over only when there are some, the way the old payload did
+        assertFalse(api.chatStepBody(msgs, buildJsonArray {}, "low").containsKey("tools"))
+        assertTrue(api.chatStepBody(msgs, withTools, "low").containsKey("tools"))
+        assertEquals(true, api.chatStepBody(msgs, buildJsonArray {}, "low")["stream"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun theEffortWordsMatchTheDesktopPage() {
+        // the same five levels, in the page's own order (ui.rs:1596-1649)
+        assertEquals(listOf("off", "low", "medium", "high", "xhigh"), EFFORT_LEVELS)
+        // the caption the page shows beside its own control (ui.rs:2430-2436)
+        for ((l, w) in listOf(
+            "off" to "Thinking: Off", "low" to "Thinking: Low", "medium" to "Thinking: Medium",
+            "high" to "Thinking: High", "xhigh" to "Thinking: X-High", "ultra" to "Thinking: X-High"
+        )) assertEquals(w, effortLabel(l))
+        // the dropdown's item titles and descriptions, word for word from ui.rs:1600-1645
+        assertEquals(listOf(
+            "Off (Direct)", "Low", "Medium (Default)", "High", "X-High (Maximum)"
+        ), EFFORT_LEVELS.map { effortTitle(it) })
+        assertEquals(listOf(
+            "Skip reasoning; instant conclusion",
+            "Brief & concise thoughts (~1k tokens)",
+            "Balanced thought process (~4k tokens)",
+            "Deep, thorough analysis (~8k tokens)",
+            "Exhaustive rigor, validates all assumptions"
+        ), EFFORT_LEVELS.map { effortDesc(it) })
     }
 }

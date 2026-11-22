@@ -159,10 +159,13 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 ) { Text("Run tools") }
             }
         }
+        // the thinking-effort picker, the same five levels the desktop page offers beside its
+        // composer (ui.rs:1596-1649); picking one is remembered and used for the next step.
+        EffortPicker(model)
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(8.dp), verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedTextField(
@@ -179,6 +182,40 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 }) { Text("Send") }
             }
             IconButton(onClick = { model.newChat() }) { Icon(Icons.Default.Add, "New chat") }
+        }
+    }
+}
+
+/** The thinking-effort dropdown: a caption naming the current level, opening the page's five
+ *  choices with their titles and descriptions (ChatRender.effortTitle/effortDesc), the tick on
+ *  the one in use.  Picking one sends that level from the next step on and saves it, the way
+ *  selectEffort() on the page saves localStorage 'shadow_effort' (ui.rs:2444). */
+@Composable
+fun EffortPicker(model: ChatModel) {
+    val level by model.effort.collectAsState()
+    var open by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        TextButton(
+            onClick = { open = true },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(effortLabel(level), style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(6.dp))
+            Text("▾", style = MaterialTheme.typography.labelLarge)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (l in EFFORT_LEVELS) {
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(effortTitle(l), style = MaterialTheme.typography.titleSmall)
+                            Text(effortDesc(l), style = MaterialTheme.typography.bodySmall)
+                        }
+                    },
+                    trailingIcon = { if (l == level) Text("✓") },
+                    onClick = { model.setEffort(l); open = false }
+                )
+            }
         }
     }
 }

@@ -440,3 +440,37 @@ fun toolGroupText(header: String, steps: List<RenderItem.ToolStep>): String = bu
         s.result?.let { append("\n").append(it) }
     }
 }
+
+/** The five thinking levels the desktop page offers (ui.rs:1596-1649), in the page's own order. */
+val EFFORT_LEVELS = listOf("off", "low", "medium", "high", "xhigh")
+
+/** The caption for a level - the page shows the same words beside its own control (ui.rs:2430),
+ *  so phone and desktop read alike.  Anything the server does not know is treated as X-High
+ *  (lib.rs:1038), so an unknown level reads as X-High here too. */
+fun effortLabel(level: String): String = when (level) {
+    "off" -> "Thinking: Off"
+    "low" -> "Thinking: Low"
+    "medium" -> "Thinking: Medium"
+    "high" -> "Thinking: High"
+    else -> "Thinking: X-High"
+}
+
+/** The dropdown's item title for a level, the page's item-title text word for word. */
+fun effortTitle(level: String): String = when (level) {
+    "off" -> "Off (Direct)"
+    "low" -> "Low"
+    "medium" -> "Medium (Default)"
+    "high" -> "High"
+    else -> "X-High (Maximum)"
+}
+
+/** The dropdown's second line for a level, the page's item-desc text (ui.rs:1601, 1612, 1623,
+ *  1634, 1645) word for word, so the same choice says the same thing on both. */
+fun effortDesc(level: String): String = when (level) {
+    "off" -> "Skip reasoning; instant conclusion"
+    "low" -> "Brief & concise thoughts (~1k tokens)"
+    "medium" -> "Balanced thought process (~4k tokens)"
+    "high" -> "Deep, thorough analysis (~8k tokens)"
+    else -> "Exhaustive rigor, validates all assumptions"
+}
+
