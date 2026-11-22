@@ -35,17 +35,21 @@ class MainActivity : ComponentActivity() {
                 else -> isSystemInDarkTheme()
             }
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                val api = remember { Api("", "") }
-                var ready by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) {
-                    api.baseUrl = settings.url.first()
-                    api.token = settings.token.first()
-                    ready = api.baseUrl.isNotEmpty() && api.token.isNotEmpty()
-                }
-                if (!ready) {
-                    PairScreen(settings, api) { ready = true }
-                } else {
-                    MainScreen(api, settings) { ready = false }
+                // Android 15+ forces edge-to-edge and adjustResize no longer resizes the window:
+                // the keyboard has to be taken as an inset, or it covers the input row and nav bar.
+                Box(Modifier.fillMaxSize().imePadding()) {
+                    val api = remember { Api("", "") }
+                    var ready by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        api.baseUrl = settings.url.first()
+                        api.token = settings.token.first()
+                        ready = api.baseUrl.isNotEmpty() && api.token.isNotEmpty()
+                    }
+                    if (!ready) {
+                        PairScreen(settings, api) { ready = true }
+                    } else {
+                        MainScreen(api, settings) { ready = false }
+                    }
                 }
             }
         }

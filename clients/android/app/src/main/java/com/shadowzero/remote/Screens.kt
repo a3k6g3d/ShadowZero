@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -22,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(model: ChatModel, mod: Modifier) {
     val scope = rememberCoroutineScope()
@@ -31,10 +33,17 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
     var input by remember { mutableStateOf(TextFieldValue("")) }
+    val listState = rememberLazyListState()
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(msgs.size, stream, cards.size, err, imeVisible) {
+        val last = msgs.size + (if (stream.isNotEmpty()) 1 else 0) + cards.size + (if (err != null) 1 else 0) - 1
+        if (last >= 0) listState.scrollToItem(last, 1_000_000)
+    }
 
     Column(mod) {
         LazyColumn(
-            Modifier
+            state = listState,
+            modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp),
@@ -294,13 +303,25 @@ fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modi
             val pdesc = po["description"]?.jsonPrimitive?.contentOrNull ?: ""
             val chats = sessions.filter {
                 it.jsonObject["project_id"]?.jsonPrimitive?.contentOrNull == pid
+            }.sortedByDescending { it.jsonObject["ts"]?.jsonPrimitive?.longOrNull ?: 0L }
+            fun openChat(c: JsonObject) {
+                val cid = c["id"]?.jsonPrimitive?.contentOrNull ?: return
+                val title = c["title"]?.jsonPrimitive?.contentOrNull ?: "(no title)"
+                scope.launch { model.openSession(cid, title, pid); onOpenChat() }
             }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(10.dp), Arrangement.spacedBy(6.dp)) {
                     Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            Modifier.weight(1f).clickable { chats.firstOrNull()?.let { openChat(it.jsonObject) } }
+                        ) {
                             Text(pname, style = MaterialTheme.typography.titleMedium)
                             if (pdesc.isNotEmpty()) Text(pdesc, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (chats.isNotEmpty()) Text(
+                                "Tap to open the latest of ${chats.size} chats",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         IconButton(onClick = {
                             scope.launch {
