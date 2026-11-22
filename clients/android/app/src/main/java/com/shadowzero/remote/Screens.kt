@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,8 +36,13 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
-    LaunchedEffect(msgs.size, stream, cards.size, err, imeVisible) {
-        val last = msgs.size + (if (stream.isNotEmpty()) 1 else 0) + cards.size + (if (err != null) 1 else 0) - 1
+    // what is shown: unwrapped tool results, prose plus a line per call (ChatRender, like the desktop page)
+    val rendered = remember(msgs) { msgs.flatMap { renderMessage(it) } }
+    val prose = stripToolCalls(stream)
+    val calling = streamingCallName(stream)
+    val live = stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())
+    LaunchedEffect(rendered.size, stream, cards.size, err, imeVisible) {
+        val last = rendered.size + (if (live) 1 else 0) + cards.size + (if (err != null) 1 else 0) - 1
         if (last >= 0) listState.scrollToItem(last, 1_000_000)
     }
 
@@ -49,18 +55,24 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 .padding(horizontal = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(msgs) { m ->
-                if (m.role == "assistant" || m.role == "user") {
-                    Bubble(if (m.role == "user") "You" else "Shadow", m.content,
-                        bg = if (m.role == "user") MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant)
-                } else if (m.role == "tool") {
-                    Text(m.content, fontSize = androidx.compose.ui.unit.TextUnit.Unspecified,
-                        modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            items(rendered.size) { i ->
+                when (val it = rendered[i]) {
+                    is RenderItem.Text -> Bubble(
+                        it.who, it.text,
+                        bg = if (it.who == "You") MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+                    is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
+                    is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
                 }
             }
-            if (stream.isNotEmpty()) {
-                item { Bubble("Shadow", stream, bg = MaterialTheme.colorScheme.secondaryContainer) }
+            if (live) {
+                item {
+                    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
+                        if (prose.isNotBlank()) Bubble("Shadow", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
+                        if (calling.isNotEmpty()) ToolCallLine(calling, "the call is still being written")
+                    }
+                }
             }
             cards.forEach { c ->
                 item {
@@ -116,6 +128,60 @@ fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color) {
     ) {
         Text(who, style = MaterialTheme.typography.labelSmall)
         Text(text)
+    }
+}
+
+/** One tool call the model made: a line saying so with the arguments kept short, like the page's call block. */
+@Composable
+fun ToolCallLine(name: String, args: String) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            Icons.Default.Build, contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(16.dp)
+        )
+        Column(Modifier.weight(1f)) {
+            Text("Calling $name", style = MaterialTheme.typography.titleSmall)
+            if (args.isNotBlank()) Text(args, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+/** The result of a call, without its wrapper: a quiet card, tap to read the whole output. */
+@Composable
+fun ToolResultCard(text: String, error: Boolean) {
+    var open by remember(text) { mutableStateOf(false) }
+    val shown = if (open) text else text.lineSequence().firstOrNull()?.take(90)
+        ?: text.take(90)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(
+                if (error) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                RoundedCornerShape(10.dp)
+            )
+            .clickable { open = !open }
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        Text(
+            (if (error) "tool failed" else "tool result") + if (open) "" else "  (tap to open)",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            shown,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

@@ -1,0 +1,189 @@
+package com.shadowzero.remote
+
+/**
+ * How a message is drawn.  The desktop page does the same thing (ui.rs: unwrapToolResponse,
+ * findToolCallSpans/parseToolCallsFromText, stripToolCalls): a tool message is a result card
+ * without its wire wrapper, an assistant turn that called tools shows its prose plus a line per
+ * call, and a prose mention of `tool_call` inside a normal reply is never mistaken for a call.
+ *
+ * The tags are plain on the wire (checked against the bytes of a saved session, of ui.rs's own
+ * parser and of this app's TOOL_CLOSE), so plain is what is accepted here.
+ */
+sealed class RenderItem {
+    data class Text(val who: String, val text: String) : RenderItem()
+    data class ToolCall(val name: String, val args: String) : RenderItem()
+    data class ToolResult(val text: String, val error: Boolean) : RenderItem()
+}
+
+private const val OPEN_RESP = "tool_response>"
+private const val OPEN_RESP_BARE = "tool_response\n"
+private const val CLOSE_RESP = "</tool_response>"
+
+/** The inside of a tool message, as the page shows it: without the wrapper and the "(output #12)" lead. */
+fun unwrapToolResponse(raw: String): String {
+    var t = raw.trim()
+    t = when {
+        t.startsWith("<$OPEN_RESP") -> t.substring(1 + OPEN_RESP.length)
+        t.startsWith(OPEN_RESP_BARE) -> t.substring(OPEN_RESP_BARE.length)
+        else -> t
+    }
+    if (t.endsWith(CLOSE_RESP)) t = t.substring(0, t.length - CLOSE_RESP.length)
+    return t.trim().replace(Regex("""^\(output #\d+\)\s*"""), "").trim()
+}
+
+fun toolResultIsError(body: String): Boolean =
+    body.startsWith("error:") || body.contains("user denied this tool")
+
+private const val OPEN_CALL = "tool_call>"
+private const val CLOSE_CALL = "</tool_call>"
+private const val FN_OPEN = "<function="
+private const val FN_CLOSE = "</function>"
+private const val P_OPEN = "<parameter="
+private const val P_CLOSE = "</parameter>"
+
+private fun skipWs(s: String, from: Int): Int {
+    var i = from
+    while (i < s.length && s[i].isWhitespace()) i++
+    return i
+}
+
+/** Where `<tool_call>` occurs (with its bracket), and how long that tag is, or (-1, 0). */
+private fun findOpenCall(s: String, from: Int): Pair<Int, Int> {
+    val at = s.indexOf(OPEN_CALL, from)
+    return if (at == -1) -1 to 0 else (at - 1) to (OPEN_CALL.length + 1)
+}
+
+private fun findCloseCall(s: String, from: Int): Pair<Int, Int> {
+    val at = s.indexOf(CLOSE_CALL, from)
+    return if (at == -1) -1 to 0 else at to CLOSE_CALL.length
+}
+
+class ParsedCall(val name: String, val params: List<Pair<String, String>>, val start: Int, val end: Int)
+
+/** Genuine `<tool_call><function=name>…</function></tool_call>` spans (the page's findToolCallSpans):
+ *  a tag with nothing but whitespace, or prose, after it is not a call, so a reply that *talks
+ *  about* the tag keeps its text.  A body whose last parameter is not closed is the model still
+ *  writing the call (the page takes such a span as a fallback too). */
+fun findToolCallSpans(text: String): List<ParsedCall> {
+    val s = text
+    val out = ArrayList<ParsedCall>()
+    var pos = 0
+    while (pos < s.length) {
+        val (openIdx, openLen) = findOpenCall(s, pos)
+        if (openIdx == -1) break
+        val i = skipWs(s, openIdx + openLen)
+        if (!s.startsWith(FN_OPEN, i)) { pos = openIdx + openLen; continue }
+        val nameStart = i + FN_OPEN.length
+        val gt = s.indexOf('>', nameStart)
+        if (gt == -1) break
+        val fn = s.substring(nameStart, gt).trim()
+        if (fn.isEmpty() || fn.contains('<') || fn.any { it.isWhitespace() }) { pos = openIdx + openLen; continue }
+        val bodyStart = gt + 1
+        var search = bodyStart
+        var matched: ParsedCall? = null
+        var fallback: ParsedCall? = null
+        while (search < s.length) {
+            val ef = s.indexOf(FN_CLOSE, search)
+            if (ef == -1) break
+            val j = skipWs(s, ef + FN_CLOSE.length)
+            val (cj, closeLen) = findCloseCall(s, j)
+            if (cj != -1 && cj == j) {
+                val endIdx = cj + closeLen
+                val before = s.substring(bodyStart, ef).trimEnd()
+                val hit = ParsedCall(fn, parseParams(s.substring(bodyStart, ef)), openIdx, endIdx)
+                if (before.isEmpty() || before.endsWith(P_CLOSE)) { matched = hit; break }
+                if (fallback == null) fallback = hit
+            }
+            search = ef + FN_CLOSE.length
+        }
+        val hit = matched ?: fallback ?: break
+        out.add(hit)
+        pos = hit.end
+    }
+    return out
+}
+
+private fun parseParams(body: String): List<Pair<String, String>> {
+    val args = ArrayList<Pair<String, String>>()
+    var pos = 0
+    while (pos < body.length) {
+        val po = body.indexOf(P_OPEN, pos)
+        if (po == -1) break
+        val gt = body.indexOf('>', po + P_OPEN.length)
+        if (gt == -1) break
+        val key = body.substring(po + P_OPEN.length, gt).trim()
+        val vStart = gt + 1
+        var search = vStart
+        var pe = -1
+        while (search < body.length) {
+            val idx = body.indexOf(P_CLOSE, search)
+            if (idx == -1) break
+            val after = body.substring(idx + P_CLOSE.length).trimStart()
+            if (after.isEmpty() || after.startsWith(P_OPEN)) { pe = idx; break }
+            search = idx + P_CLOSE.length
+        }
+        if (pe == -1) pe = body.indexOf(P_CLOSE, vStart)
+        if (pe == -1) break
+        args.add(key to body.substring(vStart, pe).trim())
+        pos = pe + P_CLOSE.length
+    }
+    return args
+}
+
+/** The call's arguments as one short line (`path="Screens.kt", start=240`) for the card. */
+fun argsSummary(params: List<Pair<String, String>>): String =
+    params.joinToString(", ") { (k, v) ->
+        val one = v.replace(Regex("\\s+"), " ").trim()
+        val shown = if (one.length > 60) one.substring(0, 60) + "…" else one
+        "$k=\"$shown\""
+    }
+
+/** Prose with the genuine call blocks removed, plus an unclosed call still being streamed (the page's stripToolCalls). */
+fun stripToolCalls(text: String): String {
+    if (text.isEmpty()) return ""
+    val spans = findToolCallSpans(text)
+    val sb = StringBuilder()
+    var cursor = 0
+    for (sp in spans) { sb.append(text, cursor, sp.start); cursor = sp.end }
+    var tail = text.substring(cursor)
+    val (open, len) = findOpenCall(tail, 0)
+    if (open != -1) {
+        val after = skipWs(tail, open + len)
+        if (tail.startsWith(FN_OPEN, after) || tail.substring(open + len).isBlank())
+            tail = tail.substring(0, open)
+    }
+    return (sb.toString() + tail).trim()
+}
+
+/** The tool being called right now, while its call block is still incomplete (the page's
+ *  hasPendingToolCall + pendingToolCallName together): the text after the last complete call
+ *  opens another one.  "" when nothing is being called. */
+fun streamingCallName(text: String): String {
+    val spans = findToolCallSpans(text)
+    val tail = if (spans.isNotEmpty()) text.substring(spans.last().end) else text
+    val (open, len) = findOpenCall(tail, 0)
+    if (open == -1) return ""
+    val i = skipWs(tail, open + len)
+    if (!tail.startsWith(FN_OPEN, i)) return ""
+    val m = Regex("""<function=([^>\s]+)""").find(tail.substring(i)) ?: return ""
+    return m.groupValues[1].trim()
+}
+
+/** A message as it should be drawn, in order. */
+fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
+    "tool" -> {
+        val body = unwrapToolResponse(m.content)
+        if (body.isBlank()) emptyList() else listOf(RenderItem.ToolResult(body, toolResultIsError(body)))
+    }
+    "assistant" -> {
+        val calls = findToolCallSpans(m.content)
+        val prose = stripToolCalls(m.content)
+        val out = ArrayList<RenderItem>()
+        if (prose.isNotBlank()) out.add(RenderItem.Text("Shadow", prose))
+        calls.forEach { out.add(RenderItem.ToolCall(it.name, argsSummary(it.params))) }
+        if (out.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
+        out
+    }
+    "user" -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text("You", m.content))
+    else -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text(m.role, m.content))
+}

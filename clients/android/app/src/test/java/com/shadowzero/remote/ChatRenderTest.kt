@@ -1,0 +1,105 @@
+package com.shadowzero.remote
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The same shapes the desktop page's parser is tested for (tools/test_ui_logic.js): a tool
+ * message without its wrapper, a genuine call block, and prose that only talks about the tags.
+ * The samples are the real ones: a tool message as the server stores it, and a call block as the
+ * model writes it.
+ */
+class ChatRenderTest {
+
+    private val storedTool = "<tool_response>\nerror: no output #39 in this session's log " +
+        "(it holds the outputs since the server started)\n</tool_response>"
+
+    private val appTool = "tool_response\n" + "1| package com.shadowzero.remote\n" + "\n</tool_response>"
+
+    @Test
+    fun toolMessagesLoseTheirWrapper() {
+        assertEquals(
+            "error: no output #39 in this session's log (it holds the outputs since the server started)",
+            unwrapToolResponse(storedTool)
+        )
+        assertEquals("1| package com.shadowzero.remote", unwrapToolResponse(appTool))
+        // the "(output #12)" lead the page removes too
+        assertEquals("cargo test: 92 pass", unwrapToolResponse("<tool_response>\n(output #12) cargo test: 92 pass\n</tool_response>"))
+        // a tool message with nothing wrapped in it is not shown at all
+        assertTrue(renderMessage(Msg("tool", "<tool_response>\n\n</tool_response>")).isEmpty())
+    }
+
+    @Test
+    fun failedAndDeniedResultsAreMarked() {
+        val err = renderMessage(Msg("tool", storedTool))[0] as RenderItem.ToolResult
+        assertTrue(err.error)
+        val denied = renderMessage(
+            Msg("tool", "tool_response\nuser denied this tool; it did not run.\n</tool_response>")
+        )[0] as RenderItem.ToolResult
+        assertTrue(denied.error)
+        val ok = renderMessage(Msg("tool", appTool))[0] as RenderItem.ToolResult
+        assertFalse(ok.error)
+    }
+
+    private val realCall = "Let me read that.\n" +
+        "<tool_call>\n<function=read_file>\n<parameter=path>clients/android/Screens.kt</parameter>\n" +
+        "<parameter=start>240</parameter>\n</function>\n</tool_call>\n" +
+        "and then I checked the rest."
+
+    @Test
+    fun aRealCallBlockBecomesACallLineAndItsProseStays() {
+        val items = renderMessage(Msg("assistant", realCall))
+        assertEquals(2, items.size)
+        val prose = items[0] as RenderItem.Text
+        assertEquals("Shadow", prose.who)
+        // the prose keeps the blank line where the call block was, exactly as the page's stripToolCalls leaves it
+        assertEquals("Let me read that.\n\nand then I checked the rest.", prose.text)
+        val call = items[1] as RenderItem.ToolCall
+        assertEquals("read_file", call.name)
+        assertEquals("path=\"clients/android/Screens.kt\", start=\"240\"", call.args)
+    }
+
+    @Test
+    fun severalCallsInOneTurnAreShownInOrder() {
+        val two = realCall + "\n<tool_call>\n<function=cmd>\n<parameter=command>git status</parameter>\n</function>\n</tool_call>"
+        val items = renderMessage(Msg("assistant", two))
+        assertEquals(3, items.size)
+        assertEquals("cmd", (items[2] as RenderItem.ToolCall).name)
+        assertEquals("command=\"git status\"", (items[2] as RenderItem.ToolCall).args)
+    }
+
+    @Test
+    fun proseThatTalksAboutTheTagsKeepsItsText() {
+        val said = "Emit the <tool_call> tag again using <function=name>, or call finish."
+        assertEquals(said, stripToolCalls(said))
+        assertTrue(findToolCallSpans(said).isEmpty())
+        assertEquals(listOf<RenderItem>(RenderItem.Text("Shadow", said)), renderMessage(Msg("assistant", said)))
+        // a call block that ends without its parameters closed is the model still writing it,
+        // and the name it has reached is what the live bubble shows
+        val half = "Now: <tool_call>\n<function=cmd>\n<parameter=command>Run the unit tests"
+        assertEquals("cmd", streamingCallName(half))
+        assertEquals("Now:", stripToolCalls(half))
+        // a tag with nothing after it (a turn that stopped mid-call) is dropped from the text
+        assertEquals("I will do it now.", stripToolCalls("I will do it now.\n<tool_call>"))
+        assertEquals("", streamingCallName("I will do it now.\n<tool_call>"))
+        // nothing is being called in an ordinary reply
+        assertEquals("", streamingCallName("An ordinary reply that mentions <tool_call>."))
+    }
+
+    @Test
+    fun longArgumentsAreKeptShort() {
+        val long = "<tool_call>\n<function=write_file>\n<parameter=content>" + "x".repeat(300) +
+            "</parameter>\n</function>\n</tool_call>"
+        val call = renderMessage(Msg("assistant", long))[0] as RenderItem.ToolCall
+        assertEquals("write_file", call.name)
+        assertTrue(call.args, call.args.length < 100 && call.args.endsWith("…\""))
+    }
+
+    @Test
+    fun otherRolesArePlainBubbles() {
+        assertEquals(listOf<RenderItem>(RenderItem.Text("You", "hi")), renderMessage(Msg("user", "hi")))
+        assertTrue(renderMessage(Msg("user", "  ")).isEmpty())
+    }
+}
