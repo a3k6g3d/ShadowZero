@@ -39,6 +39,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val cards by model.cards.collectAsState()
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
+    val awaiting by model.awaiting.collectAsState()
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
@@ -91,9 +92,29 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                             if (c.output.isNotEmpty()) {
                                 Text(c.output, fontFamily = FontFamily.Monospace)
                             }
-                            if (c.state == "waiting") {
+                            if (c.state == "waiting" || c.state == "approved" || c.state == "denied") {
                                 Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { model.approve(c); model.send("") }) { Text("Approve & continue") }
+                                    Button(
+                                        onClick = { model.approve(c) },
+                                        enabled = !busy,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (c.state == "approved")
+                                                MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surfaceVariant,
+                                            contentColor = if (c.state == "approved")
+                                                MaterialTheme.colorScheme.onPrimary
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    ) { Text("Approve") }
+                                    OutlinedButton(
+                                        onClick = { model.deny(c) },
+                                        enabled = !busy,
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (c.state == "denied")
+                                                MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    ) { Text("Deny") }
                                 }
                             }
                         }
@@ -101,6 +122,30 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 }
             }
             err?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+        }
+        if (awaiting) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Shadow wants to run ${cards.count { it.state == "waiting" }} tool(s)",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = { model.approveAll() },
+                    enabled = !busy && cards.any { it.state == "waiting" }
+                ) { Text("Approve all") }
+                Button(
+                    onClick = { model.runTools() },
+                    enabled = !busy && model.canRunTools()
+                ) { Text("Run tools") }
+            }
         }
         Row(
             Modifier

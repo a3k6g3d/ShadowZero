@@ -47,11 +47,14 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
         startRun()
     }
 
-    /** Run the tool cards the user approved/denied, then let the model continue. */
+    /** Run the tool cards the user approved or denied, then let the model continue.  Every card
+     *  the model asked for must get a tool message back (the reply's tool_calls need their
+     *  answers), so this runs the whole pending set: exec denies the ones the user denied and
+     *  executes the rest (the auto-approved and the ones the user approved). */
     fun runTools() {
         if (_busy.value) return
-        val waiting = pending.filter { it.state == "waiting" }
-        if (waiting.isEmpty()) return
+        val all = pending
+        if (all.isEmpty()) return
         _error.value = null
         _awaiting.value = false
         _busy.value = true
@@ -59,7 +62,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
         runJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 _msgs.value = _msgs.value + Msg("assistant", lastRaw, sig(pending))
-                val outs = waiting.map { exec(it) }
+                val outs = all.map { exec(it) }
                 _msgs.value = _msgs.value + outs
                 loop()
                 persist()
@@ -72,6 +75,12 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             }
         }
     }
+
+    /** True when every tool the model asked for has been decided (approved, denied, auto or
+     *  already approved) - the Run button is enabled only then, so the user cannot run a set
+     *  they have not finished with. */
+    fun canRunTools(): Boolean = pending.isNotEmpty() &&
+        pending.all { it.state != "waiting" || approved.contains(it.name) || it.name in AUTO_TOOLS }
 
     fun approve(card: ToolCard) {
         approved.add(card.name)
