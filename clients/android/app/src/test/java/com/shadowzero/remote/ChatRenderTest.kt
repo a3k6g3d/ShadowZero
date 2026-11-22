@@ -226,4 +226,58 @@ class ChatRenderTest {
         assertEquals(null, grp.steps[1].result)
         assertTrue(grp.header.endsWith("…"))
     }
+
+    // A tool_call the model mis-emitted: parameters but no <function= name.  The page nudges the
+    // model to re-emit it; the phone draws it as a call with an unknown name and strips the markup.
+    private val misEmitted = "Let me run it\n\n<tool_call>\n<parameter=cmd>\ndir\n</parameter>\n</tool_call>"
+
+    @Test
+    fun aCallWithoutAFunctionIsFoundAsUnknownWithItsParameters() {
+        val spans = findUnknownCallSpans(misEmitted)
+        assertEquals(1, spans.size)
+        assertEquals("", spans[0].name)
+        assertEquals(listOf("cmd" to "dir"), spans[0].params)
+    }
+
+    @Test
+    fun aMisEmittedCallIsStrippedFromTheProse() {
+        assertEquals("Let me run it", stripToolCalls(misEmitted))
+    }
+
+    @Test
+    fun aMisEmittedCallRendersAsAnUnknownToolCallNotRawMarkup() {
+        val items = renderMessage(Msg("assistant", misEmitted))
+        assertEquals(2, items.size)
+        assertEquals("Let me run it", (items[0] as RenderItem.Text).text)
+        val call = items[1] as RenderItem.ToolCall
+        assertEquals("unknown tool", call.name)
+        assertTrue(call.args.contains("cmd") && call.args.contains("dir"))
+        // the raw tag must never reach the bubble
+        assertTrue(items.none { it is RenderItem.Text && it.text.contains("tool_call") })
+    }
+
+    @Test
+    fun aProseMentionOfTheTagIsNotTreatedAsACall() {
+        val said = "I will use the <tool_call> tag and <parameter=x> stays as text"
+        assertTrue(findUnknownCallSpans(said).isEmpty())
+        assertEquals(said, stripToolCalls(said))
+    }
+
+    @Test
+    fun anUnclosedMisEmittedCallIsDroppedWhileStreaming() {
+        val streaming = "Running now\n<tool_call>\n<parameter=cmd>\ndir\n</parameter>"
+        assertEquals("Running now", stripToolCalls(streaming))
+    }
+
+    @Test
+    fun anUnknownCallGroupsLikeAnyOtherStep() {
+        val items = listOf<RenderItem>(
+            RenderItem.ToolCall("unknown tool", "cmd=\"dir\""),
+            RenderItem.ToolResult("a file", false)
+        )
+        val grp = groupToolSteps(items)[0] as RenderItem.ToolGroup
+        assertEquals(1, grp.steps.size)
+        assertEquals("unknown tool", grp.steps[0].name)
+        assertEquals("Used 1 tool", grp.header)
+    }
 }

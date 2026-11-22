@@ -110,6 +110,35 @@ fun findToolCallSpans(text: String): List<ParsedCall> {
     return out
 }
 
+/** A mis-emitted call: a tool_call block that has parameters but no genuine function tag that
+ *  page's parser accepts (the model wrote `<parameter=cmd>` straight after the open tag, leaving
+ *  the tool unnamed).  The page nudges the model to re-emit such a block; the phone cannot nudge
+ *  a finished reply, so it draws it as a call with an unknown name and strips the raw markup.
+ *  A block whose body has no `<parameter=` and no `<function=` is prose talking about the tag, so
+ *  it is left alone (the same guard the genuine parser uses). */
+fun findUnknownCallSpans(text: String): List<ParsedCall> {
+    val genuine = findToolCallSpans(text)
+    val s = text
+    val out = ArrayList<ParsedCall>()
+    var pos = 0
+    while (pos < s.length) {
+        val (openIdx, openLen) = findOpenCall(s, pos)
+        if (openIdx == -1) break
+        if (genuine.any { it.start == openIdx }) { pos = (genuine.first { it.start == openIdx }).end; continue }
+        val (closeIdx, closeLen) = findCloseCall(s, openIdx + openLen)
+        if (closeIdx == -1) break
+        val body = s.substring(openIdx + openLen, closeIdx)
+        // only a block that actually looks like a call (has parameters) is a mis-emitted call;
+        // a bare or prose block is left in the bubble like the page leaves a mention of the tag
+        if (body.contains(P_OPEN)) {
+            val params = parseParams(body)
+            out.add(ParsedCall("", params, openIdx, closeIdx + closeLen))
+            pos = closeIdx + closeLen
+        } else pos = openIdx + openLen
+    }
+    return out
+}
+
 private fun parseParams(body: String): List<Pair<String, String>> {
     val args = ArrayList<Pair<String, String>>()
     var pos = 0
@@ -148,7 +177,7 @@ fun argsSummary(params: List<Pair<String, String>>): String =
 /** Prose with the genuine call blocks removed, plus an unclosed call still being streamed (the page's stripToolCalls). */
 fun stripToolCalls(text: String): String {
     if (text.isEmpty()) return ""
-    val spans = findToolCallSpans(text)
+    val spans = (findToolCallSpans(text) + findUnknownCallSpans(text)).sortedBy { it.start }
     val sb = StringBuilder()
     var cursor = 0
     for (sp in spans) { sb.append(text, cursor, sp.start); cursor = sp.end }
@@ -156,7 +185,11 @@ fun stripToolCalls(text: String): String {
     val (open, len) = findOpenCall(tail, 0)
     if (open != -1) {
         val after = skipWs(tail, open + len)
-        if (tail.startsWith(FN_OPEN, after) || tail.substring(open + len).isBlank())
+        // an unclosed call still being written: a genuine one (a function tag right after the
+        // open), a mis-emitted one (a parameter tag right after the open, no function), or one
+        // whose tag has only just opened - all are dropped.  A mention of the tag in prose
+        // ("the <tool_call> tag") is left in, the same guard the genuine parser uses.
+        if (tail.startsWith(FN_OPEN, after) || tail.startsWith(P_OPEN, after) || tail.substring(open + len).isBlank())
             tail = tail.substring(0, open)
     }
     return (sb.toString() + tail).trim()
@@ -183,11 +216,13 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
         if (body.isBlank()) emptyList() else listOf(RenderItem.ToolResult(body, toolResultIsError(body)))
     }
     "assistant" -> {
-        val calls = findToolCallSpans(m.content)
+        // genuine calls plus any the model mis-emitted (a <tool_call> with parameters but no
+        // <function=): both are drawn as a call line, so raw markup never reaches the bubble
+        val calls = (findToolCallSpans(m.content) + findUnknownCallSpans(m.content)).sortedBy { it.start }
         val prose = stripToolCalls(m.content)
         val out = ArrayList<RenderItem>()
         if (prose.isNotBlank()) out.add(RenderItem.Text("Shadow", prose))
-        calls.forEach { out.add(RenderItem.ToolCall(it.name, argsSummary(it.params))) }
+        calls.forEach { out.add(RenderItem.ToolCall(if (it.name.isEmpty()) "unknown tool" else it.name, argsSummary(it.params))) }
         if (out.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
         out
     }
