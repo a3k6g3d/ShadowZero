@@ -156,4 +156,74 @@ class ChatRenderTest {
         val blocks = parseMarkdown("```kotlin\nval x = 1\n```")
         assertEquals(MdBlock.Code("val x = 1"), blocks[0])
     }
+
+    @Test
+    fun aRunOfStepsFoldsIntoOneGroup() {
+        val items = listOf(
+            RenderItem.Text("Shadow", "hi"),
+            RenderItem.ToolCall("cmd", "command=\"git status\""),
+            RenderItem.ToolResult("clean", false),
+            RenderItem.ToolCall("read_file", "path=\"a\""),
+            RenderItem.ToolResult("1| x", false)
+        )
+        val g = groupToolSteps(items)
+        assertEquals(2, g.size) // the prose stays, the four steps become one block
+        val grp = g[1] as RenderItem.ToolGroup
+        assertEquals("Ran 1 command, read 1 file", grp.header)
+        assertEquals(2, grp.steps.size)
+        assertEquals("cmd", grp.steps[0].name); assertEquals("clean", grp.steps[0].result)
+        assertEquals("read_file", grp.steps[1].name); assertEquals("1| x", grp.steps[1].result)
+    }
+
+    @Test
+    fun aLoneStepIsNotFolded() {
+        val lone = listOf<RenderItem>(RenderItem.ToolCall("cmd", "x"))
+        assertEquals(lone, groupToolSteps(lone))
+        val loneResult = listOf<RenderItem>(RenderItem.ToolResult("out", false))
+        assertEquals(loneResult, groupToolSteps(loneResult))
+    }
+
+    @Test
+    fun proseSplitsTwoRunsIntoTwoGroups() {
+        val items = listOf(
+            RenderItem.ToolCall("cmd", "a"), RenderItem.ToolResult("ok", false),
+            RenderItem.Text("Shadow", "mid"),
+            RenderItem.ToolCall("cmd", "b"), RenderItem.ToolResult("ok", false)
+        )
+        val g = groupToolSteps(items)
+        assertEquals(3, g.size)
+        assertTrue(g[0] is RenderItem.ToolGroup)
+        assertTrue(g[1] is RenderItem.Text)
+        assertTrue(g[2] is RenderItem.ToolGroup)
+    }
+
+    @Test
+    fun groupHeaderCountsFailuresAndRunning() {
+        val failed = listOf(
+            RenderItem.ToolStep("cmd", "a", "ok", false),
+            RenderItem.ToolStep("cmd", "b", "err", true)
+        )
+        assertEquals("Ran 2 commands · 1 failed", toolGroupText(failed, 1, false))
+        val running = listOf(RenderItem.ToolStep("read_file", "p", null, false))
+        assertEquals("Read 1 file…", toolGroupText(running, 0, true))
+        val web = listOf(RenderItem.ToolStep("web_search", "q", "r", false))
+        assertEquals("Searched the web", toolGroupText(web, 0, false))
+        val two = listOf(
+            RenderItem.ToolStep("web_search", "q", "r", false),
+            RenderItem.ToolStep("web_search", "q", "r", false)
+        )
+        assertEquals("Searched the web 2 times", toolGroupText(two, 0, false))
+    }
+
+    @Test
+    fun aCallWithoutItsResultIsAStepStillRunning() {
+        val items = listOf<RenderItem>(
+            RenderItem.ToolCall("cmd", "a"),
+            RenderItem.ToolCall("cmd", "b") // a second call, no result yet
+        )
+        val grp = groupToolSteps(items)[0] as RenderItem.ToolGroup
+        assertEquals(2, grp.steps.size)
+        assertEquals(null, grp.steps[1].result)
+        assertTrue(grp.header.endsWith("…"))
+    }
 }

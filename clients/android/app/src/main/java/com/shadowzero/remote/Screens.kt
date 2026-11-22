@@ -42,8 +42,9 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
-    // what is shown: unwrapped tool results, prose plus a line per call (ChatRender, like the desktop page)
-    val rendered = remember(msgs) { msgs.flatMap { renderMessage(it) } }
+    // what is shown: unwrapped tool results, prose plus a line per call, a run of consecutive
+    // steps folded into one group (ChatRender, like the desktop page)
+    val rendered = remember(msgs) { groupToolSteps(msgs.flatMap { renderMessage(it) }) }
     val prose = stripToolCalls(stream)
     val calling = streamingCallName(stream)
     val live = stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())
@@ -70,6 +71,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                     )
                     is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
                     is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
+                    is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
                 }
             }
             if (live) {
@@ -237,6 +239,55 @@ fun ToolResultCard(text: String, error: Boolean) {
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+}
+
+/** A run of tool steps folded into one block: a header line ("Ran 2 commands, read 3 files")
+ *  that taps open to show each call and its result, the way the page groups a tool loop. */
+@Composable
+fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int) {
+    var open by remember(header) { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(
+                if (failed > 0) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                RoundedCornerShape(10.dp)
+            )
+            .clickable { open = !open }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(
+                Icons.Default.Build, contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                header + if (open) "" else "  (tap to open)",
+                style = MaterialTheme.typography.titleSmall,
+                color = if (failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (open) for (s in steps) Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(2.dp)) {
+            Text(
+                (if (s.name.isEmpty()) "tool result" else "Called ${s.name}") +
+                    if (s.result == null) " (running)" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (s.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+            )
+            if (s.args.isNotBlank()) Text(s.args, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            s.result?.let {
+                Text(
+                    it.lineSequence().firstOrNull()?.take(160) ?: it.take(160),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }
 

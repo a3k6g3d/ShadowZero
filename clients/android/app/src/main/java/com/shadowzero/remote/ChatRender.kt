@@ -13,6 +13,13 @@ sealed class RenderItem {
     data class Text(val who: String, val text: String) : RenderItem()
     data class ToolCall(val name: String, val args: String) : RenderItem()
     data class ToolResult(val text: String, val error: Boolean) : RenderItem()
+
+    /** One call with the result that followed it (null while the call is still running). */
+    data class ToolStep(val name: String, val args: String, val result: String?, val error: Boolean)
+
+    /** Several calls and their results together, the way the page folds a run of steps into one
+     *  expandable group ("Ran 2 commands, read 3 files", ui.rs:2798). */
+    data class ToolGroup(val steps: List<ToolStep>, val header: String, val failed: Int) : RenderItem()
 }
 
 private const val OPEN_RESP = "tool_response>"
@@ -188,7 +195,85 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
     else -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text(m.role, m.content))
 }
 
-/* ---------- Markdown: the page's subset (ui.rs:2531) - fenced code, inline code, bold,
+/** A run of adjacent calls and their results folds into one group, the way the page shows a tool
+ *  loop as a single expandable "Ran 2 commands, read 3 files" block (ui.rs:2798).  A lone call or
+ *  result is left as it was, so a single step is still drawn on its own.  A call whose result has
+ *  not arrived yet is a step still running (its result is null). */
+fun groupToolSteps(items: List<RenderItem>): List<RenderItem> {
+    val out = ArrayList<RenderItem>()
+    var i = 0
+    while (i < items.size) {
+        val it = items[i]
+        if (it is RenderItem.ToolCall || it is RenderItem.ToolResult) {
+            val run = ArrayList<RenderItem>()
+            while (i < items.size && (items[i] is RenderItem.ToolCall || items[i] is RenderItem.ToolResult)) {
+                run.add(items[i]); i++
+            }
+            if (run.size < 2) { out.addAll(run); continue }
+            val steps = ArrayList<RenderItem.ToolStep>()
+            var call: RenderItem.ToolCall? = null
+            for (r in run) {
+                if (r is RenderItem.ToolCall) {
+                    call?.let { steps.add(RenderItem.ToolStep(it.name, it.args, null, false)) }
+                    call = r
+                } else if (r is RenderItem.ToolResult) {
+                    val c = call
+                    if (c != null) { steps.add(RenderItem.ToolStep(c.name, c.args, r.text, r.error)); call = null }
+                    else steps.add(RenderItem.ToolStep("", "", r.text, r.error))
+                }
+            }
+            call?.let { steps.add(RenderItem.ToolStep(it.name, it.args, null, false)) }
+            val failed = steps.count { it.error }
+            val running = steps.any { it.result == null }
+            out.add(RenderItem.ToolGroup(steps, toolGroupText(steps, failed, running), failed))
+        } else { out.add(it); i++ }
+    }
+    return out
+}
+
+private fun plural(c: Int, one: String, many: String) = "$c " + if (c == 1) one else many
+
+/** What kind of step a tool is, for the group's wording (the page groups by kind, ui.rs:2802). */
+private fun kindOf(name: String): String = when {
+    name == "cmd" -> "cmd"
+    name == "read_file" -> "read"
+    name == "edit_file" || name == "replace_lines" -> "edit"
+    name == "write_file" -> "write"
+    name == "glob" || name == "grep" || name == "search" -> "search"
+    name == "web_search" -> "web"
+    name == "web_fetch" -> "fetch"
+    name == "recall" -> "recall"
+    name == "notes" || name.startsWith("note_") -> "vault"
+    name.startsWith("memory_") -> "other"
+    else -> "other"
+}
+
+/** "Ran 2 commands, read 3 files" for a group of steps (the page's toolGroupText, ui.rs:2798):
+ *  one phrase per kind of tool used, then how many failed, then an ellipsis while still running. */
+fun toolGroupText(steps: List<RenderItem.ToolStep>, failed: Int, running: Boolean): String {
+    val counts = LinkedHashMap<String, Int>()
+    steps.forEach { val k = kindOf(it.name); counts[k] = (counts[k] ?: 0) + 1 }
+    var t = counts.entries.joinToString(", ") { (k, c) ->
+        when (k) {
+            "cmd" -> "ran " + plural(c, "command", "commands")
+            "read" -> "read " + plural(c, "file", "files")
+            "edit" -> "edited " + plural(c, "file", "files")
+            "write" -> "wrote " + plural(c, "file", "files")
+            "search" -> "searched " + plural(c, "time", "times")
+            "web" -> if (c == 1) "searched the web" else "searched the web $c times"
+            "fetch" -> "fetched " + plural(c, "page", "pages")
+            "recall" -> "recalled earlier output"
+            "vault" -> if (c == 1) "used the notes vault" else "used the notes vault $c times"
+            else -> "used " + plural(c, "tool", "tools")
+        }
+    }
+    t = t.replaceFirstChar { it.uppercase() }
+    if (failed > 0) t += " · $failed failed"
+    if (running) t += "…"
+    return t
+}
+
+/* ---------- Markdown
    italic, headings, bullet and numbered lists.  Everything is plain text plus styling flags,
    so the model's words can never inject markup, only formatting. ---------- */
 
