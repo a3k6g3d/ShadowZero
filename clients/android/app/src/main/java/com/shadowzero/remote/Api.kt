@@ -122,8 +122,13 @@ class Api(var baseUrl: String, var token: String) {
             put("arguments", JsonPrimitive(arguments))
         })).jsonObject
 
-    /** OpenAI-style agentic single step: streams SSE, returns content + tool calls + finish reason. */
-    suspend fun chatStep(messages: JsonArray, tools: JsonElement, onText: (String) -> Unit): ChatStep =
+    /** OpenAI-style agentic single step: streams SSE, returns content + reasoning + tool calls +
+     *  finish reason.  The engine sends the model's thinking on its own channel as
+     *  `reasoning_content` deltas (lib.rs:805), the way the page collects rawThinking (ui.rs:3635). */
+    suspend fun chatStep(
+        messages: JsonArray, tools: JsonElement,
+        onText: (String) -> Unit, onReasoning: (String) -> Unit = {}
+    ): ChatStep =
         withContext(Dispatchers.IO) {
             val payload = buildJsonObject {
                 put("messages", messages)
@@ -134,6 +139,7 @@ class Api(var baseUrl: String, var token: String) {
             OK.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw ApiException(resp.code, resp.body!!.string())
                 val content = StringBuilder()
+                val reasoning = StringBuilder()
                 val calls = mutableMapOf<Int, ArrayBuilder>()
                 var finish: String? = null
                 val reader = resp.body!!.source()
@@ -149,6 +155,10 @@ class Api(var baseUrl: String, var token: String) {
                         content.append(it)
                         onText(it)
                     }
+                    delta["reasoning_content"]?.jsonPrimitive?.contentOrNull?.let {
+                        reasoning.append(it)
+                        onReasoning(it)
+                    }
                     delta["tool_calls"]?.jsonArray?.forEach { tc ->
                         val t = tc.jsonObject
                         val idx = t["index"]?.jsonPrimitive?.int ?: 0
@@ -161,7 +171,8 @@ class Api(var baseUrl: String, var token: String) {
                     }
                     choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { finish = it }
                 }
-                ChatStep(content.toString(), calls.values.map { ToolCallOut(it.id, it.name, it.args) }, finish)
+                ChatStep(content.toString(), reasoning.toString(),
+                    calls.values.map { ToolCallOut(it.id, it.name, it.args) }, finish)
             }
         }
 
@@ -171,4 +182,4 @@ class Api(var baseUrl: String, var token: String) {
 class ApiException(val code: Int, override val message: String) : Exception(message)
 
 data class ToolCallOut(val id: String, val name: String, val arguments: String)
-data class ChatStep(val content: String, val toolCalls: List<ToolCallOut>, val finishReason: String?)
+data class ChatStep(val content: String, val reasoning: String, val toolCalls: List<ToolCallOut>, val finishReason: String?)

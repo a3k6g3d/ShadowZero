@@ -14,6 +14,11 @@ sealed class RenderItem {
     data class ToolCall(val name: String, val args: String) : RenderItem()
     data class ToolResult(val text: String, val error: Boolean) : RenderItem()
 
+    /** What the model thought before answering, as its own collapsible block (the page's think
+     *  block, ui.rs:3524): "Thought for 3.2s" once done, tap to read the reasoning.  For how long
+     *  the thinking ran (0 when it came from a saved session that did not store the time). */
+    data class Thinking(val text: String, val forSecs: Double) : RenderItem()
+
     /** One call with the result that followed it (null while the call is still running). */
     data class ToolStep(val name: String, val args: String, val result: String?, val error: Boolean)
 
@@ -231,9 +236,12 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
         val calls = (findToolCallSpans(m.content) + findUnknownCallSpans(m.content)).sortedBy { it.start }
         val prose = stripToolCalls(m.content)
         val out = ArrayList<RenderItem>()
+        // the model's thinking comes first as its own collapsible block, the way the page folds
+        // its think block above the answer (ui.rs:3524)
+        if (m.reasoning.isNotBlank()) out.add(RenderItem.Thinking(m.reasoning, m.thinkingFor))
         if (prose.isNotBlank()) out.add(RenderItem.Text("Shadow", prose))
         calls.forEach { out.add(RenderItem.ToolCall(if (it.name.isEmpty()) "unknown tool" else it.name, argsSummary(it.params))) }
-        if (out.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
+        if (prose.isBlank() && calls.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
         out
     }
     "user" -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text("You", m.content))

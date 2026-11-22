@@ -11,7 +11,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
-data class Msg(val role: String, val content: String, val tools: String = "")
+data class Msg(
+    val role: String, val content: String, val tools: String = "",
+    /** What the model thought before this turn (the server keeps it as reasoning_content,
+     *  lib.rs:1590); shown as a collapsible block, the way the page shows its think block. */
+    val reasoning: String = "",
+    /** How long the thinking took, in seconds (0 when it was read back from a saved session,
+     *  which does not store the time). */
+    val thinkingFor: Double = 0.0
+)
+
 data class ToolCard(val name: String, val args: String, var state: String = "waiting", var output: String = "")
 
 /** Drives one client-side tool loop against shadowzero-serve, the way the embedded UI does. */
@@ -21,6 +30,13 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     val msgs: StateFlow<List<Msg>> = _msgs
     private val _stream = MutableStateFlow("")
     val stream: StateFlow<String> = _stream
+    /** The model's live thinking for the step being generated now (the reasoning_content
+     *  deltas), and when it began - the live "Thinking..." card reads these, the way the page's
+     *  think block follows rawThinking (ui.rs:3635). */
+    private val _thinking = MutableStateFlow("")
+    val thinking: StateFlow<String> = _thinking
+    private val _thinkingStart = MutableStateFlow(0L)
+    val thinkingStart: StateFlow<Long> = _thinkingStart
     private val _cards = MutableStateFlow<List<ToolCard>>(emptyList())
     val cards: StateFlow<List<ToolCard>> = _cards
     private val _busy = MutableStateFlow(false)
@@ -37,6 +53,8 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     private var runJob: Job? = null
     private var pending: List<ToolCard> = emptyList()
     private var lastRaw = ""
+    private var lastReasoning = ""
+    private var lastThinkingFor = 0.0
     private var approved: MutableSet<String> = mutableSetOf()
 
     fun send(text: String) {
@@ -61,7 +79,9 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
         ChatRunService.start(app)
         runJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                _msgs.value = _msgs.value + Msg("assistant", lastRaw, sig(pending))
+                // the thinking this turn spent is kept with it (the page folds its own think
+                // block into the turn); the manual approve path uses what loop() recorded
+                _msgs.value = _msgs.value + Msg("assistant", lastRaw, sig(pending), lastReasoning, lastThinkingFor)
                 val outs = all.map { exec(it) }
                 _msgs.value = _msgs.value + outs
                 loop()
@@ -71,7 +91,8 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             } catch (e: Exception) {
                 _error.value = explain(e)
             } finally {
-                _busy.value = false; _stream.value = ""; ChatRunService.stop(app)
+                _busy.value = false; _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                ChatRunService.stop(app)
             }
         }
     }
@@ -102,6 +123,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     fun stop() {
         runJob?.cancel()
         _busy.value = false; _awaiting.value = false; _stream.value = ""
+        _thinking.value = ""; _thinkingStart.value = 0L
         ChatRunService.stop(app)
     }
 
@@ -111,6 +133,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     fun newChat(project: String? = null) {
         stop()
         _msgs.value = emptyList(); _cards.value = emptyList(); pending = emptyList()
+        _thinking.value = ""; _thinkingStart.value = 0L
         sessionId = null; projectId = project; _title.value = "New chat"
     }
 
@@ -124,7 +147,8 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
                 val o = el.jsonObject
                 val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                 if (role == "system") return@mapNotNull null
-                Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "")
+                Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "", "",
+                    o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
             }
             _cards.value = emptyList(); pending = emptyList()
             sessionId = id; projectId = project
@@ -140,7 +164,8 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             val o = el.jsonObject
             val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             if (role == "system") return@mapNotNull null
-            Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "")
+            Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "", "",
+                o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
         }
         _cards.value = emptyList(); pending = emptyList()
     }
@@ -162,7 +187,8 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
             } catch (e: Exception) {
                 _error.value = explain(e)
             } finally {
-                _busy.value = false; _stream.value = ""; ChatRunService.stop(app)
+                _busy.value = false; _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                ChatRunService.stop(app)
             }
         }
     }
@@ -173,13 +199,37 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
         while (steps < 12) {
             steps++
             _stream.value = ""
+            // a fresh step starts fresh thinking; the live card follows the reasoning_content
+            // deltas the server sends (lib.rs:805), the way the page collects rawThinking
+            _thinking.value = ""; _thinkingStart.value = 0L
             _cards.value = emptyList()
-            val step = api.chatStep(historyForModel(), tools) { c -> _stream.value = _stream.value + c }
+            var thinkStart = 0L
+            var thinkEnd = 0L
+            val step = api.chatStep(historyForModel(), tools,
+                onText = { c ->
+                    _stream.value = _stream.value + c
+                    if (thinkStart != 0L && thinkEnd == 0L) thinkEnd = android.os.SystemClock.elapsedRealtime()
+                },
+                onReasoning = { r ->
+                    if (thinkStart == 0L) {
+                        thinkStart = android.os.SystemClock.elapsedRealtime()
+                        _thinkingStart.value = thinkStart
+                    }
+                    _thinking.value = _thinking.value + r
+                })
             _stream.value = ""
+            _thinking.value = ""
+            _thinkingStart.value = 0L
+            val thinkFor = if (thinkStart != 0L)
+                ((if (thinkEnd != 0L) thinkEnd else android.os.SystemClock.elapsedRealtime()) - thinkStart) / 1000.0
+            else 0.0
             lastRaw = step.content
+            lastReasoning = step.reasoning
+            lastThinkingFor = thinkFor
             val calls = step.toolCalls
             if (calls.isEmpty()) {
-                if (step.content.isNotBlank()) _msgs.value = _msgs.value + Msg("assistant", step.content)
+                if (step.content.isNotBlank() || step.reasoning.isNotBlank())
+                    _msgs.value = _msgs.value + Msg("assistant", step.content, "", step.reasoning, thinkFor)
                 return
             }
             pending = calls.map { ToolCard(it.name, it.arguments) }
@@ -192,7 +242,7 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
                 ChatRunService.stop(app)
                 return
             }
-            _msgs.value = _msgs.value + Msg("assistant", step.content, sig(pending))
+            _msgs.value = _msgs.value + Msg("assistant", step.content, sig(pending), step.reasoning, thinkFor)
             val outs = pending.map { exec(it) }
             _msgs.value = _msgs.value + outs
         }
@@ -258,7 +308,12 @@ class ChatModel(private val api: Api, private val app: Application) : ViewModel(
     private suspend fun persist() {
         val hist = buildJsonArray {
             _msgs.value.forEach { m ->
-                add(buildJsonObject { put("role", m.role); put("content", m.content) })
+                add(buildJsonObject {
+                    put("role", m.role); put("content", m.content)
+                    // the thinking is saved with the turn (the page does not keep it, but the
+                    // phone can: reopening the chat then shows the block again)
+                    if (m.reasoning.isNotEmpty()) put("reasoning_content", m.reasoning)
+                })
             }
         }
         try {

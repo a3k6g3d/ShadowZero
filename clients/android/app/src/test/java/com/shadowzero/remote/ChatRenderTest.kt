@@ -310,4 +310,43 @@ class ChatRenderTest {
         val items = renderMessage(Msg("assistant", overlap))
         assertTrue(items.none { it is RenderItem.Text && it.text.contains("tool_call") })
     }
+
+    // ---- the thinking block (the page's think block, ui.rs:3524) ----
+
+    @Test
+    fun thinkingComesBeforeTheAnswerOfItsTurn() {
+        val m = Msg("assistant", "The answer.", "", "I looked at the file first.", 3.2)
+        val items = renderMessage(m)
+        assertEquals(RenderItem.Thinking("I looked at the file first.", 3.2), items[0])
+        assertEquals(RenderItem.Text("Shadow", "The answer."), items[1])
+    }
+
+    @Test
+    fun aTurnThatOnlyThoughtStillShowsItsBlock() {
+        val items = renderMessage(Msg("assistant", "", "", "Just thinking, no answer yet.", 0.0))
+        assertEquals(listOf<RenderItem>(RenderItem.Thinking("Just thinking, no answer yet.", 0.0)), items)
+    }
+
+    @Test
+    fun thinkingIsNeverFoldedIntoAToolGroup() {
+        // the block sits above the steps it belongs to; groupToolSteps must not swallow it
+        val items = renderMessage(
+            Msg("assistant", "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>", "",
+                "Let me read that file.", 1.5)
+        ) + listOf(RenderItem.ToolResult("the file", false))
+        val grouped = groupToolSteps(items)
+        assertEquals(RenderItem.Thinking("Let me read that file.", 1.5), grouped[0])
+        val g = grouped[1] as RenderItem.ToolGroup
+        // one step: the call paired with the result that followed it
+        assertEquals(1, g.steps.size)
+        val s = g.steps[0]
+        assertEquals("read_file", s.name)
+        assertEquals("the file", s.result)
+    }
+
+    @Test
+    fun aTurnWithoutThinkingHasNoBlock() {
+        assertTrue(renderMessage(Msg("assistant", "Plain reply.")).none { it is RenderItem.Thinking })
+        assertTrue(renderMessage(Msg("user", "hi", "", "the user does not think")).none { it is RenderItem.Thinking })
+    }
 }

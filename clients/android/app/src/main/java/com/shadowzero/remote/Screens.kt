@@ -36,6 +36,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val scope = rememberCoroutineScope()
     val msgs by model.msgs.collectAsState()
     val stream by model.stream.collectAsState()
+    val thinking by model.thinking.collectAsState()
     val cards by model.cards.collectAsState()
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
@@ -48,8 +49,9 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val rendered = remember(msgs) { groupToolSteps(msgs.flatMap { renderMessage(it) }) }
     val prose = stripToolCalls(stream)
     val calling = streamingCallName(stream)
-    val live = stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())
-    LaunchedEffect(rendered.size, stream, cards.size, err, imeVisible) {
+    // the live row shows the thinking on its own too, so a turn that is only thinking is drawn
+    val live = (stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())) || thinking.isNotBlank()
+    LaunchedEffect(rendered.size, stream, thinking, cards.size, err, imeVisible) {
         val last = rendered.size + (if (live) 1 else 0) + cards.size + (if (err != null) 1 else 0) - 1
         if (last >= 0) listState.scrollToItem(last, 1_000_000)
     }
@@ -70,6 +72,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                         bg = if (it.who == "You") MaterialTheme.colorScheme.primaryContainer
                         else MaterialTheme.colorScheme.surfaceVariant
                     )
+                    is RenderItem.Thinking -> ThinkingCard(it.text, it.forSecs, false)
                     is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
                     is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
                     is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
@@ -78,6 +81,9 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
             if (live) {
                 item {
                     Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
+                        // the live thinking card folds away on its own once the answer starts
+                        // streaming, the way the page closes its think block (ui.rs:3643)
+                        if (thinking.isNotBlank()) ThinkingCard(thinking, 0.0, stream.isEmpty())
                         if (prose.isNotBlank()) Bubble("Shadow", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
                         if (calling.isNotEmpty()) ToolCallLine(calling, "the call is still being written")
                     }
@@ -333,6 +339,36 @@ fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int)
                 )
             }
         }
+    }
+}
+
+/** The model's thinking as its own block, the way the page shows its think block (ui.rs:3524):
+ *  while the model is still thinking the card stays open and shows only the latest lines (the
+ *  page's tailThinking, ui.rs:3637); when the answer starts it folds to "Thought for 3.2s" and
+ *  taps open to read the reasoning.  A thinking read back from a saved session has no time, so
+ *  its title just says "Thought". */
+@Composable
+fun ThinkingCard(text: String, forSecs: Double, live: Boolean) {
+    var open by remember(text, live) { mutableStateOf(live) }
+    val shown = when {
+        live -> text.lineSequence().toList().takeLast(6).joinToString("\n")
+        open -> text
+        else -> text.lineSequence().firstOrNull()?.take(90) ?: text.take(90)
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+            .clickable(enabled = !live) { open = !open }
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        Text(
+            (if (live) "Thinking…" else if (forSecs > 0.0) "Thought for %.1fs".format(forSecs) else "Thought") +
+                if (open || live) "" else "  (tap to open)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(shown, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
