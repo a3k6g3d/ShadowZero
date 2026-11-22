@@ -17,7 +17,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
@@ -127,7 +133,56 @@ fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color) {
             .padding(10.dp)
     ) {
         Text(who, style = MaterialTheme.typography.labelSmall)
-        Text(text)
+        MarkdownText(text, MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+/** Model text as the page shows it: headings, lists, fenced code, bold, italic and inline code
+ *  (parseMarkdown in ChatRender mirrors ui.rs:2531).  The model's words can never inject markup. */
+@Composable
+fun MarkdownText(text: String, color: androidx.compose.ui.graphics.Color) {
+    val blocks = remember(text) { parseMarkdown(text) }
+    val body = MaterialTheme.typography.bodyMedium
+    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
+        for (b in blocks) when (b) {
+            is MdBlock.Code -> Text(
+                b.text,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = color,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                    .padding(8.dp)
+            )
+            is MdBlock.Heading -> Text(
+                spansToAnnotated(b.spans),
+                style = when (b.level) {
+                    1 -> MaterialTheme.typography.titleLarge
+                    2 -> MaterialTheme.typography.titleMedium
+                    else -> MaterialTheme.typography.titleSmall
+                },
+                color = color
+            )
+            is MdBlock.Bullet -> Text(spansToAnnotated(b.spans, "•  "), style = body, color = color)
+            is MdBlock.Numbered -> Text(spansToAnnotated(b.spans, "${b.n}.  "), style = body, color = color)
+            is MdBlock.Para -> Text(spansToAnnotated(b.spans), style = body, color = color)
+        }
+    }
+}
+
+private fun spansToAnnotated(spans: List<Span>, prefix: String = ""): AnnotatedString = buildAnnotatedString {
+    append(prefix)
+    for (s in spans) {
+        withStyle(
+            SpanStyle(
+                fontFamily = if (s.code) FontFamily.Monospace else null,
+                fontWeight = if (s.bold) FontWeight.Bold else null,
+                fontStyle = if (s.italic) FontStyle.Italic else null,
+                background = if (s.code) androidx.compose.ui.graphics.Color.LightGray.copy(alpha = 0.35f)
+                else androidx.compose.ui.graphics.Color.Unspecified
+            )
+        ) { append(s.text) }
     }
 }
 

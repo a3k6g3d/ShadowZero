@@ -187,3 +187,99 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
     "user" -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text("You", m.content))
     else -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text(m.role, m.content))
 }
+
+/* ---------- Markdown: the page's subset (ui.rs:2531) - fenced code, inline code, bold,
+   italic, headings, bullet and numbered lists.  Everything is plain text plus styling flags,
+   so the model's words can never inject markup, only formatting. ---------- */
+
+data class Span(
+    val text: String,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val code: Boolean = false,
+)
+
+sealed class MdBlock {
+    data class Heading(val level: Int, val spans: List<Span>) : MdBlock()
+    data class Para(val spans: List<Span>) : MdBlock()
+    data class Bullet(val spans: List<Span>) : MdBlock()
+    data class Numbered(val n: Int, val spans: List<Span>) : MdBlock()
+    data class Code(val text: String) : MdBlock()
+}
+
+/** A line as styling runs: inline `code` first, then **bold**, then *italic* - the page's order. */
+fun inlineSpans(line: String): List<Span> {
+    val parts = ArrayList<Pair<Boolean, String>>()
+    var code = false
+    var cur = StringBuilder()
+    for (ch in line) {
+        if (ch == '`') {
+            parts.add(code to cur.toString()); cur = StringBuilder(); code = !code
+        } else cur.append(ch)
+    }
+    parts.add(code to cur.toString())
+    val out = ArrayList<Span>()
+    for ((isCode, seg) in parts) {
+        if (seg.isEmpty()) continue
+        if (isCode) out.add(Span(seg, code = true)) else out.addAll(boldSeg(seg))
+    }
+    return out
+}
+
+private val BOLD_RE = Regex("""\*\*(.+?)\*\*""")
+private val ITALIC_RE = Regex("""(?<![A-Za-z0-9*])\*([^*\s][^*]*?)\*(?![A-Za-z0-9])""")
+
+private fun boldSeg(s: String): List<Span> {
+    val out = ArrayList<Span>()
+    var pos = 0
+    while (pos < s.length) {
+        val m = BOLD_RE.find(s, pos) ?: break
+        out.addAll(italicSeg(s.substring(pos, m.range.first)))
+        out.add(Span(m.groupValues[1], bold = true))
+        pos = m.range.last + 1
+    }
+    out.addAll(italicSeg(s.substring(pos)))
+    return out
+}
+
+private fun italicSeg(s: String): List<Span> {
+    if (s.isEmpty()) return emptyList()
+    val out = ArrayList<Span>()
+    var pos = 0
+    while (pos < s.length) {
+        val m = ITALIC_RE.find(s, pos) ?: break
+        if (m.range.first > pos) out.add(Span(s.substring(pos, m.range.first)))
+        out.add(Span(m.groupValues[1], italic = true))
+        pos = m.range.last + 1
+    }
+    if (pos < s.length) out.add(Span(s.substring(pos)))
+    return out
+}
+
+/** The page's Markdown subset, block by block: fenced ```code```, # headings, - bullets,
+ *  1. numbered and blank-separated paragraphs.  A fenced block becomes one Code run. */
+fun parseMarkdown(raw: String): List<MdBlock> {
+    val fences = ArrayList<String>()
+    val text = Regex("""```(\w*)\n?([\s\S]*?)(```|$)""").replace(raw) { m ->
+        fences.add(m.groupValues[2].removeSuffix("\n"))
+        "\u0000${fences.size - 1}\u0000"
+    }
+    val out = ArrayList<MdBlock>()
+    val ph = Regex("""^\u0000(\d+)\u0000$""")
+    val head = Regex("""^(#{1,4})\s+(.*)$""")
+    val bullet = Regex("""^\s*[-*]\s+(.*)$""")
+    val number = Regex("""^\s*(\d+)[.)]\s+(.*)$""")
+    for (line in text.split("\n")) {
+        val phm = ph.matchEntire(line)
+        if (phm != null) { out.add(MdBlock.Code(fences[phm.groupValues[1].toInt()])); continue }
+        val hm = head.matchEntire(line)
+        if (hm != null) { out.add(MdBlock.Heading(hm.groupValues[1].length, inlineSpans(hm.groupValues[2]))); continue }
+        val bm = bullet.matchEntire(line)
+        if (bm != null) { out.add(MdBlock.Bullet(inlineSpans(bm.groupValues[1]))); continue }
+        val nm = number.matchEntire(line)
+        if (nm != null) { out.add(MdBlock.Numbered(nm.groupValues[1].toInt(), inlineSpans(nm.groupValues[2]))); continue }
+        if (line.isBlank()) continue
+        out.add(MdBlock.Para(inlineSpans(line)))
+    }
+    return out
+}

@@ -102,4 +102,58 @@ class ChatRenderTest {
         assertEquals(listOf<RenderItem>(RenderItem.Text("You", "hi")), renderMessage(Msg("user", "hi")))
         assertTrue(renderMessage(Msg("user", "  ")).isEmpty())
     }
+
+    @Test
+    fun inlineCodeBoldAndItalicBecomeSpans() {
+        val spans = inlineSpans("use `git status`, it is **fast** and *nice*")
+        assertEquals("use ", spans[0].text); assertFalse(spans[0].code)
+        assertEquals("git status", spans[1].text); assertTrue(spans[1].code)
+        assertEquals(", it is ", spans[2].text)
+        assertEquals("fast", spans[3].text); assertTrue(spans[3].bold); assertFalse(spans[3].italic)
+        assertEquals(" and ", spans[4].text)
+        assertEquals("nice", spans[5].text); assertTrue(spans[5].italic); assertFalse(spans[5].bold)
+    }
+
+    @Test
+    fun mathsAsterisksAreNotItalic() {
+        // 2*3*4 and a*b*c stay plain - the page guards the same way (ui.rs:2540)
+        assertEquals(listOf(Span("2*3*4")), inlineSpans("2*3*4"))
+        assertEquals(listOf(Span("a*b*c")), inlineSpans("a*b*c"))
+        // a real *emphasis* at a word boundary still italicises
+        assertEquals(listOf(Span("real "), Span("emphasis", italic = true)), inlineSpans("real *emphasis*"))
+    }
+
+    @Test
+    fun inlineCodeKeepsAsterisksLiteral() {
+        val spans = inlineSpans("do `rm -rf **` now")
+        assertEquals("rm -rf **", spans[1].text); assertTrue(spans[1].code); assertFalse(spans[1].bold)
+    }
+
+    @Test
+    fun markdownBlocksAreParsed() {
+        val md = "# Title\n\nSome **bold** text\n\n- first\n- second\n\n1. one\n2. two\n\n```\ncode here\n```"
+        val blocks = parseMarkdown(md)
+        assertEquals(MdBlock.Heading(1, inlineSpans("Title")), blocks[0])
+        val para = blocks[1] as MdBlock.Para
+        assertEquals("Some ", para.spans[0].text); assertTrue(para.spans[1].bold)
+        assertEquals(MdBlock.Bullet(inlineSpans("first")), blocks[2])
+        assertEquals(MdBlock.Bullet(inlineSpans("second")), blocks[3])
+        assertEquals(MdBlock.Numbered(1, inlineSpans("one")), blocks[4])
+        assertEquals(MdBlock.Numbered(2, inlineSpans("two")), blocks[5])
+        assertEquals(MdBlock.Code("code here"), blocks[6])
+    }
+
+    @Test
+    fun codeFenceKeepsItsTextLiteral() {
+        val md = "before\n\n```\n**not bold** and # not a heading\n```"
+        val blocks = parseMarkdown(md)
+        assertEquals(2, blocks.size)
+        assertEquals(MdBlock.Code("**not bold** and # not a heading"), blocks[1])
+    }
+
+    @Test
+    fun fencedCodeWithALanguageDropsTheLabel() {
+        val blocks = parseMarkdown("```kotlin\nval x = 1\n```")
+        assertEquals(MdBlock.Code("val x = 1"), blocks[0])
+    }
 }
