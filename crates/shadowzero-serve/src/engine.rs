@@ -2722,6 +2722,13 @@ fn answer<'c>(
     }
     sess.flush_round(snap.as_ref())?;
     em.flush(&req.tx);
+    // a turn that ends with no reply text at all (the page shows "ended its turn without writing a reply"): what the model's last tokens were
+    // (STATUS 194: found by a stall nobody could explain from the page; `hist` holds the prompt and then every token generated)
+    if n > 0 && em.first_content && finish != "cancelled" {
+        let tail: Vec<u32> = if spec > 0 && hist.len() > ids.len() { hist[ids.len()..].iter().rev().take(48).rev().copied().collect() } else { vec![] };
+        let text = String::from_utf8_lossy(&tok.decode_bytes(&tail)).replace('\n', "\\n");
+        eprintln!("shadowzero serve: EMPTY REPLY after {n} tokens (finish {finish}, still in the think block: {}, last tokens {:?}): ...{}", em.reasoning, &tail[tail.len().saturating_sub(8)..], text);
+    }
     if spec > 0 {
         eprintln!("shadowzero serve: speculation: {} passes ({} drafted by lookup), {} of {} drafted tokens accepted, {} tokens in {:.1} s                    (drafting {:.2} s, checking {:.2} s, rolling back {:.2} s)",
                   spec_n.0, spec_n.3, spec_n.2, spec_n.1, n, t1.elapsed().as_secs_f64(), spec_t[0], spec_t[1], spec_t[2]);
