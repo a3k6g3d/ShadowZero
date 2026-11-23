@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools'];
+const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools', 'chatTitle', 'saveCurrent'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -32,12 +32,20 @@ const factory = new Function('state', `
   const baseName = p => String(p === undefined || p === null ? '' : p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p);
   const clipText = (s, n) => { s = String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
   let ctxPreviewChars = state.ctxPreviewChars, ctxWorkShare = state.ctxWorkShare;
-  const renderNotes = () => {}, saveCurrent = () => {};
+  const renderNotes = () => {};
+  let currentChatId = state.currentChatId === undefined ? null : state.currentChatId;
+  let chats = state.chats || [];
+  let chatEpoch = state.chatEpoch || 0;
+  let projects = state.projects || [];
+  let isGenerating = !!state.isGenerating, stepBusy = !!state.stepBusy;
+  const messagesEl = state.messagesEl || { innerHTML: '', scrollTop: 0, scrollHeight: 0 };
+  const renderSaved = state.renderSaved || (() => {});
+  const renderActiveProjectPill = () => {}, renderChatList = () => {}, renderProjectsList = () => {}, rememberLastContext = () => {};
   const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
   ${src}
-  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; } };
+  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, saveCurrent, getHistory: () => history, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; }, getChats: () => chats, getChatId: () => currentChatId, setChatId: v => { currentChatId = v; }, setEpoch: v => { chatEpoch = v; }, setBusy: (g, b) => { isGenerating = g; stepBusy = b; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -344,6 +352,83 @@ ok(ui.includes('id="pc-control-banner" role="status" aria-live="polite" hidden')
   acLive.abort();
   const rLive = await pending;
   ok(seenSignal === acLive.signal && rLive.aborted === true && rLive.is_error === true, 'executeLocalTool forwards AbortSignal to fetch and returns aborted=true on cancel');
+
+  // ---- merge-on-save: the page and the phone sharing one conversation (mirrors ChatModel.kt persist())
+  const M = (role, txt, extra) => Object.assign({ role, content: txt }, extra || {});
+  const mkSaver = (server, pageHist, opts) => {
+    opts = opts || {};
+    const posts = [];
+    const f = async (url, o) => {
+      if (o && o.method === 'POST') { posts.push(JSON.parse(o.body)); return { ok: true, json: async () => ({ id: 's1' }) }; }
+      if (opts.switchMidSave) { opts.switchMidSave(); }
+      return server === null ? { ok: false, json: async () => ({}) } : { ok: true, json: async () => ({ history: JSON.parse(JSON.stringify(server)) }) };
+    };
+    const tm2 = factory({ ...st, history: pageHist.map(m => JSON.parse(JSON.stringify(m))),
+      currentChatId: opts.newChat ? null : 's1',
+      chats: opts.newChat ? [] : [{ id: 's1', title: 'x', ts: 1, n: pageHist.length }],
+      projects: [], fetch: f, isGenerating: !!opts.generating, stepBusy: !!opts.busy });
+    return { tm: tm2, posts };
+  };
+
+  // the phone chatted while the page was quiet: the page keeps the server's copy, adds nothing new, and ADOPTS the merged view
+  const s1 = [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2'), M('user', 'from phone'), M('assistant', 'phone reply')];
+  const c1 = mkSaver(s1, [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2')], {});
+  await c1.tm.saveCurrent();
+  ok(c1.posts.length === 1 && JSON.stringify(c1.posts[0].history) === JSON.stringify(s1), 'merge-on-save keeps the server copy whole when the page has nothing new (no rewrite, no duplicates)');
+  ok(c1.tm.getChatId() === 's1' && c1.tm.getChats()[0].n === 6, 'merge-on-save updates the sidebar row with the merged count');
+
+  // interleaved turns: both sides wrote after a shared start - the merge keeps the server's turns and appends only the page's new ones
+  const s2 = [M('user', 'q1'), M('assistant', 'a1'), M('user', 'phone turn'), M('assistant', 'phone reply')];
+  const c2 = mkSaver(s2, [M('user', 'q1'), M('assistant', 'a1'), M('user', 'page turn'), M('assistant', 'page reply')], {});
+  await c2.tm.saveCurrent();
+  ok(c2.posts[0].history.length === 6 && JSON.stringify(c2.posts[0].history.slice(0, 4)) === JSON.stringify(s2) &&
+     c2.posts[0].history[4].content === 'page turn' && c2.posts[0].history[5].content === 'page reply',
+     'merge-on-save appends only the page turns past the shared start, interleaving without duplicating the shared ones');
+  ok(c2.tm.getHistory().length === 6 && c2.tm.getHistory()[2].content === 'phone turn', 'merge-on-save adopts the merged conversation into the page when the server held turns it lacked');
+
+  // the page is ahead of the server (nothing to adopt): its own copy stays as it is, richer with its thinking
+  const s3 = [M('user', 'q1'), M('assistant', 'a1')];
+  const pageRich = [M('user', 'q1'), M('assistant', 'a1', { reasoning_content: 'page thinking' }), M('user', 'q2'), M('assistant', 'a2')];
+  const c3 = mkSaver(s3, pageRich, {});
+  await c3.tm.saveCurrent();
+  ok(c3.posts[0].history.length === 4 && c3.posts[0].history[1].content === 'a1' && c3.tm.getHistory().length === 4 &&
+     c3.tm.getHistory()[1].reasoning_content === 'page thinking', 'merge-on-save keeps the page own newer turns and does not adopt the shorter server copy');
+
+  // a turn the phone saved comes back without its reasoning_content: comparing the thinking would duplicate the turn
+  const s4 = [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2')];
+  const c4 = mkSaver(s4, [M('user', 'q1'), M('assistant', 'a1', { reasoning_content: 'thinking the page kept' }), M('user', 'q2'), M('assistant', 'a2')], {});
+  await c4.tm.saveCurrent();
+  ok(c4.posts.length === 1 && c4.posts[0].history.length === 4 && JSON.stringify(c4.posts[0].history) === JSON.stringify(s4),
+     'merge-on-save ignores reasoning_content when matching turns, so a phone-saved turn without thinking is not written twice');
+
+  // a brand-new chat with no id yet posts the whole history and never GETs
+  const c5 = mkSaver(null, [M('user', 'hello'), M('assistant', 'hi')], { newChat: true });
+  await c5.tm.saveCurrent();
+  ok(c5.posts.length === 1 && c5.posts[0].id === null && c5.posts[0].history.length === 2 && c5.tm.getChatId() === 's1',
+     'a chat with no id posts its whole history and takes the id the server assigns');
+
+  // a failed GET falls back to posting the page's whole history, the old behaviour
+  const c6 = mkSaver(null, [M('user', 'q1'), M('assistant', 'a1')], {});
+  await c6.tm.saveCurrent();
+  ok(c6.posts[0].history.length === 2, 'merge-on-save falls back to the full post when the server GET fails');
+
+  // adoption guards: a reply still streaming must not be stepped on by adopting mid-save
+  const c7 = mkSaver(s1, [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2')], { generating: true });
+  await c7.tm.saveCurrent();
+  ok(c7.tm.getHistory().length === 4 && c7.posts[0].history.length === 6, 'merge-on-save still merges the post but does not adopt while a reply is streaming');
+  const c8 = mkSaver(s1, [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2')], { busy: true });
+  await c8.tm.saveCurrent();
+  ok(c8.tm.getHistory().length === 4, 'merge-on-save does not adopt while awaiting tool approval');
+  // the save openChat fires for the chat being left must not adopt into the chat just opened
+  const c9 = mkSaver(s1, [M('user', 'q1'), M('assistant', 'a1'), M('user', 'q2'), M('assistant', 'a2')],
+    { switchMidSave: () => { c9tmset(); } });
+  const c9save = c9.tm.saveCurrent();
+  function c9tmset() { c9.tm.setChatId('other-chat'); }
+  await c9save;
+  ok(c9.tm.getHistory().length === 4 && c9.posts[0].history.length === 6, "merge-on-save does not adopt into a chat the page switched away from mid-save (openChat's fire-and-forget save)");
+
+  console.log(fails ? `${fails} FAILED` : 'all passed');
+  process.exit(fails ? 1 : 0);
   console.log(fails ? `${fails} FAILED` : 'all passed');
   process.exit(fails ? 1 : 0);
 })();

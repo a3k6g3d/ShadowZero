@@ -23,7 +23,7 @@ pub fn monitor_response() -> Response<Body> {
         .unwrap()
 }
 
-const INDEX_HTML: &str = r#"<!DOCTYPE html>
+const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en" class="dark h-full">
 <head>
   <meta charset="UTF-8">
@@ -238,7 +238,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     #pc-control-btn.pc-on { border-color: rgba(244, 63, 94, 0.65); background: rgba(244, 63, 94, 0.16); color: #fecdd3; }
 
     /* Chat history sidebar */
-    #chat-sidebar { display: none; flex-direction: column; width: 280px; flex: none; border-right: 1px solid var(--border); background: var(--surface); min-height: 0; overflow: hidden; }
+    #chat-sidebar { display: none; flex-direction: column; width: 300px; flex: none; border-right: 1px solid var(--border); background: var(--surface); min-height: 0; overflow: hidden; }
     body.view-chat #chat-sidebar { display: flex; }
     body.side-closed #chat-sidebar { display: none; }
     .side-head { display: flex; gap: 0.5rem; padding: 0.75rem 0.75rem 0.55rem; flex: none; }
@@ -250,6 +250,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .side-tab:hover { color: var(--text); }
     .side-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
     .side-tab[aria-selected="true"] { color: var(--text); }
+    .side-tab .side-count { font-size: 0.72rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+    .side-tab[aria-selected="true"] .side-count { color: var(--accent-hover); }
     .side-tab[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 0; border-block-end: 2px solid var(--accent); }
     /* Tab panels: zero padding/margin/border/bg on panel itself so hidden="until-found" leaves no strip */
     .side-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -257,14 +259,16 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .side-panel-inner { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding-top: 0.55rem; }
     .side-search { margin: 0 0.75rem 0.5rem; padding: 0.45rem 0.7rem; background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; color: var(--text); font-size: 0.84rem; min-inline-size: 0; }
     #chat-list, #project-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 0.5rem 0.75rem; display: flex; flex-direction: column; gap: 2px; }
-    .side-group { font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); padding: 0.7rem 0.5rem 0.25rem; }
-    .chat-item { display: flex; align-items: center; gap: 0.3rem; padding: 0.45rem 0.5rem 0.45rem 0.6rem; border-radius: 0.5rem; cursor: pointer; color: var(--text-muted); font-size: 0.84rem; min-inline-size: 0; outline-offset: -2px; }
+    .side-group { font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); padding: 0.7rem 0.5rem 0.25rem; position: sticky; top: 0; z-index: 2; background: var(--surface); }
+    .chat-item { position: relative; display: flex; align-items: center; gap: 0.3rem; padding: 0.45rem 0.5rem 0.45rem 0.6rem; border-radius: 0.5rem; cursor: pointer; color: var(--text-muted); font-size: 0.84rem; min-inline-size: 0; outline-offset: -2px; }
     .chat-item:hover { background: var(--surface-hover); color: var(--text); }
-    .chat-item.active { background: var(--accent-light); color: var(--text); }
+    .chat-item.active { background: var(--accent-light); color: var(--text); font-weight: 600; }
+    .chat-item.active::before { content: ""; position: absolute; left: 0; top: 22%; bottom: 22%; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
     .chat-item.archived { opacity: 0.78; }
-    .chat-item .ci-main { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 1px; }
-    .chat-item .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .chat-item .ci-meta { display: flex; align-items: center; gap: 0.35rem; font-size: 0.7rem; color: var(--text-dim); min-inline-size: 0; }
+    /* .ci-main is the flex column that lets the title shrink: without min-width:0 an inline span keeps its intrinsic width and the ellipsis never fires */
+    .chat-item .ci-main { flex: 1 1 auto; min-inline-size: 0; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .chat-item .t { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-item .ci-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; font-size: 0.7rem; color: var(--text-dim); min-inline-size: 0; min-width: 0; overflow: hidden; }
     .chat-item .proj-tag { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0.05rem 0.35rem; border-radius: 999px; background: rgba(99, 102, 241, 0.14); color: var(--accent-hover); font-size: 0.68rem; }
     .chat-item .ci-acts { display: flex; align-items: center; gap: 1px; flex-shrink: 0; }
     .chat-item .x, .chat-item .act { opacity: 0; background: none; border: none; color: var(--text-dim); cursor: pointer; min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; flex-shrink: 0; font-size: 0.78rem; padding: 0; }
@@ -351,7 +355,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .q-note button { background: var(--accent); color: #fff; border: none; border-radius: 0.4rem; padding: 0.2rem 0.6rem; min-height: 24px; cursor: pointer; margin-left: 0.4rem; }
 
     /* Settings */
-    #settings-panel { overflow-y: auto; padding: 1.25rem 1.5rem 2rem; }
+    #settings-panel { overflow-y: auto; padding: 1.25rem 1.5rem 2rem; scroll-behavior: smooth; }
     .set-wrap { max-width: 840px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 1rem; }
     .set-wrap h1 { font-size: 1.25rem; margin: 0; }
     .set-wrap textarea { width: 100%; flex: none; background: var(--bg); border: 1px solid var(--border); border-radius: 0.6rem; padding: 0.7rem 0.85rem; color: var(--text); font: inherit; font-size: 0.88rem; line-height: 1.45; min-height: 150px; resize: vertical; }
@@ -360,6 +364,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .set-row input[type=text] { flex: 1; min-width: 200px; background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.5rem 0.7rem; color: var(--text); font: inherit; font-size: 0.88rem; }
     .set-row select { field-sizing: content; max-inline-size: 24ch; background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.5rem 0.65rem; color: var(--text); font: inherit; font-size: 0.85rem; }
     .set-help { margin: 0; font-size: 0.8rem; color: var(--text-muted); line-height: 1.5; }
+    .set-nav { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: -0.4rem 0 0.1rem; }
+    .set-nav a { padding: 0.35rem 0.75rem; border: 1px solid var(--border); border-radius: 9999px; color: var(--text-muted); text-decoration: none; font-size: 0.8rem; white-space: nowrap; transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease; }
+    .set-nav a:hover { border-color: var(--accent); color: var(--text); background: var(--accent-light); }
+    .set-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .set-wrap .dcard[id] { scroll-margin-top: 1rem; }
     .set-toggle { display: flex; gap: 0.5rem; align-items: center; font-size: 0.88rem; cursor: pointer; }
     #set-mem-list { display: flex; flex-direction: column; gap: 0.3rem; }
     .mem-item { display: flex; align-items: center; gap: 0.6rem; background: var(--bg); border: 1px solid var(--border-subtle); border-radius: 0.5rem; padding: 0.4rem 0.6rem; font-size: 0.86rem; min-inline-size: 0; }
@@ -1292,8 +1301,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         <button type="button" class="side-toggle" title="Hide the conversation list" aria-label="Hide the conversation list" onclick="toggleSidebar()">«</button>
       </div>
       <div class="side-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="Sidebar sections">
-        <button type="button" class="side-tab" id="side-tab-chats" role="tab" aria-selected="true" focusgroupstart tabindex="0" onclick="switchSideTab('chats')">Chats</button>
-        <button type="button" class="side-tab" id="side-tab-projects" role="tab" aria-selected="false" tabindex="-1" onclick="switchSideTab('projects')">Projects</button>
+        <button type="button" class="side-tab" id="side-tab-chats" role="tab" aria-selected="true" focusgroupstart tabindex="0" onclick="switchSideTab('chats')">Chats <span class="side-count" id="side-count-chats"></span></button>
+        <button type="button" class="side-tab" id="side-tab-projects" role="tab" aria-selected="false" tabindex="-1" onclick="switchSideTab('projects')">Projects <span class="side-count" id="side-count-projects"></span></button>
       </div>
       <div class="side-panel" id="side-panel-chats" role="tabpanel" aria-labelledby="side-tab-chats">
         <div class="side-panel-inner">
@@ -1421,7 +1430,19 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     <div class="view-panel" id="settings-panel">
       <div class="set-wrap">
         <h1>Settings</h1>
-        <div class="dcard">
+        <p class="set-help">Everything on this page applies right away, except where a card says it starts from your next message or needs a new chat.</p>
+        <nav class="set-nav" aria-label="Jump to a setting">
+          <a href="#set-card-persona">Persona</a>
+          <a href="#set-card-sampling">Sampling</a>
+          <a href="#set-card-display">Display</a>
+          <a href="#set-card-task">Task status</a>
+          <a href="#set-card-tools">Tools</a>
+          <a href="#set-card-pc">PC Control</a>
+          <a href="#set-card-memory">Memory</a>
+          <a href="#set-card-vault">Notes vault</a>
+          <a href="#set-card-remote">Remote access</a>
+        </nav>
+        <div class="dcard" id="set-card-persona">
           <h3>Default persona <span class="tag">how ShadowZero behaves in every new chat</span></h3>
           <textarea id="set-persona" aria-label="Default persona" spellcheck="false"></textarea>
           <div class="set-row">
@@ -1431,7 +1452,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           </div>
           <p class="set-help">This is the starting point of every chat: who ShadowZero is and how it talks. How its tools and its small context window work is added after it by the app (and updated with it), so you do not need to keep that here. For a one-off, just say it in the chat: "act as a software engineer and design this", "review this like a security auditor", "be brief". The persona itself changes only here.</p>
         </div>
-        <div class="dcard">
+        <div class="dcard" id="set-card-sampling">
           <h3>Sampling <span class="tag" id="set-samp-note"></span></h3>
           <div class="set-row">
             <select id="set-samp-preset" aria-label="Sampling preset" style="max-inline-size:100%" onchange="setSamplingPreset(this.value)">
@@ -1452,29 +1473,34 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           </div>
           <p class="set-help">How ShadowZero picks each word. Greedy always takes the single likeliest token, which on a 3-bit model is what makes it circle back on itself while thinking; sampling picks among the likely ones instead, so a reply can differ each time (Regenerate asks again). The presence and repeat penalties push down tokens the reply has already used. Temperature 0 is greedy. The draft model still speeds sampled replies up, a little less than greedy ones. Applies from your next message.</p>
         </div>
-        <div class="dcard">
-          <h3>Display</h3>
+        <div class="dcard" id="set-card-display">
+          <h3>Display <span class="tag">only how the page looks, never what the model reads</span></h3>
           <label class="set-toggle"><input type="checkbox" id="set-collapse-tools" onchange="setCollapseTools(this.checked)"> Auto-collapse completed tool steps into one summary line</label>
           <p class="set-help">Off by default: tool steps stay visible in chronological order between ShadowZero's replies. On: finished tool batches fold into a one-line summary that you can click to reopen.</p>
           <label class="set-toggle"><input type="checkbox" id="set-trunc-on" onchange="setTruncOn(this.checked)"> Shorten long thinking and tool output in the chat</label>
           <div class="set-row"><span class="set-help">Lines to show:</span> <input type="number" id="set-trunc-lines" min="2" max="60" step="1" style="width:5rem" onchange="setTruncLines(this.value)"></div>
           <p class="set-help">Thinking shows its latest lines and tool results their first ones; click the clipped text to open all of it, click again to close it. This is only how the page draws them: ShadowZero still reads the full text.</p>
         </div>
-        <div class="dcard">
-          <h3>Task status</h3>
+        <div class="dcard" id="set-card-task">
+          <h3>Task status <span class="tag">how a run that used tools ends</span></h3>
           <label class="set-toggle"><input type="checkbox" id="set-finish-on" onchange="setFinishOn(this.checked)"> End tasks that use tools with a status card</label>
           <p class="set-help">When ShadowZero has used its tools it closes the task with what it did, what is not done or not verified and, only if it needs you, one question with buttons for the answers. Off: it ends with a plain message as before. Takes effect in a new chat (the instruction is part of the start of the prompt).</p>
           <label class="set-toggle"><input type="checkbox" id="set-auto-rollover" onchange="setAutoRollover(this.checked)"> Auto-rollover to a new chat with notes when context fills up</label>
           <p class="set-help">When a long task hits the context limit or nears capacity during tool use, ShadowZero saves the old chat, carries your pinned Notes and a short handoff summary into a fresh conversation, and continues automatically.</p>
         </div>
-        <div class="dcard">
+        <div class="dcard" id="set-card-tools">
+          <h3>Windows Tools <span class="tag" id="set-tools-tag">OFF</span></h3>
+          <label class="set-toggle" for="set-tools-on"><input type="checkbox" id="set-tools-on" onchange="setToolsFromSettings(this.checked)"> Let ShadowZero use this PC's tools</label>
+          <p class="set-help">On: it can read and edit files, run PowerShell commands, search your project and the web, write notes, and drive the browser preview. Off: it answers from what it knows and the files you attach, without touching your PC. Every tool call is shown in the chat before it runs. You can switch this from the Dashboard too. Takes effect from your next message.</p>
+        </div>
+        <div class="dcard" id="set-card-pc">
           <h3>PC Control <span class="tag" id="set-pc-tag">OFF</span></h3>
           <label class="set-toggle" for="set-pc-control"><input type="checkbox" id="set-pc-control" onchange="onPcControlCheckbox(this.checked)"> Allow ShadowZero to control this PC (screen, mouse, keyboard, windows)</label>
           <p class="set-help">Off by default. When enabled, a floating always-on-top takeover banner and glowing screen border stay visible across all apps whenever ShadowZero can control your PC. Click <strong>Stop</strong> on the floating banner or press <strong>Ctrl+Alt+Esc</strong> from any app to revoke control immediately.</p>
         </div>
-        <div class="dcard">
+        <div class="dcard" id="set-card-memory">
           <h3>Memory <span class="tag" id="set-mem-count">--</span></h3>
-          <label class="set-toggle"><input type="checkbox" id="set-mem-on" onchange="setMemoryOn(this.checked)"> Use memory in chats</label>
+          <label class="set-toggle"><input type="checkbox" id="set-mem-on" onchange="setMemoryOn(this.checked)"> Remember things about you between chats</label>
           <p class="set-help">Short notes about you that ShadowZero reads at the start of every chat. It adds notes itself when you tell it something lasting about you or your work (or say "remember ..."); edit one by clicking it, delete with the cross. Kept on this PC only, in %APPDATA%\ShadowZero\memory.json. With the notes vault, a copy is kept in its Memory folder (Memory.md, to read and search; change the notes here), and when memory is full the oldest note moves to Memory/Archive.md instead of the new one being refused.</p>
           <div id="set-mem-list"></div>
           <div class="set-row">
@@ -1489,12 +1515,12 @@ canvas.spark { width: 100%; height: 64px; display: block; }
 
           <div id="set-suggest"></div>
         </div>
-        <div class="dcard">
+        <div class="dcard" id="set-card-vault">
           <h3>Notes vault <span class="tag" id="set-vault-count">--</span></h3>
           <p class="set-help">Notes ShadowZero writes with its note tools: plain markdown files that last across chats, one folder per project (General for chats outside a project), linked with [[name]]. Open the folder in Obsidian with <strong>Open folder as vault</strong> to read, edit, link and graph them; ShadowZero reads your changes. Deleted notes go to the vault's .trash folder.</p>
           <div class="set-row"><code id="set-vault-path" style="user-select:all;word-break:break-all">--</code><button class="dash-btn" onclick="copyVaultPath()">Copy path</button></div>
         </div>
-        <div class="dcard">
+        <div class="dcard" id="set-card-remote">
           <h3>Remote access <span class="tag" id="set-pair-status">not paired</span></h3>
           <p class="set-help">Let a phone or another machine talk to ShadowZero: on your network, or from anywhere over Tailscale (install it on the PC and the phone, sign in to the same account, and use the Tailscale address below). The server must listen on the network (<code>shadowzero serve MODEL --host 0.0.0.0 --port 8081</code>; the launcher's extra flags take the same). Enter an address and the pairing pin in the app. A paired device keeps the token it got when it paired and sends it with every request; nothing else can reach the API. This machine (127.0.0.1) always works without a token.</p>
           <div id="set-pair-addrs" class="set-help">Looking for this PC's addresses...</div>
@@ -1623,25 +1649,16 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               </div>
             </div>
 
-            <!-- Windows Native Tools Pill -->
-            <button type="button" class="menu-pill-btn active-state" id="tools-toggle-btn" aria-pressed="true" onclick="toggleTools()">
-              <span>🛠️</span>
-              <span id="tools-btn-label">Windows Tools: ON</span>
-            </button>
+            <!-- Capability pills: PC Control stays here (it is used from the chat); Windows Tools moved to Settings,
+                 pinned Notes open from the command palette or the chat header. -->
             <button type="button" class="menu-pill-btn" id="pc-control-btn" aria-pressed="false" onclick="togglePcControl()" title="Allow ShadowZero to view your screen and control mouse, keyboard, and windows (Ctrl+Alt+Esc stops anytime)">
               <span aria-hidden="true">🖥️</span>
               <span id="pc-control-btn-label">PC Control: OFF</span>
             </button>
-
-
-            <!-- Pinned notes -->
+            <!-- Regenerate -->
             <button type="button" class="menu-pill-btn" id="regen-btn" onclick="regenerateLast()" title="Throw the last reply away and ask again (with sampling on, the answer will differ). Not offered after a reply that used tools: they would run again.">
               <span>↻</span>
               <span>Regenerate</span>
-            </button>
-            <button type="button" class="menu-pill-btn" id="notes-toggle-btn" aria-pressed="false" onclick="toggleNotes()" title="Pinned notes for this chat: shown to ShadowZero at the end of every request, never shortened">
-              <span>📝</span>
-              <span id="notes-btn-label">Notes</span>
             </button>
             <button type="button" class="menu-pill-btn ctx-pill" id="ctx-pill" onclick="openRolloverSettings()" title="Context window usage on this step (auto-rollover carries pinned Notes to a new chat when full)">
               <span>🧭</span>
@@ -1791,8 +1808,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     const thinkingBtn = document.getElementById('thinking-btn');
     const thinkingLabel = document.getElementById('thinking-btn-label');
     const thinkingDropdown = document.getElementById('thinking-dropdown');
-    const toolsToggleBtn = document.getElementById('tools-toggle-btn');
-    const toolsBtnLabel = document.getElementById('tools-btn-label');
     const personaModal = document.getElementById('persona-modal');
     const personaTextarea = document.getElementById('persona-textarea');
     const speedPill = document.getElementById('speed-pill');
@@ -2100,8 +2115,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     function renderNotes() {
       const t = document.getElementById('notes-text');
       if (document.activeElement !== t) t.value = scratchpad;
-      document.getElementById('notes-btn-label').textContent = scratchpad ? `Notes (${scratchpad.length})` : 'Notes';
-      document.getElementById('notes-hint').textContent = `${scratchpad.length} of ${NOTES_MAX} characters`;
+      const hint = document.getElementById('notes-hint');
+      if (hint) hint.textContent = `${scratchpad.length} of ${NOTES_MAX} characters`;
     }
     function toggleNotes() {
       const box = document.getElementById('notes-box');
@@ -2352,21 +2367,24 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     loadTools();
 
-    // Tools toggle
+    // Windows Tools now live in Settings (and the Dashboard button); no pill in the chat bar anymore.
     function toggleTools() {
       toolsEnabled = !toolsEnabled;
       localStorage.setItem('shadow_tools_enabled', toolsEnabled);
       updateToolsUI();
     }
+    function setToolsFromSettings(on) {
+      toolsEnabled = !!on;
+      localStorage.setItem('shadow_tools_enabled', toolsEnabled);
+      updateToolsUI();
+    }
     function updateToolsUI() {
-      toolsToggleBtn.setAttribute('aria-pressed', toolsEnabled ? 'true' : 'false');
-      if (toolsEnabled) {
-        toolsToggleBtn.classList.add('active-state');
-        toolsBtnLabel.textContent = 'Windows Tools: ON';
-      } else {
-        toolsToggleBtn.classList.remove('active-state');
-        toolsBtnLabel.textContent = 'Windows Tools: OFF';
-      }
+      const cb = document.getElementById('set-tools-on');
+      if (cb) cb.checked = toolsEnabled;
+      const tag = document.getElementById('set-tools-tag');
+      if (tag) tag.textContent = toolsEnabled ? 'ON' : 'OFF';
+      const tb = document.getElementById('dash-tools');
+      if (tb) tb.textContent = 'Windows tools: ' + (toolsEnabled ? 'ON' : 'OFF');
     }
     updateToolsUI();
 
@@ -4327,13 +4345,55 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (!history.length) return;
       const snapId = currentChatId;
       const snapProjectId = currentProjectId;
+      const viewEpoch = chatEpoch;
       const existing = snapId ? chats.find(x => x.id === snapId) : null;
       const snapArchived = !!(existing && existing.archived);
       const snapHist = JSON.parse(JSON.stringify(history));
       const snapNotes = scratchpad;
       let savedId = snapId;
+      // merge-on-save: refetch the server's copy of this chat and append ONLY the page's own new
+      // turns INTO it instead of overwriting it with the page's whole history, so this page and
+      // the phone can chat in one conversation without clobbering each other (the phone does the
+      // same, ChatModel.kt persist()).  Both windows only ever append, so the first place their
+      // copies differ is where one wrote a turn the other has not, and everything before that is
+      // shared: keep the server's copy exactly as saved (a turn made with a picture keeps its
+      // parts) and append only this page's turns past that point, so nothing already saved is
+      // written twice and the page no longer throws the phone's turns away the way posting its
+      // whole history used to.  The thinking is not compared: a turn the phone wrote comes back
+      // from the server with the same text but possibly without its reasoning_content - calling
+      // that a divergence would make this save write the page's copy of the turn again and
+      // duplicate it.  A chat with no id yet, or a GET that fails, falls back to posting the
+      // page's whole history, the old behaviour.
+      let outHist = snapHist;
+      if (snapId) {
+        try {
+          const g = await fetch('/v1/sessions/' + encodeURIComponent(snapId));
+          const gj = g.ok ? await g.json() : null;
+          const server = gj && Array.isArray(gj.history) ? gj.history : null;
+          if (server) {
+            let k = 0;
+            while (k < server.length && k < snapHist.length && server[k].role === snapHist[k].role &&
+                   messageText(server[k]) === messageText(snapHist[k])) k++;
+            outHist = server.concat(snapHist.slice(k));
+            // the server held turns past what the page had (the phone chatted in this chat while
+            // the page was quiet): adopt the merged conversation so the page's view matches what
+            // is now saved - but only while this chat is still the one on screen (openChat's
+            // fire-and-forget save of the chat being left must not adopt into the chat just
+            // opened) and nothing is streaming or awaiting tool approval, or the adopted list
+            // would step on a reply still coming in
+            if (k < server.length && currentChatId === snapId && chatEpoch === viewEpoch &&
+                !isGenerating && !stepBusy) {
+              history.length = 0;
+              history.push(...JSON.parse(JSON.stringify(outHist)));
+              messagesEl.innerHTML = '';
+              history.forEach((m, i) => renderSaved(m, i, history));
+              messagesEl.scrollTop = messagesEl.scrollHeight;
+            }
+          }
+        } catch (_) {}
+      }
       try {
-        const payload = { history: snapHist, notes: snapNotes, id: snapId };
+        const payload = { history: outHist, notes: snapNotes, id: snapId };
         if (snapProjectId !== null) payload.project_id = snapProjectId;
         const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload) });
@@ -4349,7 +4409,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         }
       } catch (_) {}
       if (!savedId) return;
-      const row = { id: savedId, title: chatTitle(snapHist), ts: Date.now(), n: snapHist.length, notes: snapNotes };
+      const row = { id: savedId, title: chatTitle(snapHist), ts: Date.now(), n: outHist.length, notes: snapNotes };
       if (snapProjectId) row.project_id = snapProjectId;
       if (snapArchived) row.archived = true;
       const at = chats.findIndex(x => x.id === savedId);
@@ -4408,6 +4468,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const archivedList = matched.filter(c => !!c.archived);
       if (!activeList.length && !archivedList.length) {
         box.innerHTML = `<div class="side-empty">${q ? 'No conversation matches.' : 'Your conversations will be listed here.'}</div>`;
+        updateSideCounts();
         if (typeof dashChats === 'function') dashChats();
         return;
       }
@@ -4428,6 +4489,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           `<div class="arch-list"${isOpen ? '' : ' hidden'}>${archivedList.map(c => chatRowHtml(c, { showProjectTag: true, showDay: true })).join('')}</div></div>`;
       }
       box.innerHTML = html;
+      updateSideCounts();
       if (typeof dashChats === 'function') dashChats();
     }
     function toggleProjectOpen(pid) {
@@ -4483,6 +4545,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           `</div><div class="proj-body"${isOpen ? '' : ' hidden'}>${bodyHtml}</div></div>`;
       }
       box.innerHTML = html || `<div class="side-empty">No projects or chats match "${escapeHtml(q)}".</div>`;
+      updateSideCounts();
+    }
+    function updateSideCounts() {
+      const chatEl = document.getElementById('side-count-chats');
+      const projEl = document.getElementById('side-count-projects');
+      const nChats = chats.filter(c => !c.archived).length;
+      if (chatEl) chatEl.textContent = nChats ? String(nChats) : '';
+      if (projEl) projEl.textContent = projects.length ? String(projects.length) : '';
     }
     function openProjectModal(editId) {
       const dlg = document.getElementById('project-modal');
@@ -5638,7 +5708,7 @@ card.addEventListener('dragstart', e => {
   </script>
 </body>
 </html>
-"#;
+"##;
 
 const MONITOR_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en" class="dark h-full">
