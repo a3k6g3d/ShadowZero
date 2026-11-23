@@ -2135,6 +2135,18 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         append: { type: 'string', description: 'A line to add at the end' } } }
     };
     function currentProject() { return currentProjectId ? projects.find(x => x.id === currentProjectId) || null : null; }
+    // the project's memory as the server has it now (a window open for days loaded the list once; another window, the Edit dialog of another
+    // page or an API call may have changed it): read when a chat of the project starts, so it starts with the current memory; a failed read keeps what is known
+    async function freshProjectMemory() {
+      const p = currentProject();
+      if (!p) return;
+      try {
+        const r = await fetch('/v1/projects');
+        if (!r.ok) return;
+        const row = (await r.json()).find(x => x && x.id === p.id);
+        if (row) { if (typeof row.memory === 'string') p.memory = row.memory; else delete p.memory; }
+      } catch (_) {}
+    }
     function projectMemoryBlock() {
       const p = currentProject();
       const m = p && typeof p.memory === 'string' ? p.memory.trim() : '';
@@ -3591,7 +3603,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       inputEl.value = '';
       inputEl.style.height = 'auto';
 
-      if (history.length === 0) { frozenMemory = memoryBlock(); frozenProjectMemory = projectMemoryBlock(); }
+      if (history.length === 0) { await freshProjectMemory(); frozenMemory = memoryBlock(); frozenProjectMemory = projectMemoryBlock(); }
       const sentFiles = attachments.map(a => a.name);
       history.push({ role: 'user', content: withAttachments(text) });
       attachments.length = 0;
@@ -3639,6 +3651,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         await saveCurrent();
         currentChatId = null;
         frozenMemory = memoryBlock();
+        await freshProjectMemory();
         frozenProjectMemory = projectMemoryBlock();   // the new chat starts with the project's memory as it is now
         history.length = 0;
         history.push({ role: 'user', content: handoffPrompt });
