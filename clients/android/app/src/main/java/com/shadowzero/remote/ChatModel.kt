@@ -173,6 +173,14 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             _cards.value = emptyList(); pending = emptyList()
             _title.value = title ?: "Chat"
             _epoch.value = _epoch.value + 1
+            // the id and the project go with the opened chat: without them the next persist()
+            // (line 329) posts the history with no id, the server gives it a new one, and the
+            // phone has forked a copy - the PC page keeps talking to its own, and the two
+            // windows show two conversations that used to be one (the user saw exactly that:
+            // this conversation saved as c1a205c03b2f4 and c1a205ed117f7, same 127 messages
+            // then different tails)
+            sessionId = id
+            projectId = project
         } catch (e: Exception) {
             _error.value = explain(e)
         }

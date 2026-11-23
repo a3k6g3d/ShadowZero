@@ -713,8 +713,43 @@ fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modi
                             }) { Icon(Icons.Default.Delete, "Delete chat") }
                         }
                     }
-                    if (chats.isEmpty()) Text("No chats in this project yet.",
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                     if (chats.isEmpty()) Text("No chats in this project yet.",
+                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                 }
+             }
+         }
+        // chats with no project: the PC page lists them all in its sidebar, so the phone has to
+        // list them too, or the two windows show a different set of conversations (the user's
+        // complaint); opened here they keep their id (openSession line 182) instead of forking
+        val loose = sessions.filter {
+            it.jsonObject["project_id"]?.jsonPrimitive?.contentOrNull.isNullOrEmpty()
+        }.sortedByDescending { it.jsonObject["ts"]?.jsonPrimitive?.longOrNull ?: 0L }
+        if (loose.isNotEmpty()) {
+            Text("Chats without a project", style = MaterialTheme.typography.headlineSmall)
+            Text("The same chats the PC page lists - tap one to keep it going on the phone.",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            loose.forEach { c ->
+                val co = c.jsonObject
+                val cid = co["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                val title = co["title"]?.jsonPrimitive?.contentOrNull ?: "(no title)"
+                val n = co["n"]?.jsonPrimitive?.intOrNull ?: 0
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { scope.launch { model.openSession(cid, title, null); onOpenChat() } }
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(title, style = MaterialTheme.typography.bodyMedium)
+                        Text("$n messages", style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = {
+                        scope.launch {
+                            try { api.sessionDelete(cid); refresh() } catch (e: Exception) { err = e.message }
+                        }
+                    }) { Icon(Icons.Default.Delete, "Delete chat") }
                 }
             }
         }
