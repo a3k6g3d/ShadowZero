@@ -1487,6 +1487,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <p class="set-help">When ShadowZero has used its tools it closes the task with what it did, what is not done or not verified and, only if it needs you, one question with buttons for the answers. Off: it ends with a plain message as before. Takes effect in a new chat (the instruction is part of the start of the prompt).</p>
           <label class="set-toggle"><input type="checkbox" id="set-auto-rollover" onchange="setAutoRollover(this.checked)"> Auto-rollover to a new chat with notes when context fills up</label>
           <p class="set-help">When a long task hits the context limit or nears capacity during tool use, ShadowZero saves the old chat, carries your pinned Notes and a short handoff summary into a fresh conversation, and continues automatically.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-ctx-snapshot" onchange="setCtxSnapshotOn(this.checked)"> Condense older messages into a state snapshot when the context passes 65%</label>
+          <p class="set-help">ShadowZero writes a structured summary of the older part of the chat (goal, rules, decisions, what is done, facts, next steps) and from then on reads that, your first message word for word and the recent messages, instead of every older message cut to a line. The chat keeps every message; it can read any of them again. Off: older messages are only shortened, as before.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-extract-on" onchange="setExtractOn(this.checked)"> Let ShadowZero read big files in parts (the extract tool)</label>
+          <p class="set-help">For a question about a long log or a big file, each part is read by a separate request that sees only that part, and only what answers the question comes back into the chat. About 20 seconds per 30,000 characters.</p>
         </div>
         <div class="dcard" id="set-card-tools">
           <h3>Windows Tools <span class="tag" id="set-tools-tag">OFF</span></h3>
@@ -1721,6 +1725,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       <div class="modal-field">
         <label for="project-desc-input">Notes (optional)</label>
         <input class="modal-input" id="project-desc-input" type="text" maxlength="300" placeholder="Short description of this job or goal">
+      </div>
+      <div class="modal-field">
+        <label for="project-memory-input">Project memory (optional)</label>
+        <textarea class="modal-input" id="project-memory-input" rows="6" maxlength="6000" placeholder="Rules, decisions and facts every chat in this project should start with, e.g. &quot;Test servers use port 8091; never touch 8081.&quot; ShadowZero can update it too."></textarea>
       </div>
       <div class="modal-actions">
         <button type="button" class="modal-btn danger" id="project-delete-btn" style="display:none" onclick="deleteProjectFromModal()">Delete project</button>
@@ -2112,6 +2120,138 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         text: { type: 'string', description: 'The new notes in full (replaces the old ones)' },
         append: { type: 'string', description: 'Text to add at the end of the notes' } } }
     };
+    // ---- Project memory (STATUS 203): rules, decisions and facts that hold for every chat of a project, kept with the project (projects.json `memory`), put in the
+    // system prompt of each of its chats and changed by the model with project_memory or by the user in the project's Edit dialog.  A chat keeps the copy it started
+    // with (like frozenMemory), so a change mid-chat does not change the start of the prompt and make the server read the whole conversation again.
+    const PROJECT_MEMORY_MAX = 6000;
+    let frozenProjectMemory = null;
+    const PROJECT_MEMORY_TOOL = {
+      name: 'project_memory',
+      description: 'The memory of the project this chat belongs to: rules, decisions, constraints, schemas and facts that every chat of the project should start with (it is part of their system prompt). ' +
+        'Keep it short and lasting - not this task\'s progress (that goes in notes). With text it is replaced, with append a line is added, with neither it is returned. At most ' + PROJECT_MEMORY_MAX + ' characters. ' +
+        'A change applies to the next chat of the project; this chat keeps the copy it started with.',
+      input_schema: { type: 'object', properties: {
+        text: { type: 'string', description: 'The new project memory in full (replaces it)' },
+        append: { type: 'string', description: 'A line to add at the end' } } }
+    };
+    function currentProject() { return currentProjectId ? projects.find(x => x.id === currentProjectId) || null : null; }
+    function projectMemoryBlock() {
+      const p = currentProject();
+      const m = p && typeof p.memory === 'string' ? p.memory.trim() : '';
+      return m ? `[Project "${p.name || 'this project'}" memory - holds for every chat of this project; change it with project_memory]\n${m}` : '';
+    }
+    async function runProjectMemoryTool(args) {
+      const a = args || {};
+      const p = currentProject();
+      if (!p) return { name: 'project_memory', output: 'error: this chat is not in a project, so there is no project memory. Use notes for this task, or memory_save for something about the user.', is_error: true };
+      const now = typeof p.memory === 'string' ? p.memory : '';
+      let next;
+      if (typeof a.text === 'string') next = a.text.trim();
+      else if (typeof a.append === 'string' && a.append.trim()) next = now ? now.replace(/\s+$/, '') + '\n' + a.append.trim() : a.append.trim();
+      else return { name: 'project_memory', output: now ? `The memory of project "${p.name}" (${now.length} characters):\n${now}` : `The memory of project "${p.name}" is empty.`, is_error: false };
+      if (next.length > PROJECT_MEMORY_MAX) return { name: 'project_memory', output: `error: nothing was saved: it would be ${next.length} characters and the limit is ${PROJECT_MEMORY_MAX}. Keep only what every chat of the project needs; put details in a vault note.`, is_error: true };
+      if (frozenProjectMemory === null) frozenProjectMemory = projectMemoryBlock();   // this chat keeps what it started with
+      try {
+        const r = await fetch('/v1/projects/' + encodeURIComponent(p.id), { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory: next }) });
+        if (!r.ok) return { name: 'project_memory', output: 'error: the server did not save it: ' + (await r.text()).slice(0, 200), is_error: true };
+        const row = await r.json().catch(() => null);
+        p.memory = row && typeof row.memory === 'string' ? row.memory : next;
+      } catch (e) {
+        return { name: 'project_memory', output: 'error: could not reach the server', is_error: true };
+      }
+      return { name: 'project_memory', output: `Project memory saved (${next.length} of ${PROJECT_MEMORY_MAX} characters). New chats of "${p.name}" start with it; this chat keeps the copy it started with.`, is_error: false };
+    }
+    // ---- extract (STATUS 203): a question about a file or an earlier tool output too big to read whole.  The page reads it whole (POST /v1/tools/source), cuts it
+    // into parts of EXTRACT_PART_CHARS on line boundaries with line numbers, and asks the model about each part in a request of its own (no chat, no tools, no
+    // thinking: a worker that sees only that part and the question); only what the parts found - quoted lines with their numbers - comes back to the chat, combined
+    // by one more request when it is long.  The requests run between steps, when the engine is free.  Settings switch.
+    const EXTRACT_PART_CHARS = 30000;
+    const EXTRACT_MAX_PARTS = 50;
+    const EXTRACT_OUT_CHARS = 12000;
+    let extractOn = localStorage.getItem('shadow_extract_on') !== 'false';
+    function setExtractOn(on) { extractOn = !!on; localStorage.setItem('shadow_extract_on', extractOn); }
+    const EXTRACT_TOOL = {
+      name: 'extract',
+      description: 'Ask a question about a file or an earlier tool output that is too big to read whole (a long log, a big source file, a large command output). ' +
+        'It is read in parts of about ' + EXTRACT_PART_CHARS + ' characters, each by a separate call that sees only that part and your question, and only what they find comes back to you, as quoted lines with their line numbers - the rest never enters this conversation. ' +
+        'Use it instead of paging through a big file with read_file; use grep when you know the exact text. Takes about 20 seconds a part.',
+      input_schema: { type: 'object', properties: {
+        question: { type: 'string', description: 'What to find or answer, specific (e.g. "every error after the restart, with its time" or "where is the KV cache sized, and from what")' },
+        path: { type: 'string', description: 'The file to read' },
+        id: { type: 'integer', description: 'Instead of a file: an earlier tool output, by its number as in "(output #12)"' } },
+        required: ['question'] }
+    };
+    const EXTRACT_WORKER = 'You read one part of a larger text for someone who cannot see it and has a question about the whole text. ' +
+      'Reply with only what in THIS part answers or bears on the question: the relevant lines quoted exactly with their line numbers (as "123| text"), and at most one short sentence on what they show. ' +
+      'Never answer from outside the text and never guess. If nothing in this part bears on the question, reply with exactly: NONE';
+    function extractParts(text) {
+      const lines = String(text).split(/\r?\n/);
+      if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+      const parts = [];
+      let cur = [], curLen = 0, first = 1;
+      lines.forEach((l, i) => {
+        const row = String(i + 1).padStart(5) + '| ' + (l.length > EXTRACT_PART_CHARS ? l.slice(0, EXTRACT_PART_CHARS) + ' (line cut)' : l);
+        if (cur.length && curLen + row.length + 1 > EXTRACT_PART_CHARS) { parts.push({ from: first, to: i, text: cur.join('\n') }); cur = []; curLen = 0; first = i + 1; }
+        cur.push(row); curLen += row.length + 1;
+      });
+      if (cur.length) parts.push({ from: first, to: lines.length, text: cur.join('\n') });
+      return { parts, lines: lines.length };
+    }
+    async function extractAsk(messages, maxTokens, signal) {
+      const r = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+        body: JSON.stringify({ messages, stream: false, max_tokens: maxTokens, temperature: 0, chat_template_kwargs: { enable_thinking: false } }) });
+      if (!r.ok) throw new Error('the model answered ' + r.status + ': ' + (await r.text()).slice(0, 160));
+      const j = await r.json();
+      const c = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
+      return stripPlaceholderCalls(stripToolCalls(c.replace(/<think>[\s\S]*?<\/think>/g, ''))).text.trim();
+    }
+    async function runExtractTool(args, signal) {
+      const a = args || {};
+      const q = String(a.question || '').trim();
+      if (!q) return { name: 'extract', output: 'error: give the question to answer from the text (question)', is_error: true };
+      let src;
+      try {
+        const r = await fetch('/v1/tools/source', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+          body: JSON.stringify(a.id !== undefined && a.id !== null && a.id !== '' ? { id: Number(a.id) } : { path: a.path }) });
+        if (!r.ok) {
+          let m = await r.text();
+          try { const j = JSON.parse(m); m = (j.error && j.error.message) || m; } catch (_) {}
+          return { name: 'extract', output: 'error: ' + m, is_error: true };
+        }
+        src = await r.json();
+      } catch (e) {
+        if (signal && signal.aborted) return { name: 'extract', output: 'Cancelled by user.', is_error: true, aborted: true };
+        return { name: 'extract', output: 'error: could not reach the server', is_error: true };
+      }
+      const { parts, lines } = extractParts(src.text || '');
+      if (!parts.length) return { name: 'extract', output: `${src.label} is empty.`, is_error: false };
+      if (parts.length > EXTRACT_MAX_PARTS) return { name: 'extract', output: `error: ${src.label} would be ${parts.length} parts (at most ${EXTRACT_MAX_PARTS}): narrow it first (grep for the part you need, or a line range)`, is_error: true };
+      const found = [], failedParts = [];
+      for (let k = 0; k < parts.length; k++) {
+        if (signal && signal.aborted) return { name: 'extract', output: 'Cancelled by user.', is_error: true, aborted: true };
+        const pt = parts[k];
+        try {
+          const ans = await extractAsk([{ role: 'system', content: EXTRACT_WORKER },
+            { role: 'user', content: `Question: ${q}\n\nPart ${k + 1} of ${parts.length} of ${src.label} (lines ${pt.from}-${pt.to} of ${lines}):\n${pt.text}\n\nQuestion again: ${q}` }], 800, signal);
+          if (ans && !/^\W*NONE\W*$/i.test(ans)) found.push(`--- part ${k + 1} (lines ${pt.from}-${pt.to})\n${ans}`);
+        } catch (e) {
+          if (signal && signal.aborted) return { name: 'extract', output: 'Cancelled by user.', is_error: true, aborted: true };
+          failedParts.push(`${k + 1} (${e && e.message ? e.message : e})`);
+        }
+      }
+      let body = found.join('\n\n');
+      if (body.length > EXTRACT_OUT_CHARS * 0.75 && found.length > 1) {
+        try {
+          const merged = await extractAsk([{ role: 'system', content: 'Combine findings from the parts of one text into one answer to the question. Keep the quoted lines and their line numbers exactly, drop repeats, keep the order of the text. Never add anything that is not in the findings.' },
+            { role: 'user', content: `Question: ${q}\n\nFindings from ${found.length} of ${parts.length} parts of ${src.label}:\n\n${body.slice(0, 90000)}` }], 2500, signal);
+          if (merged.length > 100) body = merged;
+        } catch (_) {}
+      }
+      if (body.length > EXTRACT_OUT_CHARS) body = body.slice(0, EXTRACT_OUT_CHARS) + '\n(cut: ask a narrower question)';
+      const headLine = `extract from ${src.label} (${lines} lines, read in ${parts.length} part${parts.length === 1 ? '' : 's'}): ${found.length} part${found.length === 1 ? '' : 's'} had something` +
+        (failedParts.length ? `; part(s) ${failedParts.join(', ')} could not be read` : '') + '.';
+      return { name: 'extract', output: found.length ? headLine + '\n\n' + body : headLine + ' Nothing in it bears on: ' + q, is_error: false };
+    }
     function renderNotes() {
       const t = document.getElementById('notes-text');
       if (document.activeElement !== t) t.value = scratchpad;
@@ -2262,7 +2402,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const dlg = document.getElementById('pc-control-modal');
       if (dlg) dlg.addEventListener('close', () => { dlg.returnValue = ''; });
     })();
-    function requestTools() { return filterRequestTools(availableTools, finishOn, !!pcControlState.enabled); }
+    function requestTools() {
+      return filterRequestTools(availableTools, finishOn, !!pcControlState.enabled)
+        .filter(t => (t.name !== 'project_memory' || !!currentProject()) && (t.name !== 'extract' || extractOn));
+    }
     const FINISH_HINT = 'End a task that used your tools with one call to finish (alone, after you have seen the results of your other calls), not with a closing message. ' +
       'done: what you actually did, a short item a line. pending: what is NOT done, NOT tested or NOT verified, an item a line (say so if you did not run the code; never claim what you did not run). ' +
       'question and options: only if you cannot go on without the user (the answers a line each, your recommendation first, then the real alternatives; the page adds a Not now button). ' +
@@ -2358,7 +2501,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         try {
           const res = await fetch('/v1/tools');
           if (res.ok) {
-            availableTools = (await res.json()).concat([NOTES_TOOL]);
+            availableTools = (await res.json()).concat([NOTES_TOOL, PROJECT_MEMORY_TOOL, EXTRACT_TOOL]);
           }
         } catch (_) {}
         finally { toolsLoading = null; }
@@ -2722,7 +2865,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     const baseName = p => String(p === undefined || p === null ? '' : p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p);
     const clipText = (s, n) => { s = String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
     function toolKind(name) {
-      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', notes: 'notes', note_write: 'vault', note_read: 'vault', note_search: 'vault' }[name] || 'other';
+      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', notes: 'notes', project_memory: 'notes', extract: 'read', note_write: 'vault', note_read: 'vault', note_search: 'vault' }[name] || 'other';
     }
     // [verb, target, target is code]
     function toolStep(tc) {
@@ -2931,6 +3074,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     async function executeLocalTool(name, args, signal) {
       if (name === 'notes') return runNotesTool(args);
+      if (name === 'project_memory') return runProjectMemoryTool(args);
+      if (name === 'extract') return runExtractTool(args, signal);
       if (name === 'recall' && args && typeof args === 'object') {
         const noId = args.id === undefined || args.id === null || args.id === '';
         if (args.message !== undefined && args.message !== null && args.message !== '') return recallMessages(args);
@@ -3221,6 +3366,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       currentProjectId = (typeof projectId === 'string' && projectId) ? projectId : null;
       rememberLastContext();
       frozenMemory = null;
+      frozenProjectMemory = null;
       sendQueue.length = 0;
       queuePaused = false;
       renderQueue();
@@ -3229,6 +3375,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       renderProjectsList();
       history.length = 0;
       scratchpad = '';
+      ctxSnapshot = null;
+      lastPromptUsed = 0;
       renderNotes();
       attachments.length = 0;
       renderTray();
@@ -3405,6 +3553,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (lastUser && lastUser !== firstUser) parts.push(`Latest request: ${lastUser}`);
       if (recent.length) parts.push(`Most recent steps:\n${recent.slice(-8).join('\n')}`);
       if (lastAsst) parts.push(`Last assistant note: ${lastAsst}`);
+      if (ctxSnapshot && ctxSnapshot.text) parts.push(`State snapshot you wrote earlier in that chat (of its messages m0-m${ctxSnapshot.upto - 1}):\n${ctxSnapshot.text}`);
       parts.push(oldNotes && String(oldNotes).trim()
         ? 'Your pinned Notes are preserved at the end of this prompt. Continue from where the previous chat left off without redoing completed work.'
         : 'Continue from where the previous chat left off without redoing completed work.');
@@ -3442,7 +3591,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       inputEl.value = '';
       inputEl.style.height = 'auto';
 
-      if (history.length === 0) frozenMemory = memoryBlock();
+      if (history.length === 0) { frozenMemory = memoryBlock(); frozenProjectMemory = projectMemoryBlock(); }
       const sentFiles = attachments.map(a => a.name);
       history.push({ role: 'user', content: withAttachments(text) });
       attachments.length = 0;
@@ -3490,9 +3639,12 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         await saveCurrent();
         currentChatId = null;
         frozenMemory = memoryBlock();
+        frozenProjectMemory = projectMemoryBlock();   // the new chat starts with the project's memory as it is now
         history.length = 0;
         history.push({ role: 'user', content: handoffPrompt });
         scratchpad = carriedNotes;
+        ctxSnapshot = null;
+        lastPromptUsed = 0;
         renderNotes();
         attachments.length = 0;
         renderTray();
@@ -3580,6 +3732,12 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         let isThinking = false;
 
         if (toolsEnabled && availableTools.length === 0) await loadTools();
+        if (!nudgeMsgs.length && shouldSnapshot()) {
+          msgContent.innerHTML = '<span class="reading-note">Condensing older messages into a state snapshot...</span><span class="cursor-blink"></span>';
+          const sn = await takeSnapshot(currentAbortController ? currentAbortController.signal : undefined);
+          if (chatEpoch !== runEpoch) break;
+          if (sn) { timingInfo.textContent = sn; saveCurrent(); }
+        }
         const payloadMessages = [];
         const sys = systemPrompt();
         if (sys) payloadMessages.push({ role: 'system', content: sys });
@@ -3807,6 +3965,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           }
           // Aggregate tokens and speed across steps into one summary footer inside the single assistant bubble.
           if (lastTimings) updateCtxPill(lastTimings);
+          if (lastTimings) lastPromptUsed = (Number(lastTimings.prompt_n) || 0) + (Number(lastTimings.cache_n) || 0) + (Number(lastTimings.predicted_n) || 0);
           if (lastTimings && lastTimings.predicted_n) {
             const t = lastTimings;
             aggTimings.predN += Number(t.predicted_n) || 0;
@@ -4400,6 +4559,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const snapArchived = !!(existing && existing.archived);
       const snapHist = JSON.parse(JSON.stringify(history));
       const snapNotes = scratchpad;
+      const snapSnapshot = ctxSnapshot;
       let savedId = snapId;
       // merge-on-save: refetch the server's copy of this chat and append ONLY the page's own new
       // turns INTO it instead of overwriting it with the page's whole history, so this page and
@@ -4444,6 +4604,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       }
       try {
         const payload = { history: outHist, notes: snapNotes, id: snapId };
+        if (snapSnapshot) payload.snapshot = snapSnapshot;
         if (snapProjectId !== null) payload.project_id = snapProjectId;
         const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shadow-client': liveClient },
           body: JSON.stringify(payload) });
@@ -4616,6 +4777,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const descEl = document.getElementById('project-desc-input');
       nameEl.value = p ? (p.name || '') : '';
       descEl.value = p ? (p.description || '') : '';
+      document.getElementById('project-memory-input').value = p ? (p.memory || '') : '';
       if (!dlg.open) dlg.showModal();
       nameEl.focus();
       nameEl.select();
@@ -4629,6 +4791,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (e) e.preventDefault();
       const name = (document.getElementById('project-name-input').value || '').trim();
       const description = (document.getElementById('project-desc-input').value || '').trim();
+      const memory = (document.getElementById('project-memory-input').value || '').trim().slice(0, PROJECT_MEMORY_MAX);
       if (!name) return;
       const wasAssign = pendingAssignAfterCreate;
       const assignChat = assignTargetChatId;
@@ -4638,7 +4801,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           const r = await fetch('/v1/projects/' + encodeURIComponent(editingProjectId), {
             method: 'PUT',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ name, description })
+            body: JSON.stringify({ name, description, memory })
           });
           if (r.ok) {
             await refreshProjects();
@@ -4652,6 +4815,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           });
           if (r.ok) {
             const created = await r.json();
+            if (created && created.id && memory) {
+              await fetch('/v1/projects/' + encodeURIComponent(created.id), { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory }) }).catch(() => {});
+            }
             if (created && created.id) {
               openProjects.add(created.id);
               saveOpenProjects();
@@ -4821,6 +4987,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       rememberLastContext();
       if (currentProjectId) { openProjects.add(currentProjectId); saveOpenProjects(); }
       frozenMemory = null;
+      frozenProjectMemory = null;
       sendQueue.length = 0;
       queuePaused = false;
       renderQueue();
@@ -4828,6 +4995,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       history.length = 0;
       history.push(...JSON.parse(JSON.stringify(c.history)));
       scratchpad = c.notes || '';
+      ctxSnapshot = validSnapshot(c.snapshot, history.length);
+      lastPromptUsed = 0;
       renderNotes();
       attachments.length = 0;
       renderTray();
@@ -4951,6 +5120,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       history.length = 0;
       history.push(...JSON.parse(JSON.stringify(c.history)));
       scratchpad = c.notes || '';
+      ctxSnapshot = validSnapshot(c.snapshot, history.length);
       renderNotes();
       if (grew && n > 0) {
         for (let i = n; i < history.length; i++) renderSaved(history[i], i, history);
@@ -5278,7 +5448,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     function systemPrompt() {
       // a saved persona that still carries the old one-piece text has the mechanics in it already
       const rules = toolsEnabled && !(currentPersona || '').includes('Your context window is small.') ? ENGINE_RULES : '';
-      return [(currentPersona || '').trim(), rules, frozenMemory !== null ? frozenMemory : memoryBlock(), finishActive() ? FINISH_HINT : ''].filter(Boolean).join('\n\n');
+      return [(currentPersona || '').trim(), rules, frozenMemory !== null ? frozenMemory : memoryBlock(),
+        frozenProjectMemory !== null ? frozenProjectMemory : projectMemoryBlock(), finishActive() ? FINISH_HINT : ''].filter(Boolean).join('\n\n');
     }
     async function loadMemory() {
       try { const r = await fetch('/v1/memory'); if (r.ok) memories = await r.json(); } catch (_) {}
@@ -5445,6 +5616,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-mem-on').checked = memoryOn;
       document.getElementById('set-finish-on').checked = finishOn;
       document.getElementById('set-auto-rollover').checked = autoRollover;
+      document.getElementById('set-ctx-snapshot').checked = ctxSnapshotOn;
+      document.getElementById('set-extract-on').checked = extractOn;
       loadMemory();
       loadVault();
       pairRefresh();
@@ -5640,11 +5813,117 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     // default (STATUS 126): a 600-character preview and a working set of 45% of the room; localStorage shadow_ctx_old=1 brings back the old 160 / 30%
     let ctxPreviewChars = 600, ctxWorkShare = 0.45;
     try { if (localStorage.getItem('shadow_ctx_old') === '1') { ctxPreviewChars = 160; ctxWorkShare = 0.3; } } catch (_) {}
+    // ---- State snapshot (STATUS 203): when the last request filled SNAPSHOT_AT of the window, the model writes a structured snapshot of the older part of the chat
+    // (goal, rules, decisions, done, facts, next steps) and from then on the request carries the snapshot, the user's first (and latest) message word for word and
+    // the recent messages, instead of the older messages folded into 160-character lines.  The chat file keeps every message (recall message=N still reads them);
+    // the snapshot is saved with the chat ({upto, text}).  It is written by one request on the same messages as the next step plus a closing request, so the
+    // server's cached prompt covers it and only the snapshot is generated; it changes the start of what is sent once, not a little every step.  Settings switch.
+    const SNAPSHOT_AT = 0.65;          // of the window, measured on the last request (prompt + cached + generated)
+    const SNAPSHOT_KEEP = 0.25;        // of the room, the newest messages kept whole after a snapshot
+    const SNAPSHOT_MAX_CHARS = 6000;
+    let ctxSnapshotOn = localStorage.getItem('shadow_ctx_snapshot') !== 'false';
+    function setCtxSnapshotOn(on) { ctxSnapshotOn = !!on; localStorage.setItem('shadow_ctx_snapshot', ctxSnapshotOn); }
+    let ctxSnapshot = null;            // {upto, text, at}: messages m0..m(upto-1) are summed up by text
+    let lastPromptUsed = 0;            // tokens of the last request of this chat
+    let snapshotRetry = null;          // {id, at}: a snapshot that failed is tried again in that chat only once it has `at` messages
+    function validSnapshot(s, n) {
+      return s && typeof s.text === 'string' && s.text.trim() && Number.isInteger(s.upto) && s.upto > 0 && s.upto < n ? { upto: s.upto, text: s.text, at: s.at || 0 } : null;
+    }
+    // where the kept part starts: the newest messages up to SNAPSHOT_KEEP of the room (at least 4), never starting at a tool result (it stays with its call)
+    function snapshotCut(hist, room) {
+      const size = m => Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
+      let n = hist.length, used = 0;
+      while (n > 0 && (hist.length - n < 4 || used + size(hist[n - 1]) <= room * SNAPSHOT_KEEP)) { used += size(hist[n - 1]); n--; }
+      while (n > 0 && hist[n] && hist[n].role === 'tool') n--;
+      return n;
+    }
+    function shouldSnapshot() {
+      if (!ctxSnapshotOn || !serverCtx || lastPromptUsed < serverCtx * SNAPSHOT_AT || history.length < 8) return false;
+      if (snapshotRetry && snapshotRetry.id === currentChatId && history.length < snapshotRetry.at) return false;
+      const cut = snapshotCut(history, Math.max(6000, (serverCtx - 3800) * 3));
+      return cut >= (ctxSnapshot ? ctxSnapshot.upto : 0) + 2;
+    }
+    function snapshotRequest(cut) {
+      return `STOP THE TASK FOR ONE REPLY. [Context checkpoint from the page, not a message from the user.] Tools are switched off for this reply: any tool call is thrown away and nothing runs. Write only the snapshot.
+The conversation is getting long. Messages m0-m${cut - 1} will be replaced by the state snapshot you write now; messages from m${cut} on stay as they are, and the user's first message is kept word for word. Any old message can still be read in full with recall message=N.
+Write what you need to carry on the work without them, under exactly these headings, as short lines (paths, line numbers, commands, numbers and names exactly):
+## Goal
+(what the user asked for, including any change they made to it)
+## Rules and constraints
+(everything the user, the project or the tools said must or must not be done)
+## Decisions
+(what was decided, and why in a few words)
+## Done
+(what is finished, and whether it was tested or verified; files changed)
+## Facts
+(what was found out that is still needed: paths, line numbers, errors, measurements, ids)
+## Next steps
+(what was in progress and what comes next, in order)
+## Open questions
+Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MAX_CHARS - 1000} characters. No preamble: your reply must start with the line '## Goal'.`;
+    }
+    // writes a snapshot; a line for the status bar, or null (nothing changes: the older messages are folded as before)
+    async function takeSnapshot(signal) {
+      const room = Math.max(6000, (serverCtx - 3800) * 3);
+      const cut = snapshotCut(history, room);
+      if (cut < (ctxSnapshot ? ctxSnapshot.upto : 0) + 2) return null;
+      const ctx = withNotes(buildContextMessages(history));
+      const sys = systemPrompt();
+      const t0 = performance.now();
+      const ask = async messages => {
+        const r = await fetch('/v1/chat/completions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+          body: JSON.stringify({ messages, stream: false, max_tokens: 2000, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } })
+        });
+        if (!r.ok) return '';
+        const j = await r.json();
+        const text = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
+        return stripPlaceholderCalls(stripToolCalls(text.replace(/<think>[\s\S]*?<\/think>/g, ''))).text.trim();
+      };
+      const isSnapshot = t => t.length >= 200 && /(^|\n)##\s*\w/.test(t);
+      try {
+        // the request closes the same messages the next step sends (the server can reuse their prompt); a model deep in a task may answer it with a tool call
+        // anyway (seen once on the user's 860-message chat), so a second try hands the conversation over as a transcript to a writer that only summarizes
+        let text = await ask([...(sys ? [{ role: 'system', content: sys }] : []), ...ctx, { role: 'user', content: snapshotRequest(cut) }]);
+        let second = false;
+        if (!isSnapshot(text)) {
+          second = true;
+          const body = m => (typeof m.content === 'string' ? m.content : (m.content || []).map(p => p.text || '[picture]').join('\n'));
+          const tr = ctx.map(m => `<${m.role}>\n${body(m)}\n</${m.role}>`).join('\n');
+          text = await ask([{ role: 'system', content: 'You write the state snapshot of a conversation between a user and an AI agent that uses tools, so the agent can carry on without the old messages. You only write the snapshot; you never call tools and never continue the task.' },
+            { role: 'user', content: `<conversation>\n${tr}\n</conversation>\n\n` + snapshotRequest(cut).replace(/^STOP THE TASK[^\n]*\n/, '') }]);
+        }
+        if (!isSnapshot(text)) { snapshotRetry = { id: currentChatId, at: history.length + 10 }; return null; }   // not a snapshot: keep folding as before
+        if (text.length > SNAPSHOT_MAX_CHARS) text = text.slice(0, SNAPSHOT_MAX_CHARS) + '\n(cut at ' + SNAPSHOT_MAX_CHARS + ' characters)';
+        ctxSnapshot = { upto: cut, text, at: Date.now() };
+        lastPromptUsed = 0;   // measured again on the next request
+        return `Condensed messages 1-${cut} into a state snapshot (${text.length} characters, ${((performance.now() - t0) / 1000).toFixed(1)} s${second ? ', second try' : ''}).`;
+      } catch (_) {
+        if (!(signal && signal.aborted)) snapshotRetry = { id: currentChatId, at: history.length + 10 };
+        return null;
+      }
+    }
+    // the head that stands for messages m0..m(upto-1): the user's first (and latest, when it is in that part) message word for word, then the snapshot
+    function snapshotHead(hist, snap) {
+      const users = [];
+      for (let i = 0; i < snap.upto; i++) if (hist[i].role === 'user') users.push(i);
+      const say = i => messageText(hist[i]).trim().slice(0, 4000);
+      let head = `[State snapshot of messages m0-m${snap.upto - 1}, written by you when the conversation grew long; those messages are not shown any more - read one again with recall message=N]`;
+      if (users.length) head += `\n\n[The user's first message (m${users[0]}), word for word]\n${say(users[0])}`;
+      const lastUser = hist.slice(snap.upto).some(m => m.role === 'user') ? -1 : users[users.length - 1];
+      if (lastUser !== undefined && lastUser >= 0 && lastUser !== users[0]) head += `\n\n[The user's latest message (m${lastUser}), word for word]\n${say(lastUser)}`;
+      return head + '\n\n[Snapshot]\n' + snap.text;
+    }
+
     function buildContextMessages(hist) {
       const size = m => Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
       const room = Math.max(6000, (serverCtx - 3800) * 3); // system prompt + tool schemas + reply headroom
-      const cloned = hist.map(m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p }))
-        : (m.role === 'assistant' && typeof m.content === 'string' ? stripPlaceholderCalls(m.content).text : m.content) }));
+      const clone = m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p }))
+        : (m.role === 'assistant' && typeof m.content === 'string' ? stripPlaceholderCalls(m.content).text : m.content) });
+      // with a state snapshot: one user message standing for m0..m(upto-1), then the messages after it (cloned[k] is hist[off + k] for k >= 1)
+      const snap = ctxSnapshotOn && hist === history ? validSnapshot(ctxSnapshot, hist.length) : null;
+      const off = snap ? snap.upto - 1 : 0;
+      const cloned = snap ? [{ role: 'user', content: snapshotHead(hist, snap) }, ...hist.slice(snap.upto).map(clone)] : hist.map(clone);
       let total = cloned.reduce((n, m) => n + size(m), 0);
       if (total <= room * 0.8) return cloned;
 
@@ -5674,7 +5953,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
         const preview = raw.length > ctxPreviewChars ? raw.slice(0, ctxPreviewChars) + '…' : raw;
         m.content = num
           ? `<tool_response>\n[earlier tool output #${num[1]} (${was} chars), shortened to save context; it began: ${preview} - call recall with id ${num[1]} to read it again (a line range, or a text to search for)]\n</tool_response>`
-          : `<tool_response>\n[earlier tool output (${was} chars), shortened to save context; it began: ${preview} - call recall with message ${i} to read it in full]\n</tool_response>`;
+          : `<tool_response>\n[earlier tool output (${was} chars), shortened to save context; it began: ${preview} - call recall with message ${i + off} to read it in full]\n</tool_response>`;
         total -= was - m.content.length;
         shortenedTools++;
       }
@@ -5682,8 +5961,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       // Stage 2: Fold oldest user/assistant/tool turn groups into a bounded rolling summary
       const bullets = [];
       let foldedTurns = 0;
-      let base = 0;   // the number of `hist` of the first message still in `cloned` (the fold takes messages off the front)
-      while (cloned.length > 2 && total > room * 0.72) {
+      let base = off;   // the number of `hist` of the first message still in `cloned` (the fold takes messages off the front); with a snapshot cloned[0] is its head
+      while (!snap && cloned.length > 2 && total > room * 0.72) {
         let nextUser = 1;
         while (nextUser < cloned.length && cloned[nextUser].role !== 'user') nextUser++;
         const remainingUsers = cloned.slice(nextUser).filter(m => m.role === 'user').length;

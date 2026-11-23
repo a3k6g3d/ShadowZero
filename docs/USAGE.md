@@ -180,6 +180,21 @@ A task that used tools should end with what is finished, what is **not** done or
 - **Chat page:** when the tools are on and the server offers `finish`, the system prompt gets a short instruction (after the persona and memory: a saved persona gets it too) and the model closes a task by calling `finish`. The page draws the call as a status card (Done / Not done / not verified / Needs your answer, with one button per option that sends that answer), ends the turn without another model step, and draws the same card again when the chat is reopened. A `finish` that comes with other tool calls, or says nothing, is refused as a tool result and the task goes on. A plain question, or a chat with the tools off, is unchanged: no instruction, no tool, no card. Settings -> Task status turns it off for the page (a new chat; `shadow_finish_on` in local storage), `SHADOWZERO_FINISH_TOOL=0` turns it off for the server.
 - **API clients:** `finish` is a normal function tool. A client that lists it in `tools` gets it back as a `tool_calls` entry; executing it through `/v1/tools/execute` returns an acknowledgement (`Status recorded; ...`), and the status is the call's own arguments. The server does not add the tool or the instruction to a request that did not list it, so headless harnesses are unchanged unless they take the tool from `/v1/tools`.
 
+## Long chats: what the model reads (STATUS 203)
+
+The chat page keeps the context the model reads small and ordered, so a long task does not lose its instructions in the middle of a full window:
+
+| layer | what it holds | where it goes in the request | changed by |
+|---|---|---|---|
+| **Project memory** | rules, decisions and facts for every chat of a project (`memory` in `projects.json`, at most 6,000 characters) | the system prompt, as the chat found it when it started (a change applies to the next chat, so the start of the prompt never changes mid-chat) | the project's Edit dialog; the model's `project_memory` tool (offered only in a project chat) |
+| **State snapshot** | a structured summary of the older part of the chat (Goal, Rules and constraints, Decisions, Done, Facts, Next steps, Open questions), plus the user's first (and latest) message word for word | the first message, standing for every message before its cut | the model, once the last request used 65% of the window; the newest messages (a quarter of the room) stay whole; written again when the window fills up again |
+| **Pinned notes** | this task's plan and progress (6,000 characters) | the end of the last message (the start of the prompt stays the same, so the server's cached prompt is reused) | the notes box; the `notes` tool |
+| **Recent messages** | the conversation since the snapshot | as they are; older tool outputs shortened with a `recall` pointer when the room runs low | - |
+
+The chat file keeps every message: `recall message=N` reads any of them again. The snapshot is saved with the chat and carried into an automatic rollover's first message. Settings -> Task status turns the snapshot off (`shadow_ctx_snapshot` in local storage: older messages are then only shortened and folded into one-line summaries, as before).
+
+**`extract`** (a page tool, Settings -> Task status, `shadow_extract_on`): a question about a file (`path`) or an earlier tool output (`id`) too big to read whole. The page reads it whole (`POST /v1/tools/source`, this PC only, at most 1,500,000 characters), cuts it into parts of 30,000 characters on line boundaries with line numbers, and asks the model about each part in a request of its own that sees only that part and the question (no chat, no tools, no thinking); only the quoted lines the parts found come back into the chat, combined by one more request when they are long. About 20 seconds a part.
+
 ## The notes vault: notes that outlast a chat
 
 The pinned notes of a chat (the notes box, the `notes` tool) are shown to the model at the end of every request, so they are capped at 6,000 characters. Anything longer or lasting goes in the **notes vault** (STATUS 188): a folder of markdown files, one sub-folder a project (`General` for a chat outside a project), which is an Obsidian vault as it is (Obsidian: *Open folder as vault*, then read, edit, link and graph the notes; ShadowZero reads the changes).

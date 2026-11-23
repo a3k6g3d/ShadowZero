@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const KEEP_SESSIONS: usize = 200;
+/// Characters a project's memory may hold (the page's project_memory tool says the same).
+pub const PROJECT_MEMORY_MAX: usize = 6000;
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Every change to the store goes through this lock (STATUS 199).  Each one reads the index (or
@@ -507,6 +509,18 @@ fn update_project_in(base: &Path, id: &str, body: &Value) -> Result<Value, Strin
     if let Some(arch) = body.get("archived").and_then(Value::as_bool) {
         pr["archived"] = Value::Bool(arch);
     }
+    // the project's memory: constraints, decisions and facts every chat of the project starts with
+    // (the page puts it in the prompt and the model changes it with its project_memory tool, STATUS 203)
+    if let Some(mem) = body.get("memory").and_then(Value::as_str) {
+        let m: String = mem.trim().chars().take(PROJECT_MEMORY_MAX).collect();
+        if m.is_empty() {
+            if let Some(o) = pr.as_object_mut() {
+                o.remove("memory");
+            }
+        } else {
+            pr["memory"] = Value::String(m);
+        }
+    }
     pr["updated_ts"] = json!(now_ms());
     let updated = pr.clone();
     write_projects_in(base, &rows)?;
@@ -766,6 +780,25 @@ mod tests {
         save_in(&base, &json!({"history": [{"role": "user", "content": "third"}]})).unwrap();
         assert_eq!(list_in(&base).len(), 3);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_project_keeps_its_memory_capped_and_an_empty_one_removes_it() {
+        let base = temp_sessions_dir("proj-memory");
+        let p = create_project_in(&base, &json!({"name": "RSI"})).unwrap();
+        let pid = p["id"].as_str().unwrap().to_string();
+        let u = update_project_in(&base, &pid, &json!({"memory": "  Use the 8091 port for tests.\nNever touch 8081.  "})).unwrap();
+        assert_eq!(u["memory"], json!("Use the 8091 port for tests.\nNever touch 8081."));
+        assert_eq!(u["name"], json!("RSI"), "a memory change leaves the rest alone");
+        let long = "x".repeat(PROJECT_MEMORY_MAX + 50);
+        let u = update_project_in(&base, &pid, &json!({"memory": long})).unwrap();
+        assert_eq!(u["memory"].as_str().unwrap().chars().count(), PROJECT_MEMORY_MAX);
+        let row = read_projects_in(&base).into_iter().find(|r| r["id"] == json!(pid)).unwrap();
+        assert_eq!(row["memory"].as_str().unwrap().len(), PROJECT_MEMORY_MAX, "it is saved");
+        let u = update_project_in(&base, &pid, &json!({"memory": "   "})).unwrap();
+        assert!(u.get("memory").is_none());
+        let u = update_project_in(&base, &pid, &json!({"description": "d"})).unwrap();
+        assert!(u.get("memory").is_none() && u["description"] == json!("d"));
     }
 
     #[test]

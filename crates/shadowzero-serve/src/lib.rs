@@ -375,6 +375,23 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
             projects_api(req, &path).await
         }
         (&Method::POST, "/v1/tools/execute") => tool_execute(req, app.clone()).await,
+        // the whole text of a file or an earlier tool output, for the page's `extract` tool (STATUS 203); this machine only, like the tools themselves run here
+        (&Method::POST, "/v1/tools/source") => {
+            if !local {
+                error(StatusCode::FORBIDDEN, "only the page on this PC can read sources")
+            } else {
+                let bytes = match req.into_body().collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) => return Ok(error(StatusCode::BAD_REQUEST, &e.to_string())),
+                };
+                let args: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                match tokio::task::spawn_blocking(move || orchestrator::source_text(&args)).await {
+                    Ok(Ok((label, text))) => json_resp(StatusCode::OK, &json!({"label": label, "chars": text.chars().count(), "text": text})),
+                    Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
+                    Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                }
+            }
+        }
         (&Method::GET, "/v1/pc-control") => json_resp(StatusCode::OK, &pc_control::status_json()),
         (&Method::POST, "/v1/pc-control") => {
             if !local {

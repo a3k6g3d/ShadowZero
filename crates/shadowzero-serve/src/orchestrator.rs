@@ -397,6 +397,41 @@ pub fn coerce_arguments(name: &str, arguments: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Characters the page's `extract` tool may read from one source (about 40 of its parts).
+pub const SOURCE_MAX_CHARS: usize = 1_500_000;
+
+/// The whole text of a file (`path`) or of an earlier logged tool output (`id`), for the page's
+/// `extract` tool (STATUS 203): it splits the text into parts and asks the model about each part in a
+/// call of its own, so only what answers the question reaches the chat.  (label, text); an error
+/// when the source is missing or too big to read this way.
+pub fn source_text(args: &Value) -> Result<(String, String), String> {
+    let text = if let Some(id) = args.get("id").and_then(Value::as_u64) {
+        let t = toollog::load(id).ok_or_else(|| format!("no earlier tool output #{id}"))?;
+        (format!("tool output #{id}"), t)
+    } else if let Some(p) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(p);
+        let meta = path.metadata().map_err(|_| format!("file does not exist: {p}"))?;
+        if meta.is_dir() {
+            return Err(format!("{p} is a folder: give a file (find files with glob or search first)"));
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(format!("{p} is over 10 MB: search it with grep instead"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("error reading {p}: {e}"))?;
+        (p.to_string(), String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        return Err("give a file (path) or an earlier tool output's number (id)".into());
+    };
+    let n = text.1.chars().count();
+    if n > SOURCE_MAX_CHARS {
+        return Err(format!(
+            "{} is {n} characters, more than the {SOURCE_MAX_CHARS} extract reads: narrow it first (grep for the part you need, or read a line range)",
+            text.0
+        ));
+    }
+    Ok(text)
+}
+
 pub fn execute_tool(inv: &ToolInvocation) -> ToolResult {
     let never = AtomicBool::new(false);
     execute_tool_with_cancel(inv, &never)
@@ -1761,6 +1796,27 @@ fn builtin_tool_definitions_core() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_reads_a_whole_file_or_a_logged_output_and_refuses_the_rest() {
+        let dir = std::env::temp_dir().join(format!("shadow-source-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("big.log");
+        let body: String = (1..=3000).map(|i| format!("line {i} of the log\n")).collect();
+        std::fs::write(&f, &body).unwrap();
+        let (label, text) = source_text(&json!({"path": f.to_string_lossy()})).unwrap();
+        assert_eq!(text, body, "the whole file, not 120 lines or a clipped output");
+        assert!(label.ends_with("big.log"));
+        let id = toollog::save("an earlier output\nwith two lines").unwrap();
+        assert_eq!(source_text(&json!({"id": id})).unwrap().1, "an earlier output\nwith two lines");
+        assert!(source_text(&json!({"id": 999_999_999u64})).is_err());
+        assert!(source_text(&json!({"path": dir.join("missing.txt").to_string_lossy()})).is_err());
+        assert!(source_text(&json!({"path": dir.to_string_lossy()})).unwrap_err().contains("folder"));
+        assert!(source_text(&json!({})).is_err());
+        std::fs::write(&f, "y".repeat(SOURCE_MAX_CHARS + 1)).unwrap();
+        assert!(source_text(&json!({"path": f.to_string_lossy()})).unwrap_err().contains("narrow"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn finish_is_offered_unless_switched_off() {
