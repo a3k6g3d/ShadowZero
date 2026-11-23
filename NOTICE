@@ -1,63 +1,89 @@
-Shadow
+ShadowZero
 Copyright (c) 2026 Andre. SPDX-License-Identifier: MIT
 
-Shadow is based on the Strata project (Copyright (c) 2026 Niko1221 and the Strata
-contributors), which is MIT licensed. The full MIT text is in LICENSE and it carries
-both notices, because the upstream one has to be kept in every copy and substantial
-portion of the work.
+ShadowZero (first called Shadow) is based on the Strata project (Copyright (c) 2026 Niko1221 and
+the Strata contributors), which is MIT licensed. The full MIT text is in LICENSE and it carries
+both notices, because the upstream one has to be kept in every copy and substantial portion of
+the work.
 
 What is carried across from Strata, and what is not:
 
   docs/BENCH_NOISE.md     written on the Strata checkout 2026-10-xx, ours. The measurement floor
-                          Shadow holds itself to: 10.1% median, 27.0% p90, 51.9% worst.
+                          ShadowZero holds itself to: 10.1% median, 27.0% p90, 51.9% worst.
   docs/history/SPEED_BRANCH.md ours (Andre and a3k6g). Every number in it was measured on Strata
                           hardware and is quoted as measured there, not re-claimed here.
   docs/history/RUST_HOST.md ours. The decision about where the seam goes.
   docs/history/RUST_ENGINE.md ours. The order the hybrid work was walked in (M1-M8).
   docs/history/RUST_ENGINE_NEXT.md ours. What was left of that.
   docs/SHADOW_PLAN.md     ours. The plan for this project, written 2026-10-25.
-  tools/shadow_harness.py ours (was tools/pi_harness.py on the Strata checkout).
+  tools/shadowzero_harness.py ours (was tools/pi_harness.py on the Strata checkout).
 
 Borrowed from Strata, used as is:
 
   models/mtp-basalt-ft1   the MTP draft head (dense.bin, experts.bin, draft_vocab.bin), trained
-                          on the Strata side. Optional: loaded only with `--mtp DIR`. Shadow's
-                          loader for it, crates/shadow-cuda/src/mtp.rs, is ours.
+                          on the Strata side. Optional: loaded only with `--mtp DIR`. ShadowZero's
+                          loader for it, crates/shadowzero-cuda/src/mtp.rs, is ours.
+
+Optional native kernels (native/, built with nvcc by each folder's build.bat; the DLLs are not in
+git and are loaded at run time only when they have been built - without them ShadowZero runs its
+own kernels for the same work):
+
+  native/mmq              shadowzero_mmq.dll: llama.cpp's int8 tensor-core matrix kernels (MMQ,
+                          mul_mat_vec_q and quantize from ggml-cuda, MIT, Copyright (c) 2023-2026
+                          The ggml authors), compiled from a llama.cpp checkout's ggml folder
+                          (GGML_DIR) behind a small C interface of ours (shadowzero_mmq.cu,
+                          moe_part.inc); the licence is native/mmq/LICENSE.ggml.txt. Loaded by
+                          crates/shadowzero-cuda/src/mmq.rs. Runs only for GGUF weights of the
+                          K-quant, Q8_0, IQ4 and IQ2/IQ3 expert formats, in the default fast mode
+                          (not under --exact); never for EXL3 checkpoints. `SHADOWZERO_MMQ=0` turns
+                          it off.
+  native/fused            shadowzero_fused.dll: Strata 0.1.44's fused int8 tensor-core MoE kernels
+                          (src/moe_fused.cu, src/moe_fused_iq.cu; MIT, Copyright (c) 2026 Niko1221
+                          and the Strata contributors), vendored with three changes of ours marked
+                          "SHADOW PATCH" (a device table of expert pointers, the pair table, the
+                          down store into the pair's row), behind our C interface
+                          (shadowzero_fused.cu), using ggml's headers; the licences are
+                          native/fused/LICENSE.strata and LICENSE.ggml.txt. Loaded by
+                          crates/shadowzero-cuda/src/fused.rs. Runs only for GGUF expert weights
+                          of the IQ2/IQ3 formats, in the default fast mode (not under --exact);
+                          never for EXL3 checkpoints. `SHADOWZERO_FUSED_MOE=0` turns it off.
 
 From other projects:
 
-  crates/shadow-model/src/quant_tables.rs
+  crates/shadowzero-model/src/quant_tables.rs
                           the IQ quant formats' lookup tables (grids, sign patterns, IQ4_NL
                           values) from ggml (MIT, ggml.ai), generated through the gguf Python
                           package by tools/gen_quant_tables.py. They are the formats' definition.
-  crates/shadow-model/src/exl3.rs
+  crates/shadowzero-model/src/exl3.rs
                           the EXL3 weight format (trellis tiles, the three codebooks, the Hadamard
                           rotations), written from ExLlamaV3 (MIT, turboderp,
                           https://github.com/turboderp-org/exllamav3): exllamav3_ext/quant/codebook.cuh,
                           exl3_dq.cuh, reconstruct.cu and modules/quant/exl3.py. The constants and the
                           bit layout are the format's definition; the code is ours (Rust, checked against
-                          the GGUF of the same model, crates/shadow-model/tests/exl3_vs_gguf.rs).
+                          the GGUF of the same model, crates/shadowzero-model/tests/exl3_vs_gguf.rs).
   eval/fixtures/exl3_sample.safetensors
                           two real tensors (an expert and a shared expert, layer 0) of
                           turboderp/Qwen3.8-Flash-Next-exl3, branch 2.05bpw_h4_ng4, for the decoder's
                           regression test.
-  crates/shadow-model/src/unicode_table.rs
+  crates/shadowzero-model/src/unicode_table.rs
                           Unicode general categories, generated from Python's unicodedata.
   docs/ARCH.md            written from the GGUF file and from the published reference
                           implementation (Hugging Face transformers, models/qwen4_exp, Apache-2.0)
                           and llama.cpp's conversion/qwen4exp.py (MIT). Read, not copied.
 
-No source code from Strata's engine has been copied into this project; Shadow's engine is
-its own. What came across is the plan, the measurements and the harness (all written by us on
-a Strata checkout) and the borrowed parts listed above, all MIT for the same reason Strata is.
-Shadow borrows from Strata and other projects where it helps, and lists each borrowing here.
+ShadowZero's engine - the Rust host (crates/) and its CUDA kernels (kernels/*.cu, compiled at run
+time) - is its own: no source code from Strata's engine is in it. The one place Strata's engine
+code is used is the optional native/fused DLL above. What else came across is the plan, the
+measurements and the harness (all written by us on a Strata checkout) and the borrowed parts
+listed here, all MIT for the same reason Strata is. ShadowZero borrows from Strata and other
+projects where it helps, and lists each borrowing here.
 
-The model this is built to run - Qwen3.8-Flash-Next, abliterated, IQ3_S - is not part of
-this repository and is not covered by this license.
+The models this is built to run - Qwen3.8-Flash-Next checkpoints (GGUF and EXL3, abliterated) -
+are not part of this repository and are not covered by this license.
 
 Pictures (2026-11-01): `bin/strata-vision.exe` (not in git; copied from a Strata build) is Strata's picture encoder, a thin wrapper
-around llama.cpp's mtmd library (MIT, Copyright (c) 2023-2026 The ggml authors). Shadow starts it as a child process
-(`crates/shadow-serve/src/vision.rs`) and does the rest itself; the vision projector it reads is the model's own mmproj file.
+around llama.cpp's mtmd library (MIT, Copyright (c) 2023-2026 The ggml authors). ShadowZero starts it as a child process
+(`crates/shadowzero-serve/src/vision.rs`) and does the rest itself; the vision projector it reads is the model's own mmproj file.
 
 Basalt & Strata-HotRod adaptations (2026-11-19, v0.1.65-v0.1.69): architectural ideas adapted and re-implemented in Rust/NVRTC for EXL3
 from Basalt (https://github.com/jesdga95/basalt, MIT, Copyright (c) 2026 Niko1221 / jesdga95 and contributors) and Strata-HotRod
