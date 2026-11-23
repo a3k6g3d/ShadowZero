@@ -31,3 +31,9 @@ models/mtp-basalt-ft1/*.bin
 /native/*/*.exp
 /native/*/*.lib
 /bin/llama-server/
+
+# vendor: LARQL/WSP clones kept for the weight-space work, not part of the engine
+/vendor/
+# install scratch and one-off logs
+/tools/jdk_install*.log
+/screenshot-tool-render.png

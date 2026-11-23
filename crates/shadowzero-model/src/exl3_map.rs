@@ -96,7 +96,7 @@ pub fn source_of(name: &str, c: &MapCfg) -> Option<Source> {
                 perm_out: Some(UnitPerm { first: kv_blocks, map: tiled_from_grouped(c.ssm_k_heads, c.ssm_v_heads) }),
             },
             "attn_gate.weight" if !attn => Source::Linear { prefix: format!("{p}.linear_attn.in_proj_z"), perm_out: Some(vperm()), perm_in: None, out_blocks: None },
-            "ssm_beta.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_b.weight"), transform: Transform::Identity, perm: Some((2560usize.max(1) * 0 + hidden_of(&p), vperm())) },
+            "ssm_beta.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_b.weight"), transform: Transform::Identity, perm: Some((hidden_of(&p), vperm())) },
             "ssm_alpha.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_a.weight"), transform: Transform::Identity, perm: Some((hidden_of(&p), vperm())) },
             "ssm_conv1d.weight" => Source::Plain {
                 name: format!("{p}.linear_attn.conv1d.weight"), transform: Transform::Identity,
