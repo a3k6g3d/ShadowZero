@@ -264,7 +264,8 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
                 "ready" => json_resp(StatusCode::OK, &json!({"status": "ok"})),
                 "loading" | "parked" => json_resp(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"status": s.state}),
+                    // parked after a resume that failed (engine.rs `run`, STATUS 212): why, so a harness can tell
+                    &match &s.error { Some(e) => json!({"status": s.state, "error": e}), None => json!({"status": s.state}) },
                 ),
                 _ => json_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,

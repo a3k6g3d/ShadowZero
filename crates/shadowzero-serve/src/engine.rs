@@ -382,27 +382,13 @@ fn run(
 ) -> Result<(), String> {
     let mut pending_req: Option<Request> = None;
     let mut resume_waiters: Vec<std::sync::mpsc::Sender<Result<(), String>>> = Vec::new();
+    let mut parked_before = false;
     loop {
         match run_cycle(&cfg, &rx, status, &mut pending_req, &mut resume_waiters) {
             Ok(Some(park_reply)) => {
+                parked_before = true;
                 clear_parked_status(status);
                 let _ = park_reply.send(Ok(()));
-                loop {
-                    match rx.recv() {
-                        Ok(Cmd::Park(r)) => {
-                            let _ = r.send(Ok(()));
-                        }
-                        Ok(Cmd::Resume(r)) => {
-                            resume_waiters.push(r);
-                            break;
-                        }
-                        Ok(Cmd::Chat(req)) => {
-                            pending_req = Some(req);
-                            break;
-                        }
-                        Err(_) => return Ok(()),
-                    }
-                }
             }
             Ok(None) => return Ok(()),
             Err(e) => {
@@ -412,7 +398,36 @@ fn run(
                 if let Some(req) = pending_req.take() {
                     let _ = req.tx.send(Event::Error(e.clone()));
                 }
-                return Err(e);
+                // A reload after a park that failed while loading (STATUS 212: a bench server still held the RAM, so the tier would not pin under the floor)
+                // goes back to parked rather than ending the engine: the next resume or chat request tries again.  The first load at start, and an error
+                // while serving, still end it as before.
+                if !(parked_before && status.lock().unwrap().state == "loading") {
+                    return Err(e);
+                }
+                shadowzero_cuda::mmq::reset();
+                shadowzero_cuda::fused::reset();
+                eprintln!("shadowzero serve: resume failed: {e}; parked again - POST /v1/engine/resume or a chat request tries again");
+                clear_parked_status(status);
+                let mut s = status.lock().unwrap();
+                s.error = Some(format!("the last resume failed: {e}"));
+                s.report = format!("parked: the last resume failed ({e}); resume or send a message to try again");
+            }
+        }
+        // parked: wait for what wakes the engine (a park while parked is answered at once)
+        loop {
+            match rx.recv() {
+                Ok(Cmd::Park(r)) => {
+                    let _ = r.send(Ok(()));
+                }
+                Ok(Cmd::Resume(r)) => {
+                    resume_waiters.push(r);
+                    break;
+                }
+                Ok(Cmd::Chat(req)) => {
+                    pending_req = Some(req);
+                    break;
+                }
+                Err(_) => return Ok(()),
             }
         }
     }
@@ -522,6 +537,7 @@ fn run_cycle(
         let (ram_exp, ram_bytes, ram_serv, file_serv) = sess.ram_tier_stats();
         let mut s = status.lock().unwrap();
         s.state = "ready";
+        s.error = None; // a resume that failed before and now worked
         s.load_secs = t0.elapsed().as_secs_f64();
         s.report = sess.report();
         s.gpu_name = sess.gpu_name().to_string();
