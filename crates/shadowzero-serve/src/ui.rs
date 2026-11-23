@@ -3304,6 +3304,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           nudge: 'Your last message contained an incomplete or unrecognized <tool_call> block. Emit the tool call again using exact <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> tags.'
         };
       }
+      // a reply that ends in lines like `[call: cmd]` wrote its calls as placeholder text: no tool
+      // ran (seen 2026-11-23: the turn ended there twice and the user had to type "continue")
+      if (/(?:^|\n)[ \t]*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][ \t]*[\w.-]+[^\]\n]{0,120}\](?:\s*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][^\]\n]{0,130}\])*\s*$/i.test(String(cleanFinal || ''))) {
+        return {
+          kind: 'placeholder_tool_call',
+          nudge: 'Your last message wrote its tool calls as placeholder text like "[call: cmd]", so no tool ran. Emit each call now as a real <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> block.'
+        };
+      }
       if ((o.loopTurns || 1) > 1 && !(cleanFinal || '').trim()) {
         return {
           kind: 'empty_mid_task',

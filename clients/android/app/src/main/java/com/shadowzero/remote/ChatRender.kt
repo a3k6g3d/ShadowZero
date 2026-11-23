@@ -412,29 +412,41 @@ fun inlineSpans(line: String): List<Span> {
         } else cur.append(ch)
     }
     parts.add(code to cur.toString())
-    val out = ArrayList<Span>()
+    // `**` pairs outside code toggle bold, and a pair may wrap code (**`delta-net.cu`** - the page
+    // bolds it because its bold pass runs over the HTML after code is replaced); an odd last one
+    // stays as written.  Pieces: a code run, a text run, or null for a `**` marker.
+    val pieces = ArrayList<Pair<Boolean, String>?>()
     for ((isCode, seg) in parts) {
-        if (seg.isEmpty()) continue
-        if (isCode) out.add(Span(seg, code = true)) else out.addAll(boldSeg(seg))
+        if (isCode) { if (seg.isNotEmpty()) pieces.add(true to seg); continue }
+        val bits = seg.split("**")
+        bits.forEachIndexed { i, b ->
+            if (i > 0) pieces.add(null)
+            if (b.isNotEmpty()) pieces.add(false to b)
+        }
     }
-    return out
-}
-
-private val BOLD_RE = Regex("""\*\*(.+?)\*\*""")
-private val ITALIC_RE = Regex("""(?<![A-Za-z0-9*])\*([^*\s][^*]*?)\*(?![A-Za-z0-9])""")
-
-private fun boldSeg(s: String): List<Span> {
+    val pairs = pieces.count { it == null } / 2 * 2
     val out = ArrayList<Span>()
-    var pos = 0
-    while (pos < s.length) {
-        val m = BOLD_RE.find(s, pos) ?: break
-        out.addAll(italicSeg(s.substring(pos, m.range.first)))
-        out.add(Span(m.groupValues[1], bold = true))
-        pos = m.range.last + 1
+    var bold = false
+    var seen = 0
+    for (p in pieces) {
+        if (p == null) {
+            if (seen < pairs) bold = !bold else out.addAll(italicSeg("**"))
+            seen++
+        } else if (p.first) out.add(Span(p.second, bold = bold, code = true))
+        else if (bold) out.add(Span(p.second, bold = true))
+        else out.addAll(italicSeg(p.second))
     }
-    out.addAll(italicSeg(s.substring(pos)))
-    return out
+    // adjacent plain runs (an unpaired `**` beside its text) read as one
+    val merged = ArrayList<Span>()
+    for (s in out) {
+        val last = merged.lastOrNull()
+        if (last != null && last.copy(text = "") == s.copy(text = "")) merged[merged.size - 1] = last.copy(text = last.text + s.text)
+        else merged.add(s)
+    }
+    return merged
 }
+
+private val ITALIC_RE = Regex("""(?<![A-Za-z0-9*])\*([^*\s][^*]*?)\*(?![A-Za-z0-9])""")
 
 private fun italicSeg(s: String): List<Span> {
     if (s.isEmpty()) return emptyList()

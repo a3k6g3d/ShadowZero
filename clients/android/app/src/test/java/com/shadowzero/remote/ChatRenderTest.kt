@@ -124,6 +124,21 @@ class ChatRenderTest {
     }
 
     @Test
+    fun boldAroundInlineCodeIsBoldCodeAndALoneMarkerStays() {
+        // the model writes **`delta-net.cu`**; the phone showed the stars (STATUS 200)
+        assertEquals(
+            listOf(Span("with a "), Span("delta-net.cu", bold = true, code = true), Span(" kernel")),
+            inlineSpans("with a **`delta-net.cu`** kernel")
+        )
+        assertEquals(
+            listOf(Span("see "), Span("the ", bold = true), Span("x", bold = true, code = true), Span(" file", bold = true)),
+            inlineSpans("see **the `x` file**")
+        )
+        assertEquals(listOf(Span("a ** b")), inlineSpans("a ** b"))
+        assertEquals(listOf(Span("x", bold = true), Span(" and ** y")), inlineSpans("**x** and ** y"))
+    }
+
+    @Test
     fun inlineCodeKeepsAsterisksLiteral() {
         val spans = inlineSpans("do `rm -rf **` now")
         assertEquals("rm -rf **", spans[1].text); assertTrue(spans[1].code); assertFalse(spans[1].bold)
