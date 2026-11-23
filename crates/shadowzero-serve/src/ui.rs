@@ -176,6 +176,8 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .kbd-hints { display: flex; flex-wrap: wrap; gap: 0.75rem; font-size: 0.74rem; color: var(--text-dim); margin-top: 0.15rem; }
     .kbd-hints kbd { background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 4px; padding: 0.08rem 0.38rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); }
     .msg-error { color: var(--danger); }
+    .page-break { display: flex; align-items: center; gap: 0.6rem; margin: 0.9rem 0; color: var(--text-muted, #8a8fa3); font-size: 0.78rem; }
+    .page-break::before, .page-break::after { content: ''; flex: 1; border-top: 1px dashed currentColor; opacity: 0.5; }
     .attach-btn { background: var(--surface-hover); border: 1px solid var(--border); color: var(--text-muted); border-radius: 0.6rem;
       padding: 0 0.8rem; cursor: pointer; font-size: 1.05rem; }
     .attach-btn:hover { color: var(--text); border-color: var(--accent, #6366f1); }
@@ -1487,6 +1489,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <p class="set-help">When ShadowZero has used its tools it closes the task with what it did, what is not done or not verified and, only if it needs you, one question with buttons for the answers. Off: it ends with a plain message as before. Takes effect in a new chat (the instruction is part of the start of the prompt).</p>
           <label class="set-toggle"><input type="checkbox" id="set-auto-rollover" onchange="setAutoRollover(this.checked)"> Auto-rollover to a new chat with notes when context fills up</label>
           <p class="set-help">When a long task hits the context limit or nears capacity during tool use, ShadowZero saves the old chat, carries your pinned Notes and a short handoff summary into a fresh conversation, and continues automatically.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-page-break" onchange="setPageBreakOn(this.checked)"> When the context fills up, start a new page in the same chat (off: move to a new chat)</label>
+          <p class="set-help">On: ShadowZero summarizes the chat so far, a divider marks the new page and the task goes on in the same chat, which keeps every message. Off: the old behaviour, a new chat with your notes and a short handoff (the auto-rollover switch above still turns both off).</p>
           <label class="set-toggle"><input type="checkbox" id="set-ctx-snapshot" onchange="setCtxSnapshotOn(this.checked)"> Condense older messages into a state snapshot when the context passes 65%</label>
           <p class="set-help">ShadowZero writes a structured summary of the older part of the chat (goal, rules, decisions, what is done, facts, next steps) and from then on reads that, your first message word for word and the recent messages, instead of every older message cut to a line. The chat keeps every message; it can read any of them again. Off: older messages are only shortened, as before.</p>
           <label class="set-toggle"><input type="checkbox" id="set-extract-on" onchange="setExtractOn(this.checked)"> Let ShadowZero read big files in parts (the extract tool)</label>
@@ -3645,6 +3649,43 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       let msgContent = bubbleEl.querySelector('.msg-content');
       scrollToBottom(true);
 
+      // a full context (cut off, too long, or 90% after a tool step): a new page in the same chat.  Everything but the last step (the newest
+      // assistant message with its results, or the newest user message) is summed up by a snapshot written from a smaller share of the history
+      // (its own request has to fit when the last one did not); when the model does not write one, the page's own handoff text stands in.  A
+      // new chat only when nothing new can be summed up (the newest step alone fills the window) or the switch is off.
+      async function contextFull(reason) {
+        if (!pageBreakOn) return performRollover(reason);
+        let cut = history.length;
+        while (cut > 0 && history[cut - 1].role === 'tool') cut--;
+        if (cut < history.length) cut--;                        // the step whose results end the history stays whole
+        else if (cut > 0) cut--;                                // else the newest message (the user's, or a reply) stays
+        while (cut > 0 && history[cut] && history[cut].role === 'tool') cut--;
+        if (cut < (ctxSnapshot ? ctxSnapshot.upto : 0) + 2) return performRollover(reason);
+        msgContent.innerHTML = '<span class="reading-note">The context is full: starting a new page in this chat (summarizing the chat so far)...</span><span class="cursor-blink"></span>';
+        const t0 = performance.now();
+        let line = await takeSnapshot(currentAbortController ? currentAbortController.signal : undefined, { cut, scale: 0.55 });
+        if (chatEpoch !== runEpoch) return;
+        if (!line) {
+          const text = buildRolloverPrompt(history.slice(0, cut), scratchpad, chatTitle(history), currentChatId, reason)
+            .replace(/^\[Continued automatically from [^\n]*\n*/, '');
+          ctxSnapshot = { upto: cut, text: text.slice(0, SNAPSHOT_MAX_CHARS), at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
+          lastPromptUsed = 0;
+          line = `New context page from the page's own summary (${((performance.now() - t0) / 1000).toFixed(1)} s): the model did not write one.`;
+        }
+        bubbleEl.appendChild(pageDivider(cut));
+        msgContent = document.createElement('div');
+        msgContent.className = 'msg-content';
+        bubbleEl.appendChild(msgContent);
+        autoNudges = 0;
+        nudgeMsgs = [];
+        emptyStopReason = '';
+        rolloversDone++;
+        updateCtxPill(null);
+        await saveCurrent();
+        timingInfo.textContent = `${line} (${reason}) - continuing...`;
+        scrollToBottom(true);
+      }
+
       async function performRollover(reason) {
         const prevTitle = chatTitle(history);
         const prevId = currentChatId;
@@ -3751,7 +3792,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           msgContent.innerHTML = '<span class="reading-note">Condensing older messages into a state snapshot...</span><span class="cursor-blink"></span>';
           const sn = await takeSnapshot(currentAbortController ? currentAbortController.signal : undefined);
           if (chatEpoch !== runEpoch) break;
-          if (sn) { timingInfo.textContent = sn; saveCurrent(); }
+          if (sn) { timingInfo.textContent = sn; bubbleEl.insertBefore(pageDivider(ctxSnapshot.upto), msgContent); saveCurrent(); }
         }
         const payloadMessages = [];
         const sys = systemPrompt();
@@ -3793,7 +3834,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               canRollover: history.length >= 2
             });
             if (rv.trigger) {
-              await performRollover(rv.reason);
+              await contextFull(rv.reason);
+              if (chatEpoch !== runEpoch) break;
               continue;
             }
             const [head, detail] = friendlyError(response.status, errText);
@@ -4133,7 +4175,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               canRollover: true
             });
             if (rv.trigger) {
-              await performRollover(rv.reason);
+              await contextFull(rv.reason);
+              if (chatEpoch !== runEpoch) break;
               continue;
             }
             // Loop continues to let ShadowZero formulate final answer using the tool output
@@ -4152,7 +4195,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               canRollover: loopTurns > 1 || history.length >= 3 || /<tool_call>/i.test(rawContent)
             });
             if (rv.trigger) {
-              await performRollover(rv.reason);
+              await contextFull(rv.reason);
+              if (chatEpoch !== runEpoch) break;
               continue;
             }
             const nudge = unfinishedTurnNudge(cleanFinal, rawContent, {
@@ -4944,6 +4988,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     function renderSaved(m, idx, all) {
       if (m.role === 'tool') return;
+      if (all === history && ctxSnapshot && Array.isArray(ctxSnapshot.pages) && ctxSnapshot.pages.includes(idx)) messagesEl.appendChild(pageDivider(idx));
       const row = document.createElement('div');
       row.className = 'msg-row ' + (m.role === 'user' ? 'user' : 'assistant');
       if (m.role === 'user') {
@@ -5632,6 +5677,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-finish-on').checked = finishOn;
       document.getElementById('set-auto-rollover').checked = autoRollover;
       document.getElementById('set-ctx-snapshot').checked = ctxSnapshotOn;
+      document.getElementById('set-page-break').checked = pageBreakOn;
       document.getElementById('set-extract-on').checked = extractOn;
       loadMemory();
       loadVault();
@@ -5838,11 +5884,24 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     const SNAPSHOT_MAX_CHARS = 6000;
     let ctxSnapshotOn = localStorage.getItem('shadow_ctx_snapshot') !== 'false';
     function setCtxSnapshotOn(on) { ctxSnapshotOn = !!on; localStorage.setItem('shadow_ctx_snapshot', ctxSnapshotOn); }
-    let ctxSnapshot = null;            // {upto, text, at}: messages m0..m(upto-1) are summed up by text
+    let ctxSnapshot = null;            // {upto, text, at, pages}: messages m0..m(upto-1) are summed up by text; pages = where each context page began
+    // a full context starts a new page in the same chat (a snapshot of everything but the last step, a divider, the run goes on) instead of a new chat (STATUS 207)
+    let pageBreakOn = localStorage.getItem('shadow_page_break') !== 'false';
+    function setPageBreakOn(on) { pageBreakOn = !!on; localStorage.setItem('shadow_page_break', pageBreakOn); }
+    function snapshotsUsed() { return ctxSnapshotOn || pageBreakOn; }
+    // the divider drawn where a context page begins (live, and again when the chat is opened)
+    function pageDivider(at) {
+      const d = document.createElement('div');
+      d.className = 'page-break';
+      d.innerHTML = `<span>New context page - messages 1-${at} summarized; ShadowZero can still read any of them</span>`;
+      return d;
+    }
     let lastPromptUsed = 0;            // tokens of the last request of this chat
     let snapshotRetry = null;          // {id, at}: a snapshot that failed is tried again in that chat only once it has `at` messages
     function validSnapshot(s, n) {
-      return s && typeof s.text === 'string' && s.text.trim() && Number.isInteger(s.upto) && s.upto > 0 && s.upto < n ? { upto: s.upto, text: s.text, at: s.at || 0 } : null;
+      if (!(s && typeof s.text === 'string' && s.text.trim() && Number.isInteger(s.upto) && s.upto > 0 && s.upto < n)) return null;
+      const pages = (Array.isArray(s.pages) ? s.pages : [s.upto]).filter(x => Number.isInteger(x) && x > 0 && x < n);
+      return { upto: s.upto, text: s.text, at: s.at || 0, pages };
     }
     // where the kept part starts: the newest messages up to SNAPSHOT_KEEP of the room (at least 4), never starting at a tool result (it stays with its call)
     function snapshotCut(hist, room) {
@@ -5878,11 +5937,12 @@ Write what you need to carry on the work without them, under exactly these headi
 Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MAX_CHARS - 1000} characters. No preamble: your reply must start with the line '## Goal'.`;
     }
     // writes a snapshot; a line for the status bar, or null (nothing changes: the older messages are folded as before)
-    async function takeSnapshot(signal) {
+    async function takeSnapshot(signal, opts) {
+      const o = opts || {};
       const room = Math.max(6000, (serverCtx - 3800) * 3);
-      const cut = snapshotCut(history, room);
+      const cut = Number.isInteger(o.cut) ? o.cut : snapshotCut(history, room);
       if (cut < (ctxSnapshot ? ctxSnapshot.upto : 0) + 2) return null;
-      const ctx = withNotes(buildContextMessages(history));
+      const ctx = withNotes(buildContextMessages(history, o.scale || 1));
       const sys = systemPrompt();
       const t0 = performance.now();
       const ask = async messages => {
@@ -5911,7 +5971,7 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
         }
         if (!isSnapshot(text)) { snapshotRetry = { id: currentChatId, at: history.length + 10 }; return null; }   // not a snapshot: keep folding as before
         if (text.length > SNAPSHOT_MAX_CHARS) text = text.slice(0, SNAPSHOT_MAX_CHARS) + '\n(cut at ' + SNAPSHOT_MAX_CHARS + ' characters)';
-        ctxSnapshot = { upto: cut, text, at: Date.now() };
+        ctxSnapshot = { upto: cut, text, at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
         lastPromptUsed = 0;   // measured again on the next request
         return `Condensed messages 1-${cut} into a state snapshot (${text.length} characters, ${((performance.now() - t0) / 1000).toFixed(1)} s${second ? ', second try' : ''}).`;
       } catch (_) {
@@ -5935,13 +5995,13 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       return head + '\n\n[Snapshot]\n' + snap.text;
     }
 
-    function buildContextMessages(hist) {
+    function buildContextMessages(hist, scale) {
       const size = m => Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
-      const room = Math.max(6000, (serverCtx - 3800) * 3); // system prompt + tool schemas + reply headroom
+      const room = Math.max(6000, (serverCtx - 3800) * 3) * (scale || 1); // system prompt + tool schemas + reply headroom (a smaller share for the page break's own request)
       const clone = m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p }))
         : (m.role === 'assistant' && typeof m.content === 'string' ? stripPlaceholderCalls(m.content).text : m.content) });
       // with a state snapshot: one user message standing for m0..m(upto-1), then the messages after it (cloned[k] is hist[off + k] for k >= 1)
-      const snap = ctxSnapshotOn && hist === history ? validSnapshot(ctxSnapshot, hist.length) : null;
+      const snap = snapshotsUsed() && hist === history ? validSnapshot(ctxSnapshot, hist.length) : null;
       const off = snap ? snap.upto - 1 : 0;
       const cloned = snap ? [{ role: 'user', content: snapshotHead(hist, snap) }, ...hist.slice(snap.upto).map(clone)] : hist.map(clone);
       let total = cloned.reduce((n, m) => n + size(m), 0);
