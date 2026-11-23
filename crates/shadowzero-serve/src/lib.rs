@@ -113,6 +113,11 @@ pub fn run(cfg: ServeConfig) -> Result<(), String> {
         remote: remote::Remote::default(),
     });
     pc_control::bind_events(app.events.clone());
+    // put back in the chat list every chat file it lost (sessions.rs repair, STATUS 199)
+    let back = sessions::repair();
+    if back > 0 {
+        eprintln!("shadowzero serve: put {back} chat(s) back in the chat list from their files");
+    }
     let pump_app = app.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

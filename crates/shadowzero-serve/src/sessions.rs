@@ -8,9 +8,36 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const KEEP_SESSIONS: usize = 200;
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Every change to the store goes through this lock (STATUS 199).  Each one reads the index (or
+/// projects.json), changes it and writes it back; two at once used to interleave, and one of them
+/// could read the index in the instant the other had emptied it to rewrite it - it read nothing,
+/// took that as "no chats" and wrote its own short list back: the user's whole chat list became
+/// `[]` (the chat files themselves stayed).  Saves come once per step now, from the page and the
+/// phone, which made the overlap frequent.
+static STORE: Mutex<()> = Mutex::new(());
+
+fn locked<T>(f: impl FnOnce() -> T) -> T {
+    let _g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Write a file whole or not at all: into a temporary file beside it, then renamed over it, so a
+/// reader never sees it half written or empty (the rename replaces the old file in one step).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
 
 fn dir() -> PathBuf {
     if let Ok(d) = std::env::var("SHADOWZERO_SESSIONS_DIR") {
@@ -51,21 +78,94 @@ fn project_id_ok(id: &str) -> bool {
 }
 
 fn read_json_array(path: &Path) -> Vec<Value> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    try_read_json_array(path).unwrap_or_default()
+}
+
+/// None when the file is there but cannot be read as an array (a missing file is an empty list).
+fn try_read_json_array(path: &Path) -> Option<Vec<Value>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+        Ok(b) => serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.as_array().cloned()),
+    }
 }
 
 fn write_json_array(base: &Path, path: &Path, rows: &[Value]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(base);
-    std::fs::write(path, serde_json::to_vec_pretty(rows).unwrap_or_default())
-        .map_err(|e| e.to_string())
+    write_atomic(path, &serde_json::to_vec_pretty(rows).unwrap_or_default())
 }
 
+/// The index; one that cannot be read is rebuilt from the chat files rather than taken as empty
+/// (taking it as empty and writing back is what wiped the user's list).
 fn read_index_in(base: &Path) -> Vec<Value> {
-    read_json_array(&index_path_in(base))
+    try_read_json_array(&index_path_in(base)).unwrap_or_else(|| rows_from_files(base, Vec::new()))
+}
+
+/// The index row of a saved chat, from its file (save_in writes these fields into it).
+fn row_from_file(base: &Path, id: &str) -> Option<Value> {
+    let p = session_path_in(base, id)?;
+    let obj = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
+    let hist = obj.get("history").and_then(Value::as_array).cloned().unwrap_or_default();
+    let ts = obj.get("ts").and_then(Value::as_i64).unwrap_or_else(|| {
+        std::fs::metadata(&p).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+    });
+    let mut row = serde_json::Map::new();
+    row.insert("id".into(), json!(id));
+    row.insert("title".into(), json!(obj.get("title").and_then(Value::as_str).map(String::from).unwrap_or_else(|| chat_title(&hist))));
+    row.insert("ts".into(), json!(ts));
+    row.insert("n".into(), json!(hist.len()));
+    if let Some(pid) = obj.get("project_id").and_then(Value::as_str).filter(|s| project_id_ok(s)) {
+        row.insert("project_id".into(), json!(pid));
+    }
+    if obj.get("archived").and_then(Value::as_bool) == Some(true) {
+        row.insert("archived".into(), Value::Bool(true));
+    }
+    Some(Value::Object(row))
+}
+
+/// `rows` plus a row for every chat file it does not list.
+fn rows_from_files(base: &Path, mut rows: Vec<Value>) -> Vec<Value> {
+    let known: std::collections::HashSet<String> =
+        rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str).map(String::from)).collect();
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".json") else { continue };
+            if known.contains(id) || session_path_in(base, id).is_none() {
+                continue;
+            }
+            if let Some(r) = row_from_file(base, id) {
+                rows.push(r);
+            }
+        }
+    }
+    rows
+}
+
+/// At start: put back in the index every chat file it lost (the wiped list of 2026-11-22), and
+/// drop temporary files a crash left behind.  Returns how many chats were put back.
+pub fn repair() -> usize {
+    locked(|| repair_in(&dir()))
+}
+
+fn repair_in(base: &Path) -> usize {
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.contains(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let rows = read_index_in(base);
+    let before = rows.len();
+    let all = rows_from_files(base, rows);
+    let added = all.len() - before;
+    if added > 0 {
+        let _ = write_index_in(base, &all);
+    }
+    added
 }
 
 fn write_index_in(base: &Path, rows: &[Value]) -> Result<(), String> {
@@ -128,7 +228,7 @@ fn touch_project_ts_in(base: &Path, project_id: &str, ts: i64) {
 /// Preserves existing `project_id` and `archived` flags unless explicitly overridden in `body`.
 /// Returns the id, new or old.
 pub fn save(body: &Value) -> Result<String, String> {
-    save_in(&dir(), body)
+    locked(|| save_in(&dir(), body))
 }
 
 fn save_in(base: &Path, body: &Value) -> Result<String, String> {
@@ -187,8 +287,7 @@ fn save_in(base: &Path, body: &Value) -> Result<String, String> {
     }
 
     let _ = std::fs::create_dir_all(base);
-    std::fs::write(&p, serde_json::to_vec(&obj).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_atomic(&p, &serde_json::to_vec(&obj).map_err(|e| e.to_string())?)?;
 
     let mut row = serde_json::Map::new();
     row.insert("id".into(), Value::String(id.clone()));
@@ -214,7 +313,7 @@ fn save_in(base: &Path, body: &Value) -> Result<String, String> {
 }
 
 pub fn delete(id: &str) -> Result<(), String> {
-    delete_in(&dir(), id)
+    locked(|| delete_in(&dir(), id))
 }
 
 fn delete_in(base: &Path, id: &str) -> Result<(), String> {
@@ -229,7 +328,7 @@ fn delete_in(base: &Path, id: &str) -> Result<(), String> {
 
 /// Update session metadata (`title`, `project_id`, `archived`) without changing its timestamp.
 pub fn update(id: &str, patch: &Value) -> Result<(), String> {
-    update_in(&dir(), id, patch)
+    locked(|| update_in(&dir(), id, patch))
 }
 
 fn update_in(base: &Path, id: &str, patch: &Value) -> Result<(), String> {
@@ -305,7 +404,7 @@ fn update_in(base: &Path, id: &str, patch: &Value) -> Result<(), String> {
                 obj.remove("archived");
             }
         }
-        let _ = std::fs::write(&p, serde_json::to_vec(&obj).unwrap_or_default());
+        let _ = write_atomic(&p, &serde_json::to_vec(&obj).unwrap_or_default());
     }
     if let Some(Some(ref pid)) = project_patch {
         touch_project_ts_in(base, pid, now_ms());
@@ -342,7 +441,7 @@ fn list_projects_in(base: &Path) -> Vec<Value> {
 }
 
 pub fn create_project(body: &Value) -> Result<Value, String> {
-    create_project_in(&dir(), body)
+    locked(|| create_project_in(&dir(), body))
 }
 
 fn create_project_in(base: &Path, body: &Value) -> Result<Value, String> {
@@ -381,7 +480,7 @@ fn create_project_in(base: &Path, body: &Value) -> Result<Value, String> {
 }
 
 pub fn update_project(id: &str, body: &Value) -> Result<Value, String> {
-    update_project_in(&dir(), id, body)
+    locked(|| update_project_in(&dir(), id, body))
 }
 
 fn update_project_in(base: &Path, id: &str, body: &Value) -> Result<Value, String> {
@@ -415,7 +514,7 @@ fn update_project_in(base: &Path, id: &str, body: &Value) -> Result<Value, Strin
 }
 
 pub fn delete_project(id: &str) -> Result<(), String> {
-    delete_project_in(&dir(), id)
+    locked(|| delete_project_in(&dir(), id))
 }
 
 fn delete_project_in(base: &Path, id: &str) -> Result<(), String> {
@@ -450,7 +549,7 @@ fn delete_project_in(base: &Path, id: &str) -> Result<(), String> {
                     .and_then(|v| v.as_object().cloned())
                 {
                     obj.remove("project_id");
-                    let _ = std::fs::write(&p, serde_json::to_vec(&obj).unwrap_or_default());
+                    let _ = write_atomic(&p, &serde_json::to_vec(&obj).unwrap_or_default());
                 }
             }
         }
@@ -460,7 +559,7 @@ fn delete_project_in(base: &Path, id: &str) -> Result<(), String> {
 
 /// Archives all non-archived conversations in `project_id` older than the `keep_newest` most recent ones.
 pub fn archive_older_in_project(project_id: &str, keep_newest: usize) -> Result<usize, String> {
-    archive_older_in_project_in(&dir(), project_id, keep_newest)
+    locked(|| archive_older_in_project_in(&dir(), project_id, keep_newest))
 }
 
 fn archive_older_in_project_in(
@@ -509,7 +608,7 @@ fn archive_older_in_project_in(
                 .and_then(|v| v.as_object().cloned())
             {
                 obj.insert("archived".into(), Value::Bool(true));
-                let _ = std::fs::write(&p, serde_json::to_vec(&obj).unwrap_or_default());
+                let _ = write_atomic(&p, &serde_json::to_vec(&obj).unwrap_or_default());
             }
         }
     }
@@ -614,6 +713,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The wipe of 2026-11-22: many saves and deletes at once (the page and the phone save each
+    /// step) must keep every chat in the index.  Same work through the store lock as `save` and
+    /// `delete` take, on a temp dir.
+    #[test]
+    fn saves_and_deletes_at_once_keep_every_chat_in_the_list() {
+        let base = temp_sessions_dir("race");
+        let keep: Vec<String> = (0..20)
+            .map(|i| save_in(&base, &json!({"history": [{"role": "user", "content": format!("keep {i}")}]})).unwrap())
+            .collect();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let id = locked(|| save_in(&base, &json!({"history": [{"role": "user", "content": format!("t{t} {i}")}]}))).unwrap();
+                        if i % 2 == 0 {
+                            locked(|| delete_in(&base, &id)).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in threads {
+            h.join().unwrap();
+        }
+        let ids: Vec<String> = list_in(&base).iter().filter_map(|r| r["id"].as_str().map(String::from)).collect();
+        assert!(keep.iter().all(|k| ids.contains(k)), "a chat fell out of the list");
+        assert_eq!(ids.len(), 20 + 8 * 12, "kept + the undeleted half of each thread");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_lost_or_unreadable_list_is_rebuilt_from_the_chat_files() {
+        let base = temp_sessions_dir("repair");
+        let a = save_in(&base, &json!({"history": [{"role": "user", "content": "first"}], "project_id": "p1"})).unwrap();
+        let b = save_in(&base, &json!({"history": [{"role": "user", "content": "second"}]})).unwrap();
+        std::fs::write(index_path_in(&base), b"[]").unwrap(); // what the user's index became
+        std::fs::write(base.join("index.json.tmp1-2"), b"junk").unwrap();
+        assert_eq!(repair_in(&base), 2);
+        let rows = list_in(&base);
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).cloned().unwrap();
+        assert_eq!(row(&a)["project_id"], "p1");
+        assert_eq!(row(&a)["title"], "first");
+        assert_eq!(row(&b)["n"], 1);
+        assert!(!base.join("index.json.tmp1-2").exists());
+        assert_eq!(repair_in(&base), 0, "nothing more to put back");
+        // a half-written index is not taken as "no chats": the next save keeps both
+        std::fs::write(index_path_in(&base), b"[{\"id\": \"c").unwrap();
+        save_in(&base, &json!({"history": [{"role": "user", "content": "third"}]})).unwrap();
+        assert_eq!(list_in(&base).len(), 3);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
