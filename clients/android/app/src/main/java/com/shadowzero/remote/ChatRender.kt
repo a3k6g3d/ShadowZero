@@ -1,5 +1,7 @@
 package com.shadowzero.remote
 
+import kotlinx.serialization.json.*
+
 /**
  * How a message is drawn.  The desktop page does the same thing (ui.rs: unwrapToolResponse,
  * findToolCallSpans/parseToolCallsFromText, stripToolCalls): a tool message is a result card
@@ -45,6 +47,60 @@ fun unwrapToolResponse(raw: String): String {
 
 fun toolResultIsError(body: String): Boolean =
     body.startsWith("error:") || body.contains("user denied this tool")
+
+private val ARGS_JSON = Json
+
+/** The call block as the desktop page writes it into the saved assistant turn (ui.rs:3739-3745):
+ *  the arguments JSON becomes one parameter tag per entry (a non-string value re-serialised),
+ *  arguments that will not parse kept whole under `_raw`, and something that parses to a
+ *  non-object under `value`; no arguments means no parameter tags.  The phone saves its turns in
+ *  this shape so the PC page can draw a chat made on the phone with the parser it uses for its own. */
+fun toolCallXml(name: String, argsJson: String): String {
+    val s = argsJson.trim()
+    val params = if (s.isEmpty()) "" else try {
+        val parsed = ARGS_JSON.parseToJsonElement(s)
+        if (parsed is JsonObject)
+            parsed.entries.joinToString("\n") { (key, value) ->
+                // a string value loses its quotes (the page's typeof check, ui.rs:3741), anything
+                // else is re-serialised compact (its JSON.stringify) - not the text as parsed, so
+                // arguments the model streamed pretty-printed still store the page's way
+                val shown = if (value is JsonPrimitive && value.isString) value.content
+                            else ARGS_JSON.encodeToString(JsonElement.serializer(), value)
+                "<parameter=$key>\n$shown\n</parameter>"
+            }
+        // a value that is a string loses its quotes (the page's typeof check, ui.rs:3741),
+        // anything else is re-serialised as compact JSON (its JSON.stringify)
+        else if (parsed is JsonPrimitive && parsed.isString) "<parameter=value>\n${parsed.content}\n</parameter>"
+        else "<parameter=value>\n${ARGS_JSON.encodeToString(JsonElement.serializer(), parsed)}\n</parameter>"
+    } catch (e: Exception) {
+        "<parameter=_raw>\n$s\n</parameter>"
+    }
+    return "<tool_call>\n<function=$name>\n" + (if (params.isNotEmpty()) "$params\n" else "") +
+        "</function>\n</tool_call>"
+}
+
+/** An assistant turn that called tools, stored the page's way (its historyRawContent,
+ *  ui.rs:3748-3750): the reply's text with the call blocks appended after it, and only when the
+ *  text carries no call block of its own (the model already wrote them inline). */
+fun withCallXml(content: String, calls: List<Pair<String, String>>): String {
+    if (calls.isEmpty() || findToolCallSpans(content).isNotEmpty()) return content
+    val xml = calls.joinToString("\n") { (name, args) -> toolCallXml(name, args) }
+    return (if (content.isEmpty()) "" else "$content\n") + xml
+}
+
+/** A saved message's text, the page's way (its `messageText`, ui.rs:4334): a plain string stays
+ *  one, and a message stored as parts (a chat made on the PC with a picture in it) reads as its
+ *  text parts joined.  The phone cannot draw the pictures yet, but it reads such a chat instead
+ *  of failing on it - which is what made the two windows disagree about the same conversation. */
+fun contentText(content: JsonElement?): String = when (content) {
+    null -> ""
+    is JsonPrimitive -> content.contentOrNull ?: ""
+    is JsonArray -> content.mapNotNull { p ->
+        val o = p as? JsonObject
+        if (o?.get("type")?.jsonPrimitive?.contentOrNull == "text") o["text"]?.jsonPrimitive?.contentOrNull else null
+    }.joinToString(" ")
+    else -> ""
+}
 
 private const val OPEN_CALL = "tool_call>"
 private const val CLOSE_CALL = "</tool_call>"

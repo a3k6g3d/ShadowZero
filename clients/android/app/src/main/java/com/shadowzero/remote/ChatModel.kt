@@ -100,7 +100,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             try {
                 // the thinking this turn spent is kept with it (the page folds its own think
                 // block into the turn); the manual approve path uses what loop() recorded
-                _msgs.value = _msgs.value + Msg("assistant", lastRaw, sig(pending), lastReasoning, lastThinkingFor)
+                _msgs.value = _msgs.value + Msg("assistant", withCallXml(lastRaw, pending.map { it.name to it.args }), sig(pending), lastReasoning, lastThinkingFor)
                 val outs = all.map { exec(it) }
                 _msgs.value = _msgs.value + outs
                 loop()
@@ -167,7 +167,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 val o = el.jsonObject
                 val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                 if (role == "system") return@mapNotNull null
-                Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "", "",
+                Msg(role, contentText(o["content"]), "",
                     o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
             }
             _cards.value = emptyList(); pending = emptyList()
@@ -184,7 +184,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             val o = el.jsonObject
             val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             if (role == "system") return@mapNotNull null
-            Msg(role, o["content"]?.jsonPrimitive?.contentOrNull ?: "", "",
+            Msg(role, contentText(o["content"]), "",
                 o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
         }
         _cards.value = emptyList(); pending = emptyList()
@@ -250,7 +250,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             val calls = step.toolCalls
             if (calls.isEmpty()) {
                 if (step.content.isNotBlank() || step.reasoning.isNotBlank())
-                    _msgs.value = _msgs.value + Msg("assistant", step.content, "", step.reasoning, thinkFor)
+                    _msgs.value = _msgs.value + Msg("assistant", withCallXml(step.content, calls.map { it.name to it.arguments }), "", step.reasoning, thinkFor)
                 return
             }
             pending = calls.map { ToolCard(it.name, it.arguments) }
@@ -263,7 +263,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 ChatRunService.stop(app)
                 return
             }
-            _msgs.value = _msgs.value + Msg("assistant", step.content, sig(pending), step.reasoning, thinkFor)
+            _msgs.value = _msgs.value + Msg("assistant", withCallXml(step.content, calls.map { it.name to it.arguments }), sig(pending), step.reasoning, thinkFor)
             val outs = pending.map { exec(it) }
             _msgs.value = _msgs.value + outs
         }
@@ -274,7 +274,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         _cards.value = _cards.value.map { if (it === card) it.copy(state = "running") else it }
         pending = _cards.value
         val out = if (card.state == "denied") {
-            "tool_response\nuser denied this tool; it did not run.\n$TOOL_CLOSE"
+            "$TOOL_OPEN\nuser denied this tool; it did not run.\n$TOOL_CLOSE"
         } else {
             try {
                 val r = api.executeTool(card.name, card.args, projectId)
@@ -282,10 +282,10 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 val isErr = r["is_error"]?.jsonPrimitive?.booleanOrNull == true
                 card.state = if (isErr) "error" else "done"
                 card.output = txt.take(4000)
-                "tool_response\n$txt\n$TOOL_CLOSE"
+                "$TOOL_OPEN\n$txt\n$TOOL_CLOSE"
             } catch (e: Exception) {
                 card.state = "error"; card.output = "${e.message}"
-                "tool_response\nerror: ${e.message}\n$TOOL_CLOSE"
+                "$TOOL_OPEN\nerror: ${e.message}\n$TOOL_CLOSE"
             }
         }
         _cards.value = _cards.value.map { if (it === card) it.copy(state = card.state, output = card.output) else it }
@@ -354,7 +354,11 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             "web_search", "web_fetch", "read_file", "glob", "grep", "search", "recall",
             "memory_list", "memory_save", "memory_forget", "notes", "finish"
         )
-        const val TOOL_CLOSE = "\n</tool_response>"
+        // The wrapper a tool result is stored with, exactly as the desktop page writes it
+        // (ui.rs:3886): the opening tag, the output, the closing tag, each on its own line.
+        // These tags are plain bytes - the wire format has no zero-width characters in it.
+        const val TOOL_OPEN = "<tool_response>"
+        const val TOOL_CLOSE = "</tool_response>"
     }
 }
 
