@@ -3493,7 +3493,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           nudge: 'You ended your turn without calling a tool or answering. Continue the task by calling the next tool, or call finish if you are done.'
         };
       }
-      if ((o.loopTurns || 1) > 1) {
+      // on the first step too (STATUS 206): "Continue with task" was answered with "First, the harness as it stands and the live engine's exact
+      // flags:" and no call, and the turn ended there; replayed four times, the same request made a real call every time - a random miss
+      {
         const rawTail = String(cleanFinal || '').trim();
         const hasFakeToolHeading = /(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i.test(rawTail);
         const tail = rawTail.replace(/(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i, '').trim();
