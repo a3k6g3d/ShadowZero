@@ -2660,6 +2660,21 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       return /<tool_call>\s*<function=/i.test(s) || /<tool_call>\s*$/i.test(s.trim());
     }
 
+    // Lines that are only a placeholder call (`[call: cmd]`, `[tool: x]`, `[function= y ...]`): the model's shorthand for a call it never made.
+    // Once one such reply was saved, the model copied it into later replies (2026-11-23: 2, 2, then 56 in one reply until the repeat guard
+    // stopped it), so they are taken out of every reply before it is saved and out of the history before it is sent (STATUS 201).
+    const PLACEHOLDER_CALL_LINE = /^[ \t]*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][^\]\n]{0,160}\][ \t]*$/i;
+    function stripPlaceholderCalls(text) {
+      const s = String(text || '');
+      if (!/\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=]/i.test(s)) return { text: s, n: 0 };
+      let n = 0;
+      const kept = s.split('\n').filter(l => {
+        if (PLACEHOLDER_CALL_LINE.test(l)) { n++; return false; }
+        return true;
+      });
+      return { text: n ? kept.join('\n').replace(/\n{3,}/g, '\n\n') : s, n };
+    }
+
     // Strip genuine <tool_call><function=...>...</function></tool_call> XML blocks (plus an unclosed trailing call during live streaming)
     // while preserving prose mentions like `<tool_call>` inside normal replies.
     function stripToolCalls(text) {
@@ -3306,7 +3321,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       }
       // a reply that ends in lines like `[call: cmd]` wrote its calls as placeholder text: no tool
       // ran (seen 2026-11-23: the turn ended there twice and the user had to type "continue")
-      if (/(?:^|\n)[ \t]*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][ \t]*[\w.-]+[^\]\n]{0,120}\](?:\s*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][^\]\n]{0,130}\])*\s*$/i.test(String(cleanFinal || ''))) {
+      if ((o.placeholderCalls || 0) > 0 || /(?:^|\n)[ \t]*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][ \t]*[\w.-]+[^\]\n]{0,120}\](?:\s*\[(?:tool[ _]?)?(?:call|calls|tool|function)[ \t]*[:=][^\]\n]{0,130}\])*\s*$/i.test(String(cleanFinal || ''))) {
         return {
           kind: 'placeholder_tool_call',
           nudge: 'Your last message wrote its tool calls as placeholder text like "[call: cmd]", so no tool ran. Emit each call now as a real <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> block.'
@@ -3762,6 +3777,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
             }).join('\n');
             return `<tool_call>\n<function=${tc.name}>\n${params ? params + '\n' : ''}</function>\n</tool_call>`;
           }).join('\n');
+          const placeholderCut = stripPlaceholderCalls(rawContent);
+          const placeholderCalls = placeholderCut.n;
+          if (placeholderCalls) rawContent = placeholderCut.text;
           const textToolCalls = parseToolCallsFromText(rawContent);
           const toolCalls = parsedStreamCalls.length > 0 ? parsedStreamCalls : textToolCalls;
           const historyRawContent = parsedStreamCalls.length > 0 && textToolCalls.length === 0
@@ -3968,7 +3986,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               finishActive: finishActive(),
               loopTurns,
               cutOff,
-              autoNudges
+              autoNudges,
+              placeholderCalls
             });
             if (nudge) {
               autoNudges++;
@@ -5624,7 +5643,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     function buildContextMessages(hist) {
       const size = m => Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
       const room = Math.max(6000, (serverCtx - 3800) * 3); // system prompt + tool schemas + reply headroom
-      const cloned = hist.map(m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p })) : m.content }));
+      const cloned = hist.map(m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p }))
+        : (m.role === 'assistant' && typeof m.content === 'string' ? stripPlaceholderCalls(m.content).text : m.content) }));
       let total = cloned.reduce((n, m) => n + size(m), 0);
       if (total <= room * 0.8) return cloned;
 
