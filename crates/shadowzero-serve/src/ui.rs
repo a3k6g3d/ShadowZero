@@ -3435,6 +3435,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       // save the question before asking, so a new chat has its id (the reply's live events carry
       // it) and the phone showing this chat sees the question at once (liveSync below)
       await saveCurrent();
+      // the phone following this chat shows it as running (and gets a Stop button) until the end
+      let runChat = currentChatId;
+      remoteRun(runChat, true);
 
       const t0 = performance.now();
       let loopTurns = 0;
@@ -3498,6 +3501,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         rolloversDone++;
         updateCtxPill(null);
         await saveCurrent();
+        // the phone following the old chat moves to the new one with it
+        remoteRun(prevId, false, currentChatId);
+        runChat = currentChatId;
+        remoteRun(runChat, true);
         timingInfo.textContent = 'Rolled over to a new chat with pinned notes — continuing...';
         scrollToBottom(true);
       }
@@ -4052,6 +4059,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       currentAbortController = null;
       document.querySelectorAll('.msg-row.working, .tool-call-block.running').forEach(r => r.classList.remove('working', 'running'));
       if (!stale) saveCurrent();
+      remoteRun(runChat, false);
       sendBtn.textContent = 'Send';
       sendBtn.title = 'Send message';
       sendBtn.style.display = 'flex';
@@ -4925,6 +4933,63 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       }
       if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
     }
+    // ---- the phone as a remote (remote.rs): the server passes the phone's messages to the newest
+    // window open on this PC, and this window runs them exactly as if they had been typed here -
+    // its own prompt, pinned notes, memory, recall, rollover and project - so the phone needs no
+    // copy of any of it.  Each request is answered (ack) so the phone can say what happened; the
+    // run's start and end are reported so the phone shows it as running and can stop it.
+    function remoteRun(session, running, movedTo) {
+      if (!session) return;
+      const body = { session, running };
+      if (movedTo) body.moved_to = movedTo;
+      fetch('/v1/remote/run', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shadow-client': liveClient },
+        body: JSON.stringify(body) }).catch(() => {});
+    }
+    async function onRemote(ev) {
+      if (ev.target !== liveClient) return;
+      const ack = (ok, extra) => fetch('/v1/remote/ack', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(Object.assign({ req: ev.req, ok }, extra || {})) }).catch(() => {});
+      try {
+        if (ev.action === 'stop') {
+          if (ev.session && ev.session === currentChatId && (isGenerating || stepBusy)) stopGeneration();
+          return ack(true, { session: ev.session });
+        }
+        if (ev.action !== 'send') return ack(false, { error: 'unknown request' });
+        const atts = (Array.isArray(ev.files) ? ev.files : []).filter(f => f && typeof f.text === 'string')
+          .map(f => ({ name: String(f.name || 'file'), text: f.text }))
+          .concat((Array.isArray(ev.images) ? ev.images : []).filter(u => typeof u === 'string' && u.startsWith('data:image/'))
+            .map((u, i) => ({ name: 'picture ' + (i + 1), image: u, text: '' })));
+        const text = typeof ev.text === 'string' ? ev.text : '';
+        if (isGenerating || stepBusy) {
+          // busy in the same chat: queued, sent when the reply ends (what typing here does);
+          // busy in another chat: refused rather than interrupting work the phone cannot see
+          if (ev.session && ev.session === currentChatId) {
+            sendQueue.push({ text, atts });
+            renderQueue();
+            return ack(true, { session: currentChatId, queued: true });
+          }
+          return ack(false, { error: 'The PC is busy with another chat right now. Try again when it finishes.' });
+        }
+        if (ev.new) {
+          if (!ev.session || chats.some(c => c.id === ev.session)) return ack(false, { error: 'bad new chat id' });
+          newChat(typeof ev.project_id === 'string' && ev.project_id ? ev.project_id : null);
+          currentChatId = ev.session; // the id the phone chose, so it knows the chat before the first save
+          rememberLastContext();
+        } else if (ev.session !== currentChatId) {
+          await openChat(ev.session, { keepView: true });
+          if (currentChatId !== ev.session) return ack(false, { error: 'That chat could not be opened on the PC.' });
+        }
+        if (typeof ev.effort === 'string' && ['off', 'low', 'medium', 'high', 'xhigh'].includes(ev.effort) && ev.effort !== currentEffort) selectEffort(ev.effort);
+        attachments.splice(0, attachments.length, ...atts);
+        renderTray();
+        inputEl.value = text;
+        if (!text && !atts.length) resumeOnly = true; // an empty send continues from where the chat stands
+        ack(true, { session: currentChatId });
+        sendMessage();
+      } catch (e) {
+        ack(false, { error: 'The PC window could not take the message: ' + (e && e.message || e) });
+      }
+    }
     let chatsRefreshTimer = null;
     function onSessionEvent(ev) {
       if (ev.client === liveClient) return;
@@ -4936,7 +5001,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       if (typeof EventSource === 'undefined') return;
       let es = null, opened = false;
       function connect() {
-        es = new EventSource('/v1/events?kinds=session,live');
+        es = new EventSource('/v1/events?kinds=session,live,remote&host=' + encodeURIComponent(liveClient));
         es.onopen = () => {
           // after a reconnect (the server restarted, the PC slept) events were missed: catch up
           if (opened) { refreshChats(); reloadOpenChat(); }
@@ -4946,6 +5011,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           let ev; try { ev = JSON.parse(e.data); } catch (_) { return; }
           if (!ev) return;
           if (ev.kind === 'live') onLive(ev);
+          else if (ev.kind === 'remote') onRemote(ev);
           else if (ev.kind === 'session') onSessionEvent(ev);
           else if (ev.kind === 'lagged') { refreshChats(); reloadOpenChat(); }
         };

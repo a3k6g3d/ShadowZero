@@ -16,6 +16,7 @@ pub mod netinfo;
 pub mod orchestrator;
 pub mod p2probe;
 pub mod pc_control;
+pub mod remote;
 pub mod sessions;
 pub mod slotsess;
 pub mod sampler;
@@ -52,6 +53,9 @@ struct App {
     pairing: Arc<auth::Pairing>,
     /// The address the server listens on (netinfo.rs says which addresses a phone reaches it at).
     bind: std::net::SocketAddr,
+    /// The phone as a remote for the PC's chat window: the open windows, the requests waiting
+    /// for their answer, the chats running in them (remote.rs).
+    remote: remote::Remote,
 }
 
 pub struct ServeConfig {
@@ -106,6 +110,7 @@ pub fn run(cfg: ServeConfig) -> Result<(), String> {
         events: events::EventHub::new(),
         pairing: Arc::new(auth::Pairing::load()),
         bind: cfg.addr,
+        remote: remote::Remote::default(),
     });
     pc_control::bind_events(app.events.clone());
     let pump_app = app.clone();
@@ -390,8 +395,16 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
         }
         (&Method::GET, "/v1/events") => {
             let kinds = events::kinds(&query_param(req.uri().query(), "kinds"));
-            sse_events(app.clone(), kinds)
+            // a chat window on this PC that can run the phone's messages (remote.rs); a page
+            // opened from another machine is never one
+            let host = events::tag(Some(&query_param(req.uri().query(), "host"))).filter(|_| local);
+            sse_events(app.clone(), kinds, host)
         }
+        (&Method::GET, "/v1/remote/state") => {
+            let s = events::tag(Some(&query_param(req.uri().query(), "session")));
+            json_resp(StatusCode::OK, &app.remote.state(s.as_deref()))
+        }
+        (&Method::POST, _) if path.starts_with("/v1/remote/") => remote_api(req, &path, app.clone(), local).await,
         (&Method::POST, "/v1/chat/completions") => chat(req, app).await,
         // for shadowzero-bench, which ends each run's server this way; only ever bound to what --host says
         (&Method::POST, "/shutdown") => {
@@ -1311,9 +1324,32 @@ async fn tool_execute(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
 /// publishes (telemetry, engine-status, tool results).  A tab that falls behind
 /// the 256-deep channel loses frames rather than blocking the publisher, and a
 /// closed tab's receiver is simply dropped when the stream ends.
-fn sse_events(app: Arc<App>, kinds: Option<Vec<String>>) -> Response<Body> {
+/// A host window's events stream: while it lives the window can take the phone's messages; when
+/// it ends (the window closed or reloaded) the window is forgotten, its running chats are reported
+/// stopped and every phone hears whether a window is still open.
+struct HostGuard {
+    app: Arc<App>,
+    id: String,
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        for s in self.app.remote.remove_host(&self.id) {
+            self.app.events.publish(remote::run_event(&s, false, None));
+        }
+        self.app.events.publish(json!({"kind": "host", "present": self.app.remote.host().is_some()}));
+    }
+}
+
+fn sse_events(app: Arc<App>, kinds: Option<Vec<String>>, host: Option<String>) -> Response<Body> {
     let rx = app.events.subscribe();
+    let guard = host.map(|id| {
+        app.remote.add_host(&id);
+        app.events.publish(json!({"kind": "host", "present": true}));
+        HostGuard { app: app.clone(), id }
+    });
     let s = futures_util::stream::unfold((rx, None::<Bytes>, false), move |(mut rx, pending, done)| {
+        let _host = &guard; // owned by the stream: dropped (and the window forgotten) when it ends
         let kinds = kinds.clone();
         async move {
             if let Some(b) = pending {
@@ -1371,6 +1407,71 @@ fn sse_events(app: Arc<App>, kinds: Option<Vec<String>>) -> Response<Body> {
         .header("connection", "keep-alive")
         .body(StreamBody::new(s).boxed())
         .unwrap()
+}
+
+/// The phone's side of the remote (remote.rs):
+/// `POST /v1/remote/send {session, new?, project_id?, text, files?, images?, effort?}` and
+/// `POST /v1/remote/stop {session}` go to the newest chat window open on this PC and answer with
+/// that window's ack (409 when no window is open, 504 when it does not answer);
+/// the window's side, from this machine only: `POST /v1/remote/ack {req, ok, ...}` answers a
+/// request and `POST /v1/remote/run {session, running, moved_to?}` says a chat started or
+/// stopped running there.
+async fn remote_api(req: Request<Incoming>, path: &str, app: Arc<App>, local: bool) -> Response<Body> {
+    let client = events::tag(req.headers().get("x-shadow-client").and_then(|v| v.to_str().ok()));
+    let bytes = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    match path {
+        "/v1/remote/send" | "/v1/remote/stop" => {
+            let Some(host) = app.remote.host() else {
+                return error(
+                    StatusCode::CONFLICT,
+                    "The ShadowZero window on the PC is closed: open it on the PC to chat from here.",
+                );
+            };
+            let action = if path.ends_with("send") { "send" } else { "stop" };
+            let req_id = format!(
+                "r{:x}",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            );
+            let rx = app.remote.expect(&req_id);
+            app.events.publish(remote::command(&host, &req_id, action, client.as_deref(), &body));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), rx).await {
+                Ok(Ok(v)) => {
+                    let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
+                    json_resp(if ok { StatusCode::OK } else { StatusCode::CONFLICT }, &v)
+                }
+                _ => {
+                    app.remote.forget(&req_id);
+                    error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "The ShadowZero window on the PC did not answer (is the PC asleep?).",
+                    )
+                }
+            }
+        }
+        "/v1/remote/ack" if local => {
+            let r = body.get("req").and_then(Value::as_str).unwrap_or("");
+            let got = app.remote.ack(r, body.clone());
+            json_resp(StatusCode::OK, &json!({"ok": got}))
+        }
+        "/v1/remote/run" if local => {
+            let Some(session) = events::tag(body.get("session").and_then(Value::as_str)) else {
+                return error(StatusCode::BAD_REQUEST, "no session");
+            };
+            let running = body.get("running").and_then(Value::as_bool).unwrap_or(false);
+            let moved = events::tag(body.get("moved_to").and_then(Value::as_str));
+            app.remote.set_run(&session, client.as_deref().unwrap_or(""), running);
+            let mut ev = remote::run_event(&session, running, moved.as_deref());
+            ev["client"] = json!(client);
+            app.events.publish(ev);
+            json_resp(StatusCode::OK, &json!({"ok": true}))
+        }
+        "/v1/remote/ack" | "/v1/remote/run" => error(StatusCode::FORBIDDEN, "only the chat window on this PC answers"),
+        _ => error(StatusCode::NOT_FOUND, "no such remote request"),
+    }
 }
 
 async fn engine_lifecycle(app: &App, local: bool, park: bool) -> Response<Body> {

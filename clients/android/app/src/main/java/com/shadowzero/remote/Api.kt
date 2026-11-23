@@ -121,6 +121,17 @@ class Api(var baseUrl: String, var token: String) {
     suspend fun sessionDelete(id: String) = json("DELETE", "/v1/sessions/$id")
     suspend fun status(): JsonElement = json("GET", "/v1/status")
     suspend fun telemetry(): JsonElement = json("GET", "/v1/telemetry")
+
+    /** The phone as a remote (remote.rs): a message goes to the ShadowZero window open on the PC,
+     *  which runs it; the answer is that window's ack ({ok, session, queued?}).  A 409 says the
+     *  window is closed or busy with another chat, a 504 that it did not answer. */
+    suspend fun remoteSend(body: JsonObject): JsonObject =
+        json("POST", "/v1/remote/send", JSON.encodeToString(JsonObject.serializer(), body)).jsonObject
+    suspend fun remoteStop(session: String): JsonElement =
+        json("POST", "/v1/remote/stop", JSON.encodeToString(JsonObject.serializer(), buildJsonObject { put("session", session) }))
+    /** Is a window open on the PC, and is this chat running in it. */
+    suspend fun remoteState(session: String?): JsonElement =
+        json("GET", "/v1/remote/state" + (session?.let { "?session=$it" } ?: ""))
     suspend fun models(): JsonElement = json("GET", "/v1/models")
 
     suspend fun projectsList(): JsonElement = json("GET", "/v1/projects")
@@ -221,7 +232,7 @@ class Api(var baseUrl: String, var token: String) {
     /** Follow `/v1/events?kinds=session,live` until the stream ends, fails or the coroutine is
      *  cancelled, handing each event to [onEvent]; the caller reconnects. */
     suspend fun watchEvents(onEvent: (JsonObject) -> Unit) = withContext(Dispatchers.IO) {
-        val call = EVENTS.newCall(build("GET", "/v1/events?kinds=session,live"))
+        val call = EVENTS.newCall(build("GET", "/v1/events?kinds=session,live,run,host"))
         val done = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { call.cancel() }
         try {
             call.execute().use { resp ->

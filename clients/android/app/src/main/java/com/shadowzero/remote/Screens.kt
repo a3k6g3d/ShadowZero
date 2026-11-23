@@ -46,17 +46,21 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val msgs by model.msgs.collectAsState()
     val stream by model.stream.collectAsState()
     val thinking by model.thinking.collectAsState()
-    val cards by model.cards.collectAsState()
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
-    val awaiting by model.awaiting.collectAsState()
     val status by model.status.collectAsState()
+    val pcOpen by model.pcOpen.collectAsState()
+    val restore by model.restore.collectAsState()
     val atts by model.attachments.collectAsState()
     // the attach button: the system picker, several files at once (pictures, text and code)
     val pick = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents()
     ) { uris -> model.addFiles(uris) }
     var input by remember { mutableStateOf(TextFieldValue("")) }
+    // a message that did not reach the PC comes back into the box instead of being lost
+    LaunchedEffect(restore) {
+        restore?.let { if (input.text.isBlank()) input = TextFieldValue(it); model.restored() }
+    }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
     val epoch by model.epoch.collectAsState()
@@ -68,8 +72,8 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     // the live row shows the thinking on its own too, so a turn that is only thinking is drawn
     val live = (stream.isNotEmpty() && (prose.isNotBlank() || calling.isNotEmpty())) || thinking.isNotBlank()
     // the rows on screen right now: the rendered messages, the live streaming row when there is
-    // one, the tool cards and the error line - exactly the LazyColumn's item count
-    val total = rendered.size + (if (live) 1 else 0) + cards.size + (if (err != null) 1 else 0)
+    // one and the error line - exactly the LazyColumn's item count
+    val total = rendered.size + (if (live) 1 else 0) + (if (err != null) 1 else 0)
     val last = total - 1
     // follow the newest answer only while its bottom is on screen.  The watcher judges that when
     // the VIEWPORT moves (the user scrolls), not when rows are added or grow taller as a reply
@@ -111,7 +115,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     // the keyboard opening always reveals the composer (the user just tapped it to send), so it
     // scrolls wherever the reading was; new content only pulls the view down while following
     LaunchedEffect(imeVisible) { if (imeVisible && last >= 0) listState.scrollToItem(last, 1_000_000) }
-    LaunchedEffect(total, stream, thinking, err) {
+    LaunchedEffect(total, stream, thinking, err, status) {
         if (stick && last >= 0) listState.scrollToItem(last, 1_000_000)
     }
 
@@ -148,50 +152,12 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                     }
                 }
             }
-            cards.forEach { c ->
-                item {
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp), Arrangement.spacedBy(4.dp)) {
-                            Text("${c.state}  ${c.name}", style = MaterialTheme.typography.titleSmall)
-                            Text(c.args, fontFamily = FontFamily.Monospace)
-                            if (c.output.isNotEmpty()) {
-                                Text(c.output, fontFamily = FontFamily.Monospace)
-                            }
-                            if (c.state == "waiting" || c.state == "approved" || c.state == "denied") {
-                                Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = { model.approve(c) },
-                                        enabled = !busy,
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = if (c.state == "approved")
-                                                MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.surfaceVariant,
-                                            contentColor = if (c.state == "approved")
-                                                MaterialTheme.colorScheme.onPrimary
-                                            else MaterialTheme.colorScheme.onSurface
-                                        )
-                                    ) { Text("Approve") }
-                                    OutlinedButton(
-                                        onClick = { model.deny(c) },
-                                        enabled = !busy,
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            contentColor = if (c.state == "denied")
-                                                MaterialTheme.colorScheme.error
-                                            else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    ) { Text("Deny") }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             err?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
         }
-        // while a run is going and no words are streaming, say what it is doing: sending, the PC
-        // reading the chat (with its progress), running a tool, saving - the phone used to show
+        // while the PC runs this chat and no words are streaming, say what it is doing: sending,
+        // reading the chat (with its progress), thinking, running a tool - the phone used to show
         // nothing at all for the minute a long chat takes to read
-        if (busy && !(live && status.isEmpty())) {
+        if ((busy || status.isNotEmpty()) && !(live && status.isEmpty())) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -201,37 +167,21 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 Text(status.ifEmpty { "Working..." }, style = MaterialTheme.typography.bodyMedium)
             }
         }
-        if (awaiting) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    "Shadow wants to run ${cards.count { it.state == "waiting" }} tool(s)",
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    onClick = { model.approveAll() },
-                    enabled = !busy && cards.any { it.state == "waiting" }
-                ) { Text("Approve all") }
-                Button(
-                    onClick = { model.runTools() },
-                    enabled = !busy && model.canRunTools()
-                ) { Text("Run tools") }
-            }
+        // the phone is a remote for the ShadowZero window on the PC (remote.rs): without that window
+        // nothing can run, so say so plainly
+        if (pcOpen == false) {
+            Text(
+                "The ShadowZero window on the PC is closed. Open it on the PC to chat from here.",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+            )
         }
-        // the thinking-effort picker, the same five levels the desktop page offers beside its
-        // composer (ui.rs:1596-1649); picking one is remembered and used for the next step.
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { EffortPicker(model) }
             // a new chat is its own button now (it used to be the + beside Send, where it read as
             // "attach" - and tapping it mid-run stopped the run); off while a run is going
-            TextButton(onClick = { model.newChat() }, enabled = !busy) { Text("New chat") }
+            TextButton(onClick = { model.newChat() }) { Text("New chat") }
         }
         if (atts.isNotEmpty()) {
             Row(
@@ -254,13 +204,15 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                 .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            IconButton(onClick = { pick.launch("*/*") }, enabled = !busy) { Icon(Icons.Default.Add, "Attach files") }
+            IconButton(onClick = { pick.launch("*/*") }) { Icon(Icons.Default.Add, "Attach files") }
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
                 modifier = Modifier.weight(1f), placeholder = { Text("Ask Shadow...") },
                 maxLines = 4
             )
-            if (busy) {
+            // while the PC runs this chat an empty box offers Stop; a typed message still goes (the
+            // PC queues it after the reply, as typing there does)
+            if (busy && input.text.isBlank() && atts.isEmpty()) {
                 OutlinedButton(onClick = { model.stop() }) { Text("Stop") }
             } else {
                 Button(onClick = {
