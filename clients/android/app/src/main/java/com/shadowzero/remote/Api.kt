@@ -50,12 +50,25 @@ suspend fun probeServer(base: String): Probe = withContext(Dispatchers.IO) {
     }
 }
 
+/** The live-sync events stream: no read timeout of its own beyond this - the server sends a
+ *  `: ping` comment every 15 s on a filtered stream (lib.rs sse_events), so 45 s of silence means
+ *  the connection died (Tailscale or a NAT dropped it) and the watcher reconnects. */
+private val EVENTS = OK.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+
 class Api(var baseUrl: String, var token: String) {
 
-    private fun build(method: String, path: String, body: String? = null): Request {
+    /** This phone's name in the live-sync events (events.rs): every request carries it as
+     *  `X-Shadow-Client`, the server tags the "session" and "live" events it causes with it, and
+     *  the event watcher skips its own. */
+    val clientId: String = "phone-" + java.lang.Long.toString(System.nanoTime() and 0xffffffffL, 36)
+
+    private fun build(method: String, path: String, body: String? = null, session: String? = null): Request {
         val url = baseUrl.trimEnd('/') + path
         val rb = Request.Builder().url(url)
         if (token.isNotEmpty()) rb.header("Authorization", "Bearer $token")
+        rb.header("X-Shadow-Client", clientId)
+        // a reply for a saved chat is streamed to the other windows too (lib.rs tee_live)
+        session?.let { rb.header("X-Shadow-Session", it) }
         when (method) {
             "GET" -> rb.get()
             "DELETE" -> rb.delete(if (body != null) body.toRequestBody(MEDIA_TYPE) else null)
@@ -159,11 +172,11 @@ class Api(var baseUrl: String, var token: String) {
      *  - and stops sending them at all when the effort is off. */
     suspend fun chatStep(
         messages: JsonArray, tools: JsonElement, effort: String = "medium",
-        onText: (String) -> Unit, onReasoning: (String) -> Unit = {}
+        onText: (String) -> Unit, onReasoning: (String) -> Unit = {}, session: String? = null
     ): ChatStep =
         withContext(Dispatchers.IO) {
             val payload = chatStepBody(messages, tools, effort)
-            val req = build("POST", "/v1/chat/completions", JSON.encodeToString(JsonObject.serializer(), payload))
+            val req = build("POST", "/v1/chat/completions", JSON.encodeToString(JsonObject.serializer(), payload), session)
             OK.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw ApiException(resp.code, resp.body!!.string())
                 val content = StringBuilder()
@@ -204,7 +217,39 @@ class Api(var baseUrl: String, var token: String) {
             }
         }
 
+    /** Follow `/v1/events?kinds=session,live` until the stream ends, fails or the coroutine is
+     *  cancelled, handing each event to [onEvent]; the caller reconnects. */
+    suspend fun watchEvents(onEvent: (JsonObject) -> Unit) = withContext(Dispatchers.IO) {
+        val call = EVENTS.newCall(build("GET", "/v1/events?kinds=session,live"))
+        val done = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { call.cancel() }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw ApiException(resp.code, resp.body?.string() ?: "")
+                val src = resp.body!!.source()
+                while (true) {
+                    val line = src.readUtf8Line() ?: break
+                    val ev = parseEventLine(line) ?: continue
+                    if (ev === DONE_EVENT) break
+                    onEvent(ev)
+                }
+            }
+        } finally {
+            done?.dispose()
+        }
+    }
+
     class ArrayBuilder { var id: String = "call_" + System.nanoTime(); var name: String = ""; var args: String = "" }
+}
+
+private val DONE_EVENT = JsonObject(emptyMap())
+
+/** One line of the events stream as an event: null for a comment (`: ping`), a blank line or
+ *  junk; [DONE_EVENT] for the end marker. */
+internal fun parseEventLine(line: String): JsonObject? {
+    if (!line.startsWith("data:")) return null
+    val d = line.substring(5).trim()
+    if (d == "[DONE]") return DONE_EVENT
+    return try { JSON.parseToJsonElement(d) as? JsonObject } catch (e: Exception) { null }
 }
 
 class ApiException(val code: Int, override val message: String) : Exception(message)

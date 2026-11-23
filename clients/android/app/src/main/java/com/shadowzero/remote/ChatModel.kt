@@ -6,9 +6,13 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 data class Msg(
@@ -103,6 +107,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 _msgs.value = _msgs.value + Msg("assistant", withCallXml(lastRaw, pending.map { it.name to it.args }), sig(pending), lastReasoning, lastThinkingFor)
                 val outs = all.map { exec(it) }
                 _msgs.value = _msgs.value + outs
+                persist()
                 loop()
                 persist()
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -209,6 +214,9 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         ChatRunService.start(app)
         runJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                // save the question first: a new chat gets its id (the reply's live events carry
+                // it) and the PC page showing this chat sees the question at once
+                persist()
                 loop()
                 persist()
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -234,7 +242,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             _cards.value = emptyList()
             var thinkStart = 0L
             var thinkEnd = 0L
-            val step = api.chatStep(historyForModel(), tools, _effort.value,
+            val step = api.chatStep(historyForModel(), tools, _effort.value, session = sessionId,
                 onText = { c ->
                     _stream.value = _stream.value + c
                     if (thinkStart != 0L && thinkEnd == 0L) thinkEnd = android.os.SystemClock.elapsedRealtime()
@@ -274,6 +282,9 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             _msgs.value = _msgs.value + Msg("assistant", withCallXml(step.content, calls.map { it.name to it.arguments }), sig(pending), step.reasoning, thinkFor)
             val outs = pending.map { exec(it) }
             _msgs.value = _msgs.value + outs
+            // each step is saved as it lands, so the PC page following this chat shows the tool
+            // results now rather than when the whole run ends
+            persist()
         }
         _error.value = "stopped after 12 tool steps"
     }
@@ -336,6 +347,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     private suspend fun persist() {
         val phone = _msgs.value
+        if (phone.isEmpty()) return
         val sid = sessionId
         // refetch the server's copy of this session so the phone merges its own new turns INTO it
         // instead of overwriting it with its in-memory history (what made the two windows clobber
@@ -363,6 +375,91 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             sessionId = resp["id"]?.jsonPrimitive?.contentOrNull ?: sessionId
         } catch (_: Exception) {
         }
+    }
+
+    // ---- live sync: the chat the PC page (or another phone) is talking in shows here as it happens.
+    // The server pushes {"kind":"session"} when a saved chat is written and {"kind":"live"} pieces
+    // of a reply while it is generated (events.rs); the page does the same with this phone's turns.
+
+    private var syncJob: Job? = null
+    private val reloadLock = Mutex()
+    /** Counts the live replies that started, so a reload that was already on its way does not wipe
+     *  the beginning of a reply that began streaming meanwhile. */
+    @Volatile private var liveSeq = 0
+
+    /** Follow the server's events while the app is on screen (MainScreen starts and stops this
+     *  with the app's lifecycle); reconnects after a dropped stream and catches up on connecting. */
+    fun startSync() {
+        if (syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                try {
+                    reloadOpen() // what happened while the app was away or the stream was down
+                    api.watchEvents { onEvent(it) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+                delay(3000)
+            }
+        }
+    }
+
+    fun stopSync() {
+        syncJob?.cancel()
+        syncJob = null
+    }
+
+    private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
+
+    private fun onEvent(ev: JsonObject) {
+        if (ev.str("client") == api.clientId) return
+        val sid = sessionId ?: return
+        when (ev.str("kind")) {
+            "session" -> if (ev.str("id") == sid && ev["deleted"] == null) viewModelScope.launch(Dispatchers.IO) { reloadOpen() }
+            "lagged" -> viewModelScope.launch(Dispatchers.IO) { reloadOpen() }
+            "live" -> {
+                // the phone's own run draws its own reply; only another window's is drawn here
+                if (ev.str("session") != sid || _busy.value || _awaiting.value) return
+                when (ev.str("phase")) {
+                    "start" -> {
+                        liveSeq++
+                        _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                    }
+                    "end" -> {} // the saved turn replaces the live row when that window saves it
+                    else -> {
+                        ev.str("reasoning")?.let {
+                            if (_thinkingStart.value == 0L) _thinkingStart.value = android.os.SystemClock.elapsedRealtime()
+                            _thinking.value = _thinking.value + it
+                        }
+                        ev.str("content")?.let { _stream.value = _stream.value + it }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Read the open chat back from the server and show it when it changed (another window saved a
+     *  turn in it).  Never while this phone is running or waiting on a tool approval: then its own
+     *  merge-on-save (persist) brings the other window's turns in. */
+    private suspend fun reloadOpen() {
+        reloadLock.withLock {
+            val sid = sessionId ?: return
+            if (_busy.value || _awaiting.value) return
+            val seq = liveSeq
+            val hist = try { api.sessionGet(sid).jsonObject["history"]?.jsonArray } catch (e: Exception) { null } ?: return
+            if (sessionId != sid || _busy.value || _awaiting.value) return
+            val msgs = historyToMsgs(hist)
+            val now = _msgs.value
+            val same = msgs.size == now.size && msgs.indices.all { turnEquals(msgs[it], now[it]) }
+            if (!same) _msgs.value = msgs
+            if (seq == liveSeq) { _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L }
+        }
+    }
+
+    override fun onCleared() {
+        stopSync()
+        super.onCleared()
     }
 
     companion object {

@@ -116,6 +116,12 @@ fun PairScreen(settings: Settings, api: Api, onPaired: () -> Unit) {
 fun MainScreen(api: Api, settings: Settings, onUnpair: () -> Unit) {
     val app = (LocalContext.current.applicationContext as android.app.Application)
     val model: ChatModel = viewModel(factory = ChatModelFactory(api, app, settings))
+    // follow the PC's chat events while the app is on screen: the chat open here shows the page's
+    // turns and its reply as it streams (ChatModel.startSync); off in the background to save battery
+    androidx.lifecycle.compose.LifecycleStartEffect(model) {
+        model.startSync()
+        onStopOrDispose { model.stopSync() }
+    }
     val tab = remember { mutableStateOf(0) }
     Scaffold(
         bottomBar = {

@@ -3404,6 +3404,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const runEpoch = chatEpoch;
       const welcome = document.getElementById('welcome');
       if (welcome) welcome.closest('.msg-row').remove();
+      liveClear(); // a reply another window was streaming here stops being drawn (liveSync)
       let failed = false;
 
       isGenerating = true;
@@ -3431,6 +3432,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       messagesEl.appendChild(userRow);
       scrollToBottom(true);
       }
+      // save the question before asking, so a new chat has its id (the reply's live events carry
+      // it) and the phone showing this chat sees the question at once (liveSync below)
+      await saveCurrent();
 
       const t0 = performance.now();
       let loopTurns = 0;
@@ -3565,7 +3569,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         try {
           const response = await fetch('/v1/chat/completions', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: liveHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(requestBody),
             signal: currentAbortController ? currentAbortController.signal : undefined
           });
@@ -3901,6 +3905,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               if (interruptPending || stepSignal.aborted) interruptedBatch = true;
             }
             if (chatEpoch !== runEpoch) break;
+            // save each step as it lands, so the phone (or another tab) showing this chat sees the
+            // tool results now instead of when the whole task ends (the "session" event, liveSync)
+            await saveCurrent();
             if (interruptedBatch) { timingInfo.textContent = interruptPending ? 'Interrupted to send your message' : 'Generation stopped by user'; break; }
             // the status was given: the task ends here (no further model step)
             if (finished) break;
@@ -4168,6 +4175,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     let chats = [];
     let projects = [];
     let currentChatId = null;
+    // this tab's name in the live-sync events (events.rs): the server tags every "session" and
+    // "live" event with the window that caused it, so this tab skips its own
+    const liveClient = 'page-' + Math.random().toString(36).slice(2, 10);
+    function liveHeaders(h) {
+      h['x-shadow-client'] = liveClient;
+      if (currentChatId) h['x-shadow-session'] = currentChatId;
+      return h;
+    }
     let currentProjectId = null;
     let activeSideTab = localStorage.getItem('shadow_side_tab') === 'projects' ? 'projects' : 'chats';
     let openProjects = new Set((() => { try { return JSON.parse(localStorage.getItem('shadow_open_projects') || '[]'); } catch (_) { return []; } })());
@@ -4395,7 +4410,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       try {
         const payload = { history: outHist, notes: snapNotes, id: snapId };
         if (snapProjectId !== null) payload.project_id = snapProjectId;
-        const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json' },
+        const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shadow-client': liveClient },
           body: JSON.stringify(payload) });
         if (r.ok) {
           const j = await r.json();
@@ -4838,6 +4853,105 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     if (localStorage.getItem('shadow_side_closed') === '1') document.body.classList.add('side-closed');
     switchSideTab(activeSideTab);
     Promise.all([refreshProjects(), migrateChats().then(refreshChats)]).then(restoreLastSession);
+
+    // ---- live sync: a chat the phone (or another tab) is talking in shows here as it happens.
+    // The server pushes {"kind":"session"} whenever a saved chat is written and {"kind":"live"}
+    // pieces of a reply while it is generated (events.rs).  A save of the chat on screen reloads
+    // it (only while this tab is not generating itself: its own merge-on-save handles that case);
+    // a save of any other chat refreshes the sidebar; live pieces draw a reply bubble that the
+    // next save replaces with the saved turn.
+    let live = { row: null, text: '', think: '', drawn: false };
+    function liveClear() {
+      if (live.row) live.row.remove();
+      live = { row: null, text: '', think: '', drawn: false };
+    }
+    function liveDraw() {
+      live.drawn = false;
+      if (!live.row || !live.row.isConnected) return;
+      const near = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+      const cut = live.text.indexOf('<tool_call');
+      const prose = (cut >= 0 ? live.text.slice(0, cut) : live.text).trim();
+      const think = live.think.trim();
+      live.row.querySelector('.live-think').textContent = (!prose && think) ? think.slice(-600) : '';
+      live.row.querySelector('.live-think').style.display = (!prose && think) ? 'block' : 'none';
+      live.row.querySelector('.msg-content').innerHTML = prose ? renderMarkdown(prose) : '';
+      live.row.querySelector('.live-note').textContent = cut >= 0 ? 'Calling a tool...' : (prose ? '' : 'Thinking... (another window is talking in this chat)');
+      if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    function onLive(ev) {
+      if (ev.client === liveClient || !currentChatId || ev.session !== currentChatId || isGenerating || stepBusy) return;
+      if (ev.phase === 'end') return; // the saved turn replaces the bubble when the other window saves it
+      if (ev.phase === 'start' || !live.row || !live.row.isConnected) {
+        liveClear();
+        const welcome = document.getElementById('welcome');
+        if (welcome) welcome.closest('.msg-row').remove();
+        const row = document.createElement('div');
+        row.className = 'msg-row assistant working live-remote';
+        row.innerHTML = '<div class="avatar">S</div><div class="bubble"><div class="live-note" style="opacity:0.6;font-size:0.8rem"></div>' +
+          '<div class="live-think" style="display:none;opacity:0.65;font-size:0.82rem;white-space:pre-wrap;max-height:9rem;overflow:hidden"></div>' +
+          '<div class="msg-content"></div></div>';
+        messagesEl.appendChild(row);
+        live.row = row;
+      }
+      if (ev.reasoning) live.think += ev.reasoning;
+      if (ev.content) live.text += ev.content;
+      if (!live.drawn) { live.drawn = true; requestAnimationFrame(liveDraw); }
+    }
+    function sameTurn(a, b) { return a && b && a.role === b.role && messageText(a) === messageText(b); }
+    async function reloadOpenChat() {
+      const id = currentChatId, ep = chatEpoch;
+      if (!id || isGenerating || stepBusy) return;
+      let c;
+      try { const r = await fetch('/v1/sessions/' + encodeURIComponent(id)); if (!r.ok) return; c = await r.json(); } catch (_) { return; }
+      if (!c || !Array.isArray(c.history) || currentChatId !== id || chatEpoch !== ep || isGenerating || stepBusy) return;
+      const near = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+      const n = history.length;
+      // the saved chat only grew past what is on screen: draw just the new turns (a long chat is
+      // not re-rendered on every step); anything else - a shorter or different copy, or new turns
+      // that start with a tool result whose call is already drawn - redraws the chat
+      const grew = c.history.length >= n && history.every((m, i) => sameTurn(m, c.history[i])) &&
+        !(c.history[n] && c.history[n].role === 'tool');
+      if (grew && c.history.length === n && !live.row) return;
+      liveClear();
+      history.length = 0;
+      history.push(...JSON.parse(JSON.stringify(c.history)));
+      scratchpad = c.notes || '';
+      renderNotes();
+      if (grew && n > 0) {
+        for (let i = n; i < history.length; i++) renderSaved(history[i], i, history);
+      } else {
+        messagesEl.innerHTML = '';
+        history.forEach((m, i) => renderSaved(m, i, history));
+      }
+      if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    let chatsRefreshTimer = null;
+    function onSessionEvent(ev) {
+      if (ev.client === liveClient) return;
+      clearTimeout(chatsRefreshTimer);
+      chatsRefreshTimer = setTimeout(refreshChats, 400);
+      if (ev.id && ev.id === currentChatId && !ev.deleted) reloadOpenChat();
+    }
+    (function liveSync() {
+      if (typeof EventSource === 'undefined') return;
+      let es = null, opened = false;
+      function connect() {
+        es = new EventSource('/v1/events?kinds=session,live');
+        es.onopen = () => {
+          // after a reconnect (the server restarted, the PC slept) events were missed: catch up
+          if (opened) { refreshChats(); reloadOpenChat(); }
+          opened = true;
+        };
+        es.onmessage = e => {
+          let ev; try { ev = JSON.parse(e.data); } catch (_) { return; }
+          if (!ev) return;
+          if (ev.kind === 'live') onLive(ev);
+          else if (ev.kind === 'session') onSessionEvent(ev);
+          else if (ev.kind === 'lagged') { refreshChats(); reloadOpenChat(); }
+        };
+      }
+      connect();
+    })();
 
     // ---- the dashboard: what the engine is doing, from /v1/telemetry (every second) and its log of recent requests
     const dashHist = { gpu: [], gpus: [], ram: [], cpu: [], cpuSys: [] };

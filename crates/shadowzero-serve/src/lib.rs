@@ -343,7 +343,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
         }
         (&Method::POST, "/v1/sessions") | (&Method::POST, "/v1/sessions/import")
         | (&Method::PUT, _) | (&Method::DELETE, _) if path.starts_with("/v1/sessions") => {
-            sessions_api(req, &path).await
+            sessions_api(req, &path, &app).await
         }
         (&Method::GET, _) if path.starts_with("/v1/sessions/") => {
             let id = path.trim_start_matches("/v1/sessions/").to_string();
@@ -388,7 +388,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
         (m, _) if (*m == Method::GET || *m == Method::HEAD) && path.starts_with("/v1/media/") => {
             serve_media(&path, &req, *m == Method::HEAD).await
         }
-        (&Method::GET, "/v1/events") => sse_events(app.clone()),
+        (&Method::GET, "/v1/events") => {
+            let kinds = events::kinds(&query_param(req.uri().query(), "kinds"));
+            sse_events(app.clone(), kinds)
+        }
         (&Method::POST, "/v1/chat/completions") => chat(req, app).await,
         // for shadowzero-bench, which ends each run's server this way; only ever bound to what --host says
         (&Method::POST, "/shutdown") => {
@@ -1112,8 +1115,11 @@ async fn memory_api(req: Request<Incoming>, path: &str) -> Response<Body> {
 /// POST /v1/sessions/import [...]: move a browser's localStorage store over once;
 /// PUT /v1/sessions/<id> {title}: rename; DELETE /v1/sessions/<id>: forget.
 /// The files are small; still off the async threads, the way the screenshot route is.
-async fn sessions_api(req: Request<Incoming>, path: &str) -> Response<Body> {
+async fn sessions_api(req: Request<Incoming>, path: &str, app: &App) -> Response<Body> {
     let method = req.method().clone();
+    // the window that wrote this, so the "session changed" event can be skipped by that window
+    let client = events::tag(req.headers().get("x-shadow-client").and_then(|v| v.to_str().ok()));
+    let changed = |id: &str, deleted: bool| app.events.publish(events::session_changed(id, client.as_deref(), deleted));
     let id: Option<String> = path
         .strip_prefix("/v1/sessions/")
         .filter(|s| !s.is_empty() && *s != "import")
@@ -1134,21 +1140,32 @@ async fn sessions_api(req: Request<Incoming>, path: &str) -> Response<Body> {
         }
         (Method::POST, None) => {
             match tokio::task::spawn_blocking(move || sessions::save(&body)).await {
-                Ok(Ok(id)) => json_resp(StatusCode::OK, &json!({"id": id})),
+                Ok(Ok(id)) => {
+                    changed(&id, false);
+                    json_resp(StatusCode::OK, &json!({"id": id}))
+                }
                 Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
         (Method::PUT, Some(id)) => {
+            let sid = id.clone();
             match tokio::task::spawn_blocking(move || sessions::update(&id, &body)).await {
-                Ok(Ok(())) => json_resp(StatusCode::OK, &json!({"ok": true})),
+                Ok(Ok(())) => {
+                    changed(&sid, false);
+                    json_resp(StatusCode::OK, &json!({"ok": true}))
+                }
                 Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
         (Method::DELETE, Some(id)) => {
+            let sid = id.clone();
             match tokio::task::spawn_blocking(move || sessions::delete(&id)).await {
-                Ok(Ok(())) => json_resp(StatusCode::OK, &json!({"ok": true})),
+                Ok(Ok(())) => {
+                    changed(&sid, true);
+                    json_resp(StatusCode::OK, &json!({"ok": true}))
+                }
                 Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
                 Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
@@ -1294,9 +1311,10 @@ async fn tool_execute(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
 /// publishes (telemetry, engine-status, tool results).  A tab that falls behind
 /// the 256-deep channel loses frames rather than blocking the publisher, and a
 /// closed tab's receiver is simply dropped when the stream ends.
-fn sse_events(app: Arc<App>) -> Response<Body> {
+fn sse_events(app: Arc<App>, kinds: Option<Vec<String>>) -> Response<Body> {
     let rx = app.events.subscribe();
-    let s = futures_util::stream::unfold((rx, None::<Bytes>, false), |(mut rx, pending, done)| {
+    let s = futures_util::stream::unfold((rx, None::<Bytes>, false), move |(mut rx, pending, done)| {
+        let kinds = kinds.clone();
         async move {
             if let Some(b) = pending {
                 return Some((Ok::<_, Infallible>(Frame::data(b)), (rx, None, done)));
@@ -1304,7 +1322,30 @@ fn sse_events(app: Arc<App>) -> Response<Body> {
             if done {
                 return None;
             }
-            match rx.recv().await {
+            // skip the kinds this subscriber did not ask for (`?kinds=session,live`); a filtered
+            // stream can be quiet for minutes, so it gets an SSE comment every 15 s - a phone on
+            // Tailscale or a NAT would otherwise drop the idle connection without either end
+            // noticing, and the phone times its read out to learn the stream died
+            // (one deadline for the whole wait: the 1/s telemetry ticks skipped here must not
+            // restart it, or a quiet filtered stream would never get its ping)
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let got = loop {
+                let next = if kinds.is_some() {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            return Some((Ok(Frame::data(Bytes::from_static(b": ping\n\n"))), (rx, None, false)))
+                        }
+                    }
+                } else {
+                    rx.recv().await
+                };
+                match next {
+                    Ok(v) if !events::wanted(&kinds, &v) => continue,
+                    other => break other,
+                }
+            };
+            match got {
                 Ok(v) => Some((
                     Ok(Frame::data(Bytes::from(format!("data: {v}\n\n")))),
                     (rx, None, false),
@@ -1510,6 +1551,43 @@ fn read_media_response(
         .unwrap()
 }
 
+/// Pass a reply's events on to the request that asked for it AND publish each piece on the hub as
+/// a `live` event for that chat, so another window showing it draws the reply as it comes.  The
+/// requester sees no difference: every event reaches it in order; when it hangs up, sending to it
+/// fails, this stops and drops the engine's receiver, which is how the engine learned of a gone
+/// client before.
+fn tee_live(
+    app: Arc<App>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    session: String,
+    client: Option<String>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Event> {
+    let (tx, out) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let ev = |extra: Value| {
+            let mut v = json!({"kind": "live", "session": session, "client": client});
+            if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            v
+        };
+        app.events.publish(ev(json!({"phase": "start"})));
+        while let Some(e) = rx.recv().await {
+            let last = matches!(e, Event::Done(_) | Event::Error(_));
+            match &e {
+                Event::Content(s) => app.events.publish(ev(json!({"content": s}))),
+                Event::Reasoning(s) => app.events.publish(ev(json!({"reasoning": s}))),
+                _ => {}
+            }
+            if tx.send(e).is_err() || last {
+                break;
+            }
+        }
+        app.events.publish(ev(json!({"phase": "end"})));
+    });
+    out
+}
+
 async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
     let state = app.status.lock().unwrap().state;
     if state != "ready" && state != "parked" {
@@ -1518,6 +1596,10 @@ async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
             &format!("the model is {state}"),
         );
     }
+    // a reply for a saved chat (`X-Shadow-Session`) is also sent to every other window as it is
+    // generated, so the PC page and the phone both show it live (events.rs, tee_live above)
+    let hdr = |k: &str| events::tag(req.headers().get(k).and_then(|v| v.to_str().ok()));
+    let live = hdr("x-shadow-session").map(|s| (s, hdr("x-shadow-client")));
     let bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => return error(StatusCode::BAD_REQUEST, &format!("reading the body: {e}")),
@@ -1545,7 +1627,7 @@ async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
         .unwrap_or(true);
     let sampling = parse_sampling(&body);
     let model = app.status.lock().unwrap().model.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if app
         .engine
@@ -1564,6 +1646,10 @@ async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
     {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "the engine has stopped");
     }
+    let mut rx = match live {
+        Some((session, client)) => tee_live(app.clone(), rx, session, client),
+        None => rx,
+    };
     let id = format!(
         "chatcmpl-{}",
         std::time::SystemTime::now()
