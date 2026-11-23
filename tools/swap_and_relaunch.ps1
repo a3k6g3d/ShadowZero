@@ -1,7 +1,8 @@
 # Waits for ShadowZero to close, swaps in the fresh release binaries, relaunches.
+param([int]$WindowMinutes = 10)
 $log = 'J:\ShadowZero\target\swap.log'
-"swap started $(Get-Date)" | Out-File $log
-$deadline = (Get-Date).AddMinutes(10)
+"swap started $(Get-Date), window $WindowMinutes min" | Out-File $log
+$deadline = (Get-Date).AddMinutes($WindowMinutes)
 while ((Get-Date) -lt $deadline) {
     $alive = Get-Process shadowzero, shadowzero-ui -ErrorAction SilentlyContinue
     if (-not $alive) { break }
