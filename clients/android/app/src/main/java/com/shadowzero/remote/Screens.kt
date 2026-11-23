@@ -7,6 +7,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -49,6 +50,12 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
     val awaiting by model.awaiting.collectAsState()
+    val status by model.status.collectAsState()
+    val atts by model.attachments.collectAsState()
+    // the attach button: the system picker, several files at once (pictures, text and code)
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents()
+    ) { uris -> model.addFiles(uris) }
     var input by remember { mutableStateOf(TextFieldValue("")) }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
@@ -181,6 +188,19 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
             }
             err?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
         }
+        // while a run is going and no words are streaming, say what it is doing: sending, the PC
+        // reading the chat (with its progress), running a tool, saving - the phone used to show
+        // nothing at all for the minute a long chat takes to read
+        if (busy && !(live && status.isEmpty())) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text(status.ifEmpty { "Working..." }, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
         if (awaiting) {
             Row(
                 Modifier
@@ -207,13 +227,34 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
         }
         // the thinking-effort picker, the same five levels the desktop page offers beside its
         // composer (ui.rs:1596-1649); picking one is remembered and used for the next step.
-        EffortPicker(model)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { EffortPicker(model) }
+            // a new chat is its own button now (it used to be the + beside Send, where it read as
+            // "attach" - and tapping it mid-run stopped the run); off while a run is going
+            TextButton(onClick = { model.newChat() }, enabled = !busy) { Text("New chat") }
+        }
+        if (atts.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                atts.forEachIndexed { i, a ->
+                    InputChip(
+                        selected = false,
+                        onClick = { model.removeAttachment(i) },
+                        label = { Text((if (a.image.isNotEmpty()) "🖼 " else "📎 ") + a.name, maxLines = 1) },
+                        trailingIcon = { Text("✕") }
+                    )
+                }
+            }
+        }
         Row(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            IconButton(onClick = { pick.launch("*/*") }, enabled = !busy) { Icon(Icons.Default.Add, "Attach files") }
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
                 modifier = Modifier.weight(1f), placeholder = { Text("Ask Shadow...") },
@@ -227,7 +268,6 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                     model.send(t)
                 }) { Text("Send") }
             }
-            IconButton(onClick = { model.newChat() }) { Icon(Icons.Default.Add, "New chat") }
         }
     }
 }

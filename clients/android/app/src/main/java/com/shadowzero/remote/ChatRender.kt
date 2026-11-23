@@ -300,7 +300,7 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
         if (prose.isBlank() && calls.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
         out
     }
-    "user" -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text("You", m.content))
+    "user" -> if (m.content.isBlank() && m.images.isEmpty()) emptyList() else listOf(RenderItem.Text("You", userShown(m)))
     else -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text(m.role, m.content))
 }
 
@@ -556,7 +556,7 @@ fun historyToMsgs(hist: JsonArray): List<Msg> = hist.mapNotNull { el ->
     val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
     if (role == "system") return@mapNotNull null
     Msg(role, contentText(o["content"]), "",
-        o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
+        o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "", images = imagesOf(o["content"]))
 }
 
 /** Do two saved turns mean the same thing: same speaker, same text.  The thinking is NOT compared:
@@ -581,7 +581,7 @@ fun commonPrefixOf(server: List<Msg>, phone: List<Msg>): Int {
  *  that called tools already carries its call blocks inline in the text, the page's way), and the
  *  thinking saved with the turn (the page drops it, the phone keeps it so reopening shows it). */
 fun msgToJson(m: Msg): JsonObject = buildJsonObject {
-    put("role", m.role); put("content", m.content)
+    put("role", m.role); put("content", contentJson(m))
     if (m.reasoning.isNotEmpty()) put("reasoning_content", m.reasoning)
 }
 
@@ -607,4 +607,78 @@ fun mergeHistories(serverRaw: JsonArray, phone: List<Msg>): Pair<JsonArray, Int>
         serverRaw.forEach { add(it) }
         phone.drop(k).forEach { m -> add(msgToJson(m)) }
     } to k
+}
+
+// ---- what the phone shows while a reply is on its way, and files attached to a message
+
+/** The line under the chat while a step waits for its first word, from `/v1/telemetry`'s
+ *  `process` (the page writes the same "Reading your message: x / y tokens", ui.rs applyTelemetry):
+ *  a long chat is read for a minute or more before anything streams, and without this the phone
+ *  looked frozen.  The counts are the engine's, not this request's alone: while another window's
+ *  request is being read they are that one's, which is why the queue is named too. */
+fun readingStatus(busy: Boolean, done: Long, total: Long, queued: Int): String {
+    val line = when {
+        busy && total > 0 && done < total ->
+            "Reading your message: %,d / %,d tokens (%d%%)".format(done, total, (done * 100 / total).toInt())
+        busy && total > 0 -> "Thinking..."
+        else -> "Waiting for the PC..."
+    }
+    return if (queued > 0) "$line  ($queued waiting in line)" else line
+}
+
+/** The page's limits for attachments (ui.rs MAX_FILE_BYTES, MAX_ATTACH_CHARS, MAX_PICTURE_PIXELS). */
+const val MAX_FILE_BYTES = 256 * 1024
+const val MAX_ATTACH_CHARS = 150_000
+const val MAX_PICTURE_PIXELS = 768 * 768
+
+/** A file picked to go with the next message: a picture as a JPEG data URL, or a text file. */
+data class Attachment(val name: String, val image: String = "", val text: String = "")
+
+/** The size a picture is sent at, the page's shrinkImage: at most MAX_PICTURE_PIXELS, each side a
+ *  multiple of 32 and at least 64 (the vision encoder's patch grid). */
+fun pictureSize(w: Int, h: Int): Pair<Int, Int> {
+    val s = minOf(1.0, Math.sqrt(MAX_PICTURE_PIXELS.toDouble() / (w.toDouble() * h)))
+    return maxOf(64, Math.round(w * s / 32).toInt() * 32) to maxOf(64, Math.round(h * s / 32).toInt() * 32)
+}
+
+/** A user message with attachments, built the page's way (withAttachments / fileBlocks): every
+ *  text file as `File: name` and a fenced block before the typed text (a default line when nothing
+ *  was typed), and the pictures as data URLs that go out as image_url parts before the text. */
+fun withAttachments(text: String, atts: List<Attachment>): Msg {
+    val pics = atts.filter { it.image.isNotEmpty() }.map { it.image }
+    val files = atts.filter { it.image.isEmpty() && it.text.isNotEmpty() }
+    val body = when {
+        files.isNotEmpty() -> files.joinToString("\n\n") { "File: ${it.name}\n```\n${it.text}\n```" } +
+            "\n\n" + text.ifBlank { "Please read the attached file(s)." }
+        pics.isNotEmpty() -> text.ifBlank { "Describe the picture." }
+        else -> text
+    }
+    return Msg("user", body, images = pics)
+}
+
+/** The image_url parts of a stored message (a picture sent from the page or the phone). */
+fun imagesOf(content: JsonElement?): List<String> = (content as? JsonArray)?.mapNotNull { p ->
+    val o = p as? JsonObject
+    if (o?.get("type")?.jsonPrimitive?.contentOrNull == "image_url")
+        (o["image_url"] as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull
+    else null
+} ?: emptyList()
+
+/** A message's content as both windows store it: plain text, or the pictures as image_url parts
+ *  followed by the text (the page's form, ui.rs withAttachments). */
+fun contentJson(m: Msg): JsonElement =
+    if (m.images.isEmpty()) JsonPrimitive(m.content)
+    else buildJsonArray {
+        m.images.forEach { u -> add(buildJsonObject { put("type", "image_url"); put("image_url", buildJsonObject { put("url", u) }) }) }
+        add(buildJsonObject { put("type", "text"); put("text", m.content) })
+    }
+
+/** What a user bubble shows for a message with files in it, the page's renderSaved: the typed text
+ *  after the last fence (the file contents are for the model) and the names of the files and
+ *  pictures; a message without attachments shows as it is. */
+fun userShown(m: Msg): String {
+    val names = Regex("^File: (.+)$", RegexOption.MULTILINE).findAll(m.content).map { it.groupValues[1] }.toList()
+    val typed = if (names.isEmpty()) m.content else m.content.substring(m.content.lastIndexOf("```") + 3).trim()
+    val tags = names.map { "📎 $it" } + (if (m.images.isEmpty()) emptyList() else listOf("🖼 ${m.images.size} picture(s)"))
+    return if (tags.isEmpty()) typed else typed + "\n" + tags.joinToString("  ")
 }

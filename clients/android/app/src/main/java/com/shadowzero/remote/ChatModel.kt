@@ -22,7 +22,9 @@ data class Msg(
     val reasoning: String = "",
     /** How long the thinking took, in seconds (0 when it was read back from a saved session,
      *  which does not store the time). */
-    val thinkingFor: Double = 0.0
+    val thinkingFor: Double = 0.0,
+    /** Pictures sent with a user message, as data URLs (stored as image_url parts, the page's way). */
+    val images: List<String> = emptyList()
 )
 
 data class ToolCard(val name: String, val args: String, var state: String = "waiting", var output: String = "")
@@ -60,6 +62,13 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     /** The thinking effort sent with every request: off / low / medium / high / xhigh, read back
      *  from Settings - the page keeps the same choice in localStorage 'shadow_effort' (ui.rs:1779)
      *  and defaults to medium, so the phone starts on medium too. */
+    /** What a run is doing right now when nothing is streaming: sending, reading the chat (with
+     *  the PC's progress), running a tool, saving.  Empty while words stream or nothing runs. */
+    private val _status = MutableStateFlow("")
+    val status: StateFlow<String> = _status
+    /** Files picked with the attach button, sent with the next message. */
+    private val _attachments = MutableStateFlow<List<Attachment>>(emptyList())
+    val attachments: StateFlow<List<Attachment>> = _attachments
     private val _effort = MutableStateFlow("medium")
     val effort: StateFlow<String> = _effort
     /** Change the effort for the next step and remember it for the next start of the app. */
@@ -82,7 +91,11 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     fun send(text: String) {
         if (_busy.value) return
-        if (text.isNotBlank()) _msgs.value = _msgs.value + Msg("user", text)
+        val atts = _attachments.value
+        if (text.isNotBlank() || atts.isNotEmpty()) {
+            _msgs.value = _msgs.value + withAttachments(text, atts)
+            _attachments.value = emptyList()
+        }
         _error.value = null
         _awaiting.value = false
         startRun()
@@ -116,6 +129,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 _error.value = explain(e)
             } finally {
                 _busy.value = false; _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                _status.value = ""
                 ChatRunService.stop(app)
             }
         }
@@ -146,7 +160,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     fun stop() {
         runJob?.cancel()
-        _busy.value = false; _awaiting.value = false; _stream.value = ""
+        _busy.value = false; _awaiting.value = false; _stream.value = ""; _status.value = ""
         _thinking.value = ""; _thinkingStart.value = 0L
         ChatRunService.stop(app)
     }
@@ -168,13 +182,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         try {
             val full = api.sessionGet(id).jsonObject
             val hist = full["history"]?.jsonArray ?: buildJsonArray {}
-            _msgs.value = hist.mapNotNull { el ->
-                val o = el.jsonObject
-                val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                if (role == "system") return@mapNotNull null
-                Msg(role, contentText(o["content"]), "",
-                    o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
-            }
+            _msgs.value = historyToMsgs(hist)
             _cards.value = emptyList(); pending = emptyList()
             _title.value = title ?: "Chat"
             _epoch.value = _epoch.value + 1
@@ -193,13 +201,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     fun loadHistory(history: JsonArray) {
         stop()
-        _msgs.value = history.mapNotNull { el ->
-            val o = el.jsonObject
-            val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            if (role == "system") return@mapNotNull null
-            Msg(role, contentText(o["content"]), "",
-                o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
-        }
+        _msgs.value = historyToMsgs(history)
         _cards.value = emptyList(); pending = emptyList()
         _epoch.value = _epoch.value + 1
     }
@@ -225,6 +227,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 _error.value = explain(e)
             } finally {
                 _busy.value = false; _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                _status.value = ""
                 ChatRunService.stop(app)
             }
         }
@@ -242,18 +245,38 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             _cards.value = emptyList()
             var thinkStart = 0L
             var thinkEnd = 0L
-            val step = api.chatStep(historyForModel(), tools, _effort.value, session = sessionId,
+            // until the first word arrives, say what the PC is doing (a long chat is read for a
+            // minute or more first, and the phone used to show nothing at all meanwhile)
+            var started = false
+            _status.value = "Sending..."
+            val watch = viewModelScope.launch(Dispatchers.IO) {
+                while (isActive && !started) {
+                    delay(1000)
+                    try {
+                        val p = api.telemetry().jsonObject["process"]?.jsonObject ?: continue
+                        fun n(k: String) = p[k]?.jsonPrimitive?.longOrNull ?: 0L
+                        val busy = p["busy"]?.jsonPrimitive?.booleanOrNull == true
+                        if (!started) _status.value = readingStatus(busy, n("prefill_done"), n("prefill_total"), n("queued").toInt())
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            val step = try { api.chatStep(historyForModel(), tools, _effort.value, session = sessionId,
                 onText = { c ->
+                    if (!started) { started = true; _status.value = "" }
                     _stream.value = _stream.value + c
                     if (thinkStart != 0L && thinkEnd == 0L) thinkEnd = android.os.SystemClock.elapsedRealtime()
                 },
                 onReasoning = { r ->
+                    if (!started) { started = true; _status.value = "" }
                     if (thinkStart == 0L) {
                         thinkStart = android.os.SystemClock.elapsedRealtime()
                         _thinkingStart.value = thinkStart
                     }
                     _thinking.value = _thinking.value + r
-                })
+                }) } finally { started = true; watch.cancel(); _status.value = "" }
             _stream.value = ""
             _thinking.value = ""
             _thinkingStart.value = 0L
@@ -290,6 +313,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     }
 
     private suspend fun exec(card: ToolCard): Msg {
+        _status.value = "Running ${card.name}..."
         _cards.value = _cards.value.map { if (it === card) it.copy(state = "running") else it }
         pending = _cards.value
         val out = if (card.state == "denied") {
@@ -309,6 +333,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         }
         _cards.value = _cards.value.map { if (it === card) it.copy(state = card.state, output = card.output) else it }
         pending = _cards.value
+        _status.value = ""
         return Msg("tool", out)
     }
 
@@ -318,7 +343,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     private suspend fun historyForModel(): JsonArray = buildJsonArray {
         add(buildJsonObject { put("role", "system"); put("content", systemPrompt()) })
         _msgs.value.forEach { m ->
-            add(buildJsonObject { put("role", m.role); put("content", m.content) })
+            add(buildJsonObject { put("role", m.role); put("content", contentJson(m)) })
         }
     }
 
@@ -348,6 +373,12 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     private suspend fun persist() {
         val phone = _msgs.value
         if (phone.isEmpty()) return
+        val shown = _busy.value
+        if (shown) _status.value = "Saving the chat..."
+        try { persistNow(phone) } finally { if (shown) _status.value = "" }
+    }
+
+    private suspend fun persistNow(phone: List<Msg>) {
         val sid = sessionId
         // refetch the server's copy of this session so the phone merges its own new turns INTO it
         // instead of overwriting it with its in-memory history (what made the two windows clobber
@@ -375,6 +406,103 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             sessionId = resp["id"]?.jsonPrimitive?.contentOrNull ?: sessionId
         } catch (_: Exception) {
         }
+    }
+
+    // ---- attachments: the files picked with the attach button, read the page's way (ui.rs addFiles)
+
+    fun removeAttachment(i: Int) {
+        _attachments.value = _attachments.value.filterIndexed { j, _ -> j != i }
+    }
+
+    fun addFiles(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val notes = ArrayList<String>()
+            for (u in uris) {
+                val (name, size) = nameAndSize(u)
+                val mime = app.contentResolver.getType(u) ?: ""
+                try {
+                    if (mime.startsWith("image/")) {
+                        _attachments.value = _attachments.value + Attachment(name, image = pictureDataUrl(u))
+                        continue
+                    }
+                    if (size > MAX_FILE_BYTES) { notes.add("$name is ${size / 1024} KB: files over ${MAX_FILE_BYTES / 1024} KB are not attached."); continue }
+                    val bytes = app.contentResolver.openInputStream(u)?.use { it.readNBytesCompat(MAX_FILE_BYTES + 1) }
+                        ?: run { notes.add("Could not read $name."); null } ?: continue
+                    if (bytes.size > MAX_FILE_BYTES) { notes.add("$name is over ${MAX_FILE_BYTES / 1024} KB: not attached."); continue }
+                    val text = String(bytes, Charsets.UTF_8)
+                    if (text.contains('\u0000')) { notes.add("$name is a binary file: only pictures, text and code can be attached."); continue }
+                    val total = _attachments.value.sumOf { it.text.length } + text.length
+                    if (total > MAX_ATTACH_CHARS) { notes.add("$name would make the attachments over ${MAX_ATTACH_CHARS / 1000}k characters: not attached."); continue }
+                    _attachments.value = _attachments.value + Attachment(name, text = text)
+                } catch (e: Exception) {
+                    notes.add("Could not read $name: ${e.message}")
+                }
+            }
+            _error.value = if (notes.isEmpty()) null else notes.joinToString(" ")
+        }
+    }
+
+    private fun nameAndSize(u: android.net.Uri): Pair<String, Long> {
+        var name = u.lastPathSegment ?: "file"
+        var size = -1L
+        try {
+            app.contentResolver.query(u, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni)
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return name to size
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        while (out.size() < max) {
+            val n = read(buf, 0, minOf(buf.size, max - out.size()))
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** A picked picture as the page sends one (shrinkImage): decoded at a reduced sample size first
+     *  (a phone photo can be 50-200 megapixels), turned upright from its EXIF orientation, scaled
+     *  to pictureSize over white, JPEG at 92. */
+    private fun pictureDataUrl(u: android.net.Uri): String {
+        val cr = app.contentResolver
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        cr.openInputStream(u)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > 4L * MAX_PICTURE_PIXELS) sample *= 2
+        val raw = cr.openInputStream(u)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: throw IllegalArgumentException("not a picture this phone can read")
+        val rot = try {
+            cr.openInputStream(u)?.use {
+                when (android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                    android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            } ?: 0
+        } catch (_: Exception) { 0 }
+        val upright = if (rot == 0) raw else android.graphics.Bitmap.createBitmap(
+            raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(rot.toFloat()) }, true)
+        val (w, h) = pictureSize(upright.width, upright.height)
+        val out = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(out).apply {
+            drawColor(android.graphics.Color.WHITE)
+            drawBitmap(upright, null, android.graphics.Rect(0, 0, w, h), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        }
+        val bytes = java.io.ByteArrayOutputStream().use { o -> out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, o); o.toByteArray() }
+        return "data:image/jpeg;base64," + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
     }
 
     // ---- live sync: the chat the PC page (or another phone) is talking in shows here as it happens.

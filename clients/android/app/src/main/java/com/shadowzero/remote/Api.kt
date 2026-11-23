@@ -120,6 +120,7 @@ class Api(var baseUrl: String, var token: String) {
         json("POST", "/v1/sessions", JSON.encodeToString(JsonObject.serializer(), body))
     suspend fun sessionDelete(id: String) = json("DELETE", "/v1/sessions/$id")
     suspend fun status(): JsonElement = json("GET", "/v1/status")
+    suspend fun telemetry(): JsonElement = json("GET", "/v1/telemetry")
     suspend fun models(): JsonElement = json("GET", "/v1/models")
 
     suspend fun projectsList(): JsonElement = json("GET", "/v1/projects")
