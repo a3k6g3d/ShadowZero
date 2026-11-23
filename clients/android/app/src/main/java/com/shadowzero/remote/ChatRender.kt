@@ -27,6 +27,29 @@ sealed class RenderItem {
     /** Several calls and their results together, the way the page folds a run of steps into one
      *  expandable group ("Ran 2 commands, read 3 files", ui.rs:2798). */
     data class ToolGroup(val steps: List<ToolStep>, val header: String, val failed: Int) : RenderItem()
+
+    /** Where a new context page of the chat began (STATUS 207): the messages before it are summed up
+     *  for the model by a snapshot; the page draws the same divider. */
+    data class PageBreak(val at: Int) : RenderItem()
+}
+
+/** Where each context page of a saved chat began: the snapshot's `pages` (the page saves them,
+ *  ui.rs `validSnapshot`), or its `upto` alone for a snapshot saved before pages were kept; only
+ *  positions inside the chat. */
+fun pagesOf(session: JsonObject?, n: Int): List<Int> {
+    val snap = session?.get("snapshot") as? JsonObject ?: return emptyList()
+    val pages = (snap["pages"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull }
+        ?: listOfNotNull(snap["upto"]?.jsonPrimitive?.intOrNull)
+    return pages.filter { it in 1 until n }.distinct().sorted()
+}
+
+/** The chat as drawn: each message's items, a divider before the message where a page began, and
+ *  runs of tool steps folded into groups (a divider ends a group, so it is never hidden in one). */
+fun renderWithPages(msgs: List<Msg>, pages: List<Int>): List<RenderItem> {
+    val at = pages.toSet()
+    return groupToolSteps(msgs.flatMapIndexed { i, m ->
+        if (i in at) listOf(RenderItem.PageBreak(i)) + renderMessage(m) else renderMessage(m)
+    })
 }
 
 private const val OPEN_RESP = "tool_response>"

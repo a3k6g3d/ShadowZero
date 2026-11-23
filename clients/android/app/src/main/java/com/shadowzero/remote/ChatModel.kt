@@ -42,6 +42,10 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     private val _msgs = MutableStateFlow<List<Msg>>(emptyList())
     val msgs: StateFlow<List<Msg>> = _msgs
+
+    /** Where each context page of the open chat began (dividers, as on the PC page). */
+    private val _pages = MutableStateFlow<List<Int>>(emptyList())
+    val pages: StateFlow<List<Int>> = _pages
     /** The reply being written now on the PC (its `live` pieces), and its thinking. */
     private val _stream = MutableStateFlow("")
     val stream: StateFlow<String> = _stream
@@ -172,6 +176,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     fun newChat(project: String? = null) {
         _msgs.value = emptyList()
+        _pages.value = emptyList()
         clearLive()
         _busy.value = false
         sessionId = null; projectId = project; _title.value = "New chat"
@@ -183,6 +188,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         try {
             val full = api.sessionGet(id).jsonObject
             _msgs.value = historyToMsgs(full["history"]?.jsonArray ?: buildJsonArray {})
+            _pages.value = pagesOf(full, _msgs.value.size)
             clearLive()
             _title.value = title ?: "Chat"
             sessionId = id
@@ -196,6 +202,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
 
     fun loadHistory(history: JsonArray) {
         _msgs.value = historyToMsgs(history)
+        _pages.value = emptyList()
         clearLive()
         _epoch.value = _epoch.value + 1
     }
@@ -442,12 +449,16 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         reloadLock.withLock {
             val sid = sessionId ?: return
             val seq = liveSeq
-            val hist = try { api.sessionGet(sid).jsonObject["history"]?.jsonArray } catch (e: Exception) { null } ?: return
+            val full = try { api.sessionGet(sid).jsonObject } catch (e: Exception) { null } ?: return
+            val hist = full["history"]?.jsonArray ?: return
             if (sessionId != sid) return
             val msgs = historyToMsgs(hist)
             val now = _msgs.value
             val same = msgs.size == now.size && msgs.indices.all { turnEquals(msgs[it], now[it]) }
             if (!same) _msgs.value = msgs
+            // a page break on the PC saves a new snapshot: its divider shows here too
+            val pages = pagesOf(full, msgs.size)
+            if (pages != _pages.value) _pages.value = pages
             if (seq == liveSeq) { _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L }
         }
     }

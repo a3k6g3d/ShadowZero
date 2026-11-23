@@ -66,7 +66,8 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     val epoch by model.epoch.collectAsState()
     // what is shown: unwrapped tool results, prose plus a line per call, a run of consecutive
     // steps folded into one group (ChatRender, like the desktop page)
-    val rendered = remember(msgs) { groupToolSteps(msgs.flatMap { renderMessage(it) }) }
+    val pages by model.pages.collectAsState()
+    val rendered = remember(msgs, pages) { renderWithPages(msgs, pages) }
     val prose = stripToolCalls(stream)
     val calling = streamingCallName(stream)
     // the live row shows the thinking on its own too, so a turn that is only thinking is drawn
@@ -139,6 +140,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                     is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
                     is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
                     is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
+                    is RenderItem.PageBreak -> PageDivider(it.at)
                 }
             }
             if (live) {
@@ -318,6 +320,21 @@ private fun spansToAnnotated(spans: List<Span>, prefix: String = ""): AnnotatedS
                 else androidx.compose.ui.graphics.Color.Unspecified
             )
         ) { append(s.text) }
+    }
+}
+
+/** Where a new context page began: a dashed-looking rule with the page's own words (ui.rs `pageDivider`). */
+@Composable
+fun PageDivider(at: Int) {
+    val c = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        HorizontalDivider(Modifier.weight(1f), color = c.copy(alpha = 0.4f))
+        Text(
+            "New context page - messages 1-$at summarized",
+            style = MaterialTheme.typography.labelSmall, color = c,
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
+        HorizontalDivider(Modifier.weight(1f), color = c.copy(alpha = 0.4f))
     }
 }
 
