@@ -50,7 +50,7 @@ impl NgramTable {
 
     /// The decoded row from its bytes.
     pub fn decode(&self, row: i64, bytes: &[u8]) -> Vec<f32> {
-        let words: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let words: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         let head = (0..self.head_offsets.len()).find(|&h| row >= self.head_offsets[h] && row < self.head_offsets[h] + self.head_vocab[h]).unwrap_or(0);
         let mut out = vec![0f32; self.dim];
         crate::exl3::ngram_row(&words, self.bits, &self.head_bias[head * self.dim..(head + 1) * self.dim], &mut out);
@@ -110,7 +110,7 @@ fn linear_shape(st: &SafeTensors, prefix: &str) -> Result<(usize, usize, usize, 
 
 fn i64s(st: &SafeTensors, name: &str) -> Result<Vec<i64>, String> {
     let b = st.read(name).map_err(|e| e.to_string())?;
-    Ok(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
+    Ok(b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect())
 }
 
 fn kv_u(v: u64) -> Value {

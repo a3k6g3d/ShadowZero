@@ -139,7 +139,7 @@ impl SafeTensors {
     /// A tensor as little-endian u16 words (I16 / F16 / BF16 storage).
     pub fn read_u16(&self, name: &str) -> Result<Vec<u16>, Error> {
         let b = self.read(name)?;
-        Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        Ok(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())
     }
 
     /// An F16, BF16 or F32 tensor as f32.
@@ -147,9 +147,9 @@ impl SafeTensors {
         let t = self.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
         let b = self.read(name)?;
         match t.dtype.as_str() {
-            "F32" => Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
-            "F16" => Ok(b.chunks_exact(2).map(|c| crate::half::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()),
-            "BF16" => Ok(b.chunks_exact(2).map(|c| crate::half::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()),
+            "F32" => Ok(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()),
+            "F16" => Ok(b.as_chunks::<2>().0.iter().map(|c| crate::half::f16_to_f32(u16::from_le_bytes(*c))).collect()),
+            "BF16" => Ok(b.as_chunks::<2>().0.iter().map(|c| crate::half::bf16_to_f32(u16::from_le_bytes(*c))).collect()),
             d => Err(Error(format!("{name}: {d} is not a float type read_f32 knows"))),
         }
     }

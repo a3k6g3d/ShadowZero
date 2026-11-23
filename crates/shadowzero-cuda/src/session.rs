@@ -2280,7 +2280,7 @@ fn cols_rows_per_block(entry: &str, rows: usize) -> u32 {
 }
 
 /// Rows a block of the plain `matvec_cols_*` kernels (and `matvec_cols_multi`) covers: 8 warps x `COLS_PLAIN` (matvec.cu) rows (tests/matvec.rs assumes 8).
-const COLS_PLAIN_ROWS: u32 = 8 * 1;
+const COLS_PLAIN_ROWS: u32 = 8; // 8 warps x 1 row each (matvec.cu; tests/matvec.rs assumes 8)
 
 /// Widths of the device planner's group classes (`plan_fill_w`, docs/STATUS.md 60): an expert's tokens fill groups of 64 and one group of the narrowest width that holds the rest.
 const BUCKET_W: [usize; 3] = [16, 32, 64];

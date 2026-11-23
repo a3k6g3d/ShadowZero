@@ -101,9 +101,9 @@ fn iq2_xxs(b: &[u8], y: &mut [f32]) {
         let db = d * (0.5 + (s32 >> 28) as f32) * 0.25;
         for k in 0..4 {
             let signs = KSIGNS[((s32 >> (7 * k)) & 0x7f) as usize];
-            for m in 0..8 {
+            for (m, mag) in IQ2XXS_GRID[aux[k] as usize].iter().enumerate() {
                 let e = g * 32 + k * 8 + m;
-                y[e] = db * IQ2XXS_GRID[aux[k] as usize][m] as f32 * sign(signs >> m);
+                y[e] = db * *mag as f32 * sign(signs >> m);
             }
         }
     }
@@ -120,9 +120,9 @@ fn iq2_xs(b: &[u8], y: &mut [f32]) {
             let s = (scales[g] >> (4 * (k / 2))) & 0x0f;
             let db = d * (0.5 + s as f32) * 0.25;
             let signs = KSIGNS[(q >> 9) as usize];
-            for m in 0..8 {
+            for (m, mag) in IQ2XS_GRID[(q & 511) as usize].iter().enumerate() {
                 let e = g * 32 + k * 8 + m;
-                y[e] = db * IQ2XS_GRID[(q & 511) as usize][m] as f32 * sign(signs >> m);
+                y[e] = db * *mag as f32 * sign(signs >> m);
             }
         }
     }

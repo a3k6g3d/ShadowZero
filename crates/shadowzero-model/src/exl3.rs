@@ -112,7 +112,7 @@ pub fn tile_pos(p: usize) -> (usize, usize) {
 
 /// The bit rate of a trellis whose last dimension is `last`: (bits, half) for K = bits (+ 0.5 when half).
 pub fn bits_from_last_dim(last: usize) -> Option<(usize, bool)> {
-    if last % 16 == 0 && (1..=8).contains(&(last / 16)) {
+    if last.is_multiple_of(16) && (1..=8).contains(&(last / 16)) {
         Some((last / 16, false))
     } else if last % 16 == 8 && (1..=3).contains(&(last / 16)) {
         Some((last / 16, true))
@@ -403,10 +403,10 @@ impl Exl3Linear {
         let Rate { bits, half } = rate.into();
         assert_eq!(blob.len(), blob_len(in_features, out_features, (bits, half)), "EXL3 blob of {} bytes for {in_features} x {out_features} at K = {bits} (+ half: {half})", blob.len());
         let (osv, _, otr) = blob_offsets(in_features, out_features);
-        let h = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
+        let h = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|c| f16_to_f32(u16::from_le_bytes(*c))).collect() };
         Exl3Linear {
             in_features, out_features, bits, half, cb,
-            trellis: blob[otr..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
+            trellis: blob[otr..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect(),
             suh: h(&blob[..osv]), svh: h(&blob[osv..osv + 2 * out_features]),
         }
     }
@@ -415,8 +415,8 @@ impl Exl3Linear {
     pub fn rotate_input(&self, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.in_features);
         let mut xr: Vec<f32> = x.iter().zip(&self.suh).map(|(a, s)| a * s).collect();
-        for b in xr.chunks_exact_mut(128) {
-            wht128(b.try_into().unwrap());
+        for b in xr.as_chunks_mut::<128>().0 {
+            wht128(b);
         }
         xr
     }
@@ -458,8 +458,8 @@ impl Exl3Linear {
             for (ci, chunk) in y.chunks_mut(per * 128).enumerate() {
                 let xr = &xr;
                 s.spawn(move || {
-                    for (bi, out) in chunk.chunks_exact_mut(128).enumerate() {
-                        self.matvec_block(xr, ci * per + bi, out.try_into().unwrap());
+                    for (bi, out) in chunk.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                        self.matvec_block(xr, ci * per + bi, out);
                     }
                 });
             }
@@ -515,11 +515,11 @@ impl Exl3Linear {
 /// otherwise.
 fn blob_words(blob: &[u8], from: usize) -> std::borrow::Cow<'_, [u16]> {
     let bytes = &blob[from..];
-    if (bytes.as_ptr() as usize) % 2 == 0 && cfg!(target_endian = "little") {
+    if (bytes.as_ptr() as usize).is_multiple_of(2) && cfg!(target_endian = "little") {
         // SAFETY: the pointer is 2-aligned, the length is even (checked by the caller's blob_len assert), u16 has no invalid bit patterns.
         std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, bytes.len() / 2) })
     } else {
-        std::borrow::Cow::Owned(bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        std::borrow::Cow::Owned(bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())
     }
 }
 
@@ -530,13 +530,13 @@ pub fn matvec_blob(in_features: usize, out_features: usize, rate: impl Into<Rate
     assert_eq!(blob.len(), blob_len(in_features, out_features, rate), "EXL3 blob of {} bytes for {in_features} x {out_features} at {rate:?}", blob.len());
     assert_eq!(x.len(), in_features);
     let (osv, _, otr) = blob_offsets(in_features, out_features);
-    let h = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
+    let h = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|c| f16_to_f32(u16::from_le_bytes(*c))).collect() };
     let suh = h(&blob[..osv]);
     let svh = h(&blob[osv..osv + 2 * out_features]);
     let trellis = blob_words(blob, otr);
     let mut xr: Vec<f32> = x.iter().zip(&suh).map(|(a, s)| a * s).collect();
-    for b in xr.chunks_exact_mut(128) {
-        wht128(b.try_into().unwrap());
+    for b in xr.as_chunks_mut::<128>().0 {
+        wht128(b);
     }
     let (kt, nt, tw) = (in_features / 16, out_features / 16, rate.tile_words());
     let (lut, pos) = (codebook_table(cb), tile_pos_table());
@@ -570,7 +570,7 @@ pub fn matvec_blob(in_features: usize, out_features: usize, rate: impl Into<Rate
         for (ci, chunk) in y.chunks_mut(per * 128).enumerate() {
             let block = &block;
             s.spawn(move || {
-                for (bi, out) in chunk.chunks_exact_mut(128).enumerate() {
+                for (bi, out) in chunk.as_chunks_mut::<128>().0.iter_mut().enumerate() {
                     block(ci * per + bi, out);
                 }
             });

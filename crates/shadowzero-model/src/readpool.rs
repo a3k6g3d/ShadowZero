@@ -275,6 +275,9 @@ struct PendingDirect {
 #[cfg(windows)]
 struct DirectSlots {
     events: Vec<win::Handle>,
+    // The OS holds pointers into these Overlappeds while reads are pending, so they must not move: the Box keeps each at a fixed address across pushes
+    // (flattening the Vec would dangle them; clippy's vec_box suggestion does not know the pending reads).
+    #[allow(clippy::vec_box)]
     ovs: Vec<Box<win::Overlapped>>,
     buffers: Vec<*mut u8>,
     free: Vec<usize>,
@@ -376,6 +379,10 @@ impl DirectIoPool {
     /// Queues unbuffered overlapped direct-I/O reads into the event pool.  On an error it first waits for every read it queued (of this batch and
     /// before), so no read is left to land in a buffer the caller frees once it sees the error (that left `ple_prefetch`'s freed row buffers to be
     /// written by the next call's wait: heap corruption, docs/STATUS.md 2026-11-04).
+    ///
+    /// # Safety
+    /// The buffers behind `jobs` must stay allocated and untouched until every read lands: the caller waits for completion before freeing them,
+    /// and `submit_locked` hands their pointers to the OS.
     pub unsafe fn submit(&self, jobs: &mut [(usize, u64, &mut [u8])]) -> Result<(), std::io::Error> {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         if !slots.pending.is_empty() {
