@@ -5873,14 +5873,15 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       const ask = async messages => {
         const r = await fetch('/v1/chat/completions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-          body: JSON.stringify({ messages, stream: false, max_tokens: 2000, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } })
+          body: JSON.stringify({ messages, stream: false, max_tokens: 3000, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } })
         });
         if (!r.ok) return '';
         const j = await r.json();
+        if (j.choices && j.choices[0] && j.choices[0].finish_reason === 'length') return '';   // cut off: Next steps and Open questions come last
         const text = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
         return stripPlaceholderCalls(stripToolCalls(text.replace(/<think>[\s\S]*?<\/think>/g, ''))).text.trim();
       };
-      const isSnapshot = t => t.length >= 200 && /(^|\n)##\s*\w/.test(t);
+      const isSnapshot = t => t.length >= 200 && /(^|\n)##\s*Goal/i.test(t) && /(^|\n)##\s*Next steps/i.test(t);
       try {
         // the request closes the same messages the next step sends (the server can reuse their prompt); a model deep in a task may answer it with a tool call
         // anyway (seen once on the user's 860-message chat), so a second try hands the conversation over as a transcript to a writer that only summarizes
@@ -5909,9 +5910,13 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       for (let i = 0; i < snap.upto; i++) if (hist[i].role === 'user') users.push(i);
       const say = i => messageText(hist[i]).trim().slice(0, 4000);
       let head = `[State snapshot of messages m0-m${snap.upto - 1}, written by you when the conversation grew long; those messages are not shown any more - read one again with recall message=N]`;
-      if (users.length) head += `\n\n[The user's first message (m${users[0]}), word for word]\n${say(users[0])}`;
-      const lastUser = hist.slice(snap.upto).some(m => m.role === 'user') ? -1 : users[users.length - 1];
-      if (lastUser !== undefined && lastUser >= 0 && lastUser !== users[0]) head += `\n\n[The user's latest message (m${lastUser}), word for word]\n${say(lastUser)}`;
+      if (users.length) head += `\n\n[The user's first message of this chat (m${users[0]}), word for word, for reference - the task may have moved on since: the current goal is in the snapshot's Goal]\n${say(users[0])}`;
+      // the user's latest real request in the folded part ("continue" says nothing about the task), when no real request follows the cut
+      if (!hist.slice(snap.upto).some(m => m.role === 'user' && messageText(m).trim().length > 40)) {
+        const real = users.filter(i => i !== users[0] && say(i).length > 40);
+        const li = real[real.length - 1];
+        if (li !== undefined) head += `\n\n[The user's latest request (m${li}), word for word]\n${say(li)}`;
+      }
       return head + '\n\n[Snapshot]\n' + snap.text;
     }
 
