@@ -546,4 +546,65 @@ fun atBottomOf(
 ): Boolean =
     totalItems == 0 || (lastVisibleIndex >= totalItems - 1 && lastBottom <= viewportHeight + slack)
 
+/** Read a saved session's "history" array (the server's copy, or the phone's own save) into
+ *  messages the way both windows do: skip the system turn, read a message stored as parts through
+ *  contentText so a chat made on the PC with a picture in it opens here too, and keep the thinking
+ *  saved with the turn.  openSession, loadHistory and persist all read a history this way, so the
+ *  conversion lives in one place instead of three. */
+fun historyToMsgs(hist: JsonArray): List<Msg> = hist.mapNotNull { el ->
+    val o = el.jsonObject
+    val role = o["role"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+    if (role == "system") return@mapNotNull null
+    Msg(role, contentText(o["content"]), "",
+        o["reasoning_content"]?.jsonPrimitive?.contentOrNull ?: "")
+}
 
+/** Do two saved turns mean the same thing: same speaker, same text.  The thinking is NOT compared:
+ *  the phone keeps it but the PC page drops it (it does not store reasoning_content), so when the
+ *  page re-saves a turn the phone wrote the page's copy has the same text without the thinking -
+ *  comparing the thinking would call that a divergence, and the merge would then write the phone's
+ *  copy of the turn again, duplicating it.  A chat made on the PC with a picture is already
+ *  flattened to its text by historyToMsgs on both sides, so the strings compare equal here. */
+fun turnEquals(a: Msg, b: Msg): Boolean =
+    a.role == b.role && a.content == b.content
+
+/** How many leading messages the server's copy and the phone's copy share - the conversation both
+ *  windows last had in common.  Both only ever append, so the first place they differ is where one
+ *  window wrote a turn the other has not, and everything before it is shared history. */
+fun commonPrefixOf(server: List<Msg>, phone: List<Msg>): Int {
+    var k = 0
+    while (k < server.size && k < phone.size && turnEquals(server[k], phone[k])) k++
+    return k
+}
+
+/** Serialize one of the phone's turns the way both windows store it: the role, the text (a turn
+ *  that called tools already carries its call blocks inline in the text, the page's way), and the
+ *  thinking saved with the turn (the page drops it, the phone keeps it so reopening shows it). */
+fun msgToJson(m: Msg): JsonObject = buildJsonObject {
+    put("role", m.role); put("content", m.content)
+    if (m.reasoning.isNotEmpty()) put("reasoning_content", m.reasoning)
+}
+
+/** Serialize a whole history the way both windows store it (the inverse of historyToMsgs), used
+ *  when the phone has nothing to merge against: a brand-new chat, or an existing one whose GET
+ *  failed (then this is the old full-post behaviour). */
+fun historyJson(msgs: List<Msg>): JsonArray = buildJsonArray { msgs.forEach { add(msgToJson(it)) } }
+
+/** Merge the phone's turns into the server's RAW copy of the same session, so both windows can
+ *  chat in one conversation without overwriting each other (what the user asked for): keep every
+ *  turn the server holds exactly as it was saved - including the ones the PC page wrote since the
+ *  phone last saved, and a turn the page made with a picture in it keeps its parts - and append
+ *  only the phone's turns past the point the two copies share (commonPrefixOf), so nothing already
+ *  saved is written twice and the phone no longer clobbers the page's turns the way posting its
+ *  whole history used to.  Returns the merged history and how many turns the two copies shared;
+ *  when that number is below the server's size the server held turns the phone never saw (the page
+ *  chatted here while the phone was quiet) and the phone adopts the merged view.  (The page still
+ *  posts its whole history each turn, so a turn the page wrote before it ever loaded the phone's
+ *  is still lost on the page's side - that half needs the same merge in the Rust page, not here.) */
+fun mergeHistories(serverRaw: JsonArray, phone: List<Msg>): Pair<JsonArray, Int> {
+    val k = commonPrefixOf(historyToMsgs(serverRaw), phone)
+    return buildJsonArray {
+        serverRaw.forEach { add(it) }
+        phone.drop(k).forEach { m -> add(msgToJson(m)) }
+    } to k
+}

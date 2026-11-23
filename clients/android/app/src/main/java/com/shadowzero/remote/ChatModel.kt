@@ -335,20 +335,28 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     }
 
     private suspend fun persist() {
-        val hist = buildJsonArray {
-            _msgs.value.forEach { m ->
-                add(buildJsonObject {
-                    put("role", m.role); put("content", m.content)
-                    // the thinking is saved with the turn (the page does not keep it, but the
-                    // phone can: reopening the chat then shows the block again)
-                    if (m.reasoning.isNotEmpty()) put("reasoning_content", m.reasoning)
-                })
-            }
+        val phone = _msgs.value
+        val sid = sessionId
+        // refetch the server's copy of this session so the phone merges its own new turns INTO it
+        // instead of overwriting it with its in-memory history (what made the two windows clobber
+        // each other).  A GET that fails - a brand-new chat has no id yet, or the network dropped -
+        // falls back to posting the phone's whole history, the old behaviour.
+        val serverRaw = sid?.let {
+            try { api.sessionGet(it).jsonObject["history"]?.jsonArray } catch (e: Exception) { null }
         }
+        val (hist, k) = if (serverRaw != null) mergeHistories(serverRaw, phone)
+                        else historyJson(phone) to phone.size
         try {
+            // the server held turns past what the phone had (the PC page chatted in this session
+            // while the phone was quiet): adopt the merged conversation so the phone's view matches
+            // what is now saved, rather than carrying a shorter one forward and re-adding turns
+            if (serverRaw != null && k < serverRaw.size) {
+                _msgs.value = historyToMsgs(hist)
+                _epoch.value = _epoch.value + 1
+            }
             val body = buildJsonObject {
                 put("history", hist)
-                sessionId?.let { put("id", it) }
+                sid?.let { put("id", it) }
                 projectId?.let { put("project_id", it) }
             }
             val resp = api.sessionSave(body).jsonObject
