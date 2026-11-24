@@ -2707,10 +2707,10 @@ extern "C" __global__ void df_capture(const float* r, float* feat, unsigned int 
 extern "C" __global__ void df_rmsnorm(const float* x, const unsigned short* w, float* y, unsigned int n, float eps) {
     const float* xr = x + (u64) blockIdx.x * n;
     float* yr = y + (u64) blockIdx.x * n;
-    double ss = 0.0;
-    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) ss += (double) xr[i] * (double) xr[i];
-    double r = 1.0 / sqrt(block_sum(ss) / (double) n + (double) eps);
-    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (float) ((double) xr[i] * r) * bf16f(w, i);
+    float ss = 0.0f;
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) ss = fmaf(xr[i], xr[i], ss);
+    const float r = rsqrtf(block_sum_f(ss) / (float) n + eps);
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (xr[i] * r) * bf16f(w, i);
 }
 
 // res[row] += d[row]; y[row] = rmsnorm(res[row]) * w; grid = rows, block 256
@@ -2719,14 +2719,14 @@ extern "C" __global__ void df_add_rmsnorm(float* res, const float* d, const unsi
     float* rr = res + (u64) blockIdx.x * n;
     const float* dr = d + (u64) blockIdx.x * n;
     float* yr = y + (u64) blockIdx.x * n;
-    double ss = 0.0;
+    float ss = 0.0f;
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = rr[i] + dr[i];
+        const float v = rr[i] + dr[i];
         rr[i] = v;
-        ss += (double) v * (double) v;
+        ss = fmaf(v, v, ss);
     }
-    double r = 1.0 / sqrt(block_sum(ss) / (double) n + (double) eps);
-    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (float) ((double) rr[i] * r) * bf16f(w, i);
+    const float r = rsqrtf(block_sum_f(ss) / (float) n + eps);
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (rr[i] * r) * bf16f(w, i);
 }
 
 // The grouped dynamic 2-tap convolution along a block's rows (DFlashGroupedConv): with the kernel projection's output
@@ -2796,49 +2796,43 @@ extern "C" __global__ void df_silu_mul(float* g, const float* u, unsigned int n)
 static __device__ __forceinline__ void df_attention_impl(const float* q, const float* kc, const float* vc, float* out, unsigned int n,
                                                          unsigned int rows, unsigned int window, unsigned int ring, float scale, unsigned int floor_pos) {
     extern __shared__ float sc[];
-    __shared__ float qv[128];
-    __shared__ float red[128];
-    unsigned int h = blockIdx.x, t = blockIdx.y, kvh = h / 4, d = threadIdx.x;
-    unsigned int qpos = n + t, hi = n + rows - 1;
+    __shared__ float red_m[4], red_s[4];
+    const unsigned int h = blockIdx.x, t = blockIdx.y, kvh = h / 4, d = threadIdx.x;
+    const unsigned int qpos = n + t, hi = n + rows - 1;
     unsigned int lo = qpos + 1 > window ? qpos + 1 - window : 0;
     if (lo < floor_pos) lo = floor_pos;
-    qv[d] = q[(u64) t * 4096 + h * 128 + d];
-    __syncthreads();
-    unsigned int len = hi - lo + 1;
-    unsigned int warp = d / 32, lane = d % 32;
+    const unsigned int len = hi - lo + 1;
+    const unsigned int warp = d >> 5, lane = d & 31u;
+    const float* qb = q + (u64) t * 4096 + h * 128;
+    const float q0 = qb[lane], q1 = qb[lane + 32u], q2 = qb[lane + 64u], q3 = qb[lane + 96u];
     for (unsigned int j = warp; j < len; j += 4) {
         const float* kr = kc + (u64) ((lo + j) % ring) * 1024 + kvh * 128;
-        float s = 0.0f;
-        for (unsigned int i = lane; i < 128; i += 32) s += qv[i] * kr[i];
+        float s = q0 * kr[lane] + q1 * kr[lane + 32u] + q2 * kr[lane + 64u] + q3 * kr[lane + 96u];
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
         if (lane == 0) sc[j] = s * scale;
     }
     __syncthreads();
     float mx = -3.0e38f;
     for (unsigned int j = d; j < len; j += 128) mx = fmaxf(mx, sc[j]);
-    red[d] = mx;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if (lane == 0) red_m[warp] = mx;
     __syncthreads();
-    for (unsigned int s = 64; s > 0; s >>= 1) {
-        if (d < s) red[d] = fmaxf(red[d], red[d + s]);
-        __syncthreads();
-    }
-    mx = red[0];
-    __syncthreads();
+    mx = fmaxf(fmaxf(red_m[0], red_m[1]), fmaxf(red_m[2], red_m[3]));
     float sm = 0.0f;
     for (unsigned int j = d; j < len; j += 128) {
-        float e = expf(sc[j] - mx);
+        const float e = expf(sc[j] - mx);
         sc[j] = e;
         sm += e;
     }
-    red[d] = sm;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, off);
+    if (lane == 0) red_s[warp] = sm;
     __syncthreads();
-    for (unsigned int s = 64; s > 0; s >>= 1) {
-        if (d < s) red[d] += red[d + s];
-        __syncthreads();
-    }
-    sm = red[0];
+    sm = (red_s[0] + red_s[1]) + (red_s[2] + red_s[3]);
     float acc = 0.0f;
-    for (unsigned int j = 0; j < len; ++j) acc += sc[j] * vc[(u64) ((lo + j) % ring) * 1024 + kvh * 128 + d];
+    for (unsigned int j = 0; j < len; ++j) acc = fmaf(sc[j], vc[(u64) ((lo + j) % ring) * 1024 + kvh * 128 + d], acc);
     out[(u64) t * 4096 + h * 128 + d] = acc / sm;
 }
 
@@ -3220,6 +3214,75 @@ extern "C" __global__ void __launch_bounds__(256) route_topk_rows(const float* l
     }
 }
 
+// Shared fast-mode FP32 warp-register router helper (ne <= 512, k <= 16): reads logits once into 16 per-lane FP32 registers,
+// computes hardware `expf(lg[i] - mx)`, picks top-`k` via 32-bit warp shuffles, and normalizes by `sum_{t<k} top_e[t]`.
+static __device__ __forceinline__ void route_topk_warp_f32(
+    const float* lg, unsigned int lane, unsigned int ne, unsigned int k,
+    unsigned int* tidx_out, float* weights_out, unsigned int* cnt)
+{
+    float mx = -3.402823466e+38f;
+    float e16[16];
+    #pragma unroll
+    for (unsigned int q = 0; q < 16; ++q) {
+        const unsigned int i = q * 32u + lane;
+        const float v = (i < ne) ? lg[i] : -3.402823466e+38f;
+        e16[q] = v;
+        if (i < ne) mx = fmaxf(mx, v);
+    }
+    #pragma unroll
+    for (unsigned int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    #pragma unroll
+    for (unsigned int q = 0; q < 16; ++q) {
+        const unsigned int i = q * 32u + lane;
+        e16[q] = (i < ne) ? expf(e16[q] - mx) : -1.0f;
+    }
+    unsigned int taken = 0u;
+    unsigned int top[16];
+    float top_e[16];
+    float tz = 0.0f;
+    for (unsigned int t = 0; t < k; ++t) {
+        float bv = -1.0f;
+        unsigned int bi = 0xffffffffu;
+        #pragma unroll
+        for (unsigned int q = 0; q < 16; ++q) {
+            const unsigned int i = q * 32u + lane;
+            if (i < ne && !(taken >> q & 1u)) {
+                const float v = e16[q];
+                if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+            }
+        }
+        #pragma unroll
+        for (unsigned int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const unsigned int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        top[t] = bi;
+        top_e[t] = bv;
+        tz += bv;
+        if ((bi & 31u) == lane) taken |= 1u << (bi >> 5);
+    }
+    if (lane < k) {
+        unsigned int mine = top[0];
+        float me = top_e[0];
+        #pragma unroll
+        for (unsigned int t = 1; t < 16; ++t) {
+            if (t == lane) { mine = top[t]; me = top_e[t]; }
+        }
+        tidx_out[lane] = mine;
+        weights_out[lane] = me / tz;
+        if (cnt != nullptr) atomicAdd(&cnt[mine], 1u);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) route_topk_rows_f32(const float* logits, unsigned int* tidx, float* weights, unsigned int* cnt, unsigned int ne, unsigned int k,
+                                                                       unsigned int m) {
+    const unsigned int lane = threadIdx.x & 31u, w = threadIdx.x >> 5;
+    const unsigned int j = blockIdx.x * 8u + w;
+    if (j >= m) return;
+    route_topk_warp_f32(logits + (u64) j * ne, lane, ne, k, tidx + (u64) j * k, weights + (u64) j * k, cnt);
+}
+
 // Debug only (`SHADOWZERO_ROUTE_UNIFORM=1`, wrong output): every token routes to experts (j * k + i) % ne with weight 1 / k, so each expert gets m * k / ne tokens, to time the MoE products
 // on evenly filled groups.
 extern "C" __global__ void route_uniform_rows(const float* logits, unsigned int* tidx, float* weights, unsigned int* cnt, unsigned int ne, unsigned int k, unsigned int m) {
@@ -3556,6 +3619,96 @@ extern "C" __global__ void __launch_bounds__(256) route_plan_res_small(
     __syncthreads();
     const unsigned int ng = sm.plan.carry;
 #endif
+    unsigned int* rec = (unsigned int*) (base + r0);
+    for (unsigned int idx = tid; idx < 3 * G; idx += 256) {
+        if ((idx % G) >= ng) rec[(u64) idx * 17] = 0u;
+    }
+    pdl_launch_dependents();
+}
+
+// Fast-mode FP32 fused router + 2-token group planner for 100%-resident MoE layers (`m <= 8`).
+// Eliminates `double exs[8][512]` (32 KiB -> 4.1 KiB SMEM) and 1/64-rate GeForce FP64 `exp(double)` via warp-register `expf`.
+extern "C" __global__ void __launch_bounds__(256) route_plan_res_small_f32(
+    const float* logits, const u64* eaddr, unsigned char* base,
+    unsigned int ne, unsigned int k, unsigned int m, unsigned int G,
+    unsigned int up_off, unsigned int a0, unsigned int r0, unsigned int w_off, unsigned int counts_off)
+{
+    __shared__ struct {
+        unsigned int cnt[512];
+        unsigned int g0[512];
+        unsigned int wsum[8];
+        unsigned int carry;
+    } plan;
+    __shared__ unsigned int s_tidx[128];
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, w = tid >> 5;
+    pdl_wait();
+    if (w < m) {
+        route_topk_warp_f32(logits + (u64) w * ne, lane, ne, k, &s_tidx[w * k], (float*) (base + w_off) + w * k, nullptr);
+        if (lane == 0) {
+            ((unsigned int*) (base + counts_off))[w] = k;
+        }
+    }
+    __syncthreads();
+    const unsigned int N = m * k;
+    for (unsigned int i = tid; i < ne; i += 256u) plan.cnt[i] = 0u;
+    if (tid == 0u) plan.carry = 0u;
+    __syncthreads();
+    unsigned int e = 0u, occ = 0u;
+    if (tid < N) {
+        e = s_tidx[tid];
+        atomicAdd(&plan.cnt[e], 1u);
+        for (unsigned int t = 0u; t < tid; ++t) {
+            if (s_tidx[t] == e) ++occ;
+        }
+    }
+    __syncthreads();
+    for (unsigned int base_e = 0u; base_e < ne; base_e += 256u) {
+        const unsigned int ei = base_e + tid;
+        const unsigned int c = (ei < ne) ? ((plan.cnt[ei] + 3u) >> 2u) : 0u;
+        unsigned int val = c;
+        #pragma unroll
+        for (unsigned int off = 1u; off < 32u; off <<= 1u) {
+            unsigned int up = __shfl_up_sync(0xffffffffu, val, off);
+            if (lane >= off) val += up;
+        }
+        if (lane == 31u) plan.wsum[w] = val;
+        __syncthreads();
+        if (w == 0u) {
+            unsigned int ws = (lane < 8u) ? plan.wsum[lane] : 0u;
+            unsigned int orig = ws;
+            #pragma unroll
+            for (unsigned int off = 1u; off < 8u; off <<= 1u) {
+                unsigned int up = __shfl_up_sync(0xffffffffu, ws, off);
+                if (lane >= off) ws += up;
+            }
+            if (lane < 8u) plan.wsum[lane] = ws - orig;
+        }
+        __syncthreads();
+        const unsigned int inc = plan.carry + plan.wsum[w] + val;
+        if (ei < ne) plan.g0[ei] = inc - c;
+        __syncthreads();
+        if (tid == 255u) plan.carry = inc;
+        __syncthreads();
+    }
+    if (tid < N) {
+        const unsigned int j = tid / k;
+        const unsigned int tot = plan.cnt[e];
+        const unsigned int g = plan.g0[e] + (occ >> 2u), s = occ & 3u;
+        const unsigned int cnt_g = min(4u, tot - (occ & ~3u));
+        u64* addr = (u64*) (base + a0);
+        unsigned int* rec = (unsigned int*) (base + r0);
+        for (unsigned int part = 0; part < 3; ++part) {
+            unsigned int* r = rec + ((u64) part * G + g) * 17;
+            r[1 + s] = part == 2 ? tid : j;
+            r[1 + 8 + s] = part == 1 ? up_off + tid : tid;
+            if (s == 0u) {
+                r[0] = cnt_g;
+                addr[(u64) part * G + g] = eaddr[(u64) part * ne + e];
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned int ng = plan.carry;
     unsigned int* rec = (unsigned int*) (base + r0);
     for (unsigned int idx = tid; idx < 3 * G; idx += 256) {
         if ((idx % G) >= ng) rec[(u64) idx * 17] = 0u;

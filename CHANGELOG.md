@@ -2,6 +2,29 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.71] — 2026-11-23
+### Changed / Measured
+- **`route_fast_into` + `O(1)` Evictable-Slot Tracking in `moe_batch` (`crates/shadowzero-model/src/forward.rs`, `crates/shadowzero-cuda/src/session.rs`):**
+  - Added [`route_fast_into`](crates/shadowzero-model/src/forward.rs#L1158-L1215) (`test_route_fast_into_matches_route_into` verified across 500 random/tied/negative trials, `< 1e-12` weight diff): selects top-`k` (`<= 16`) experts across `<= 512` experts using raw `f32` comparisons (`0` `exp()` calls during the 512-element scan) and computes `((v - mx) as f64).exp()` only for the `k` selected experts (`51.2x` fewer exponentials before PCIe expert DMA starts in `moe_batch` when `tensor_prompt && route_f32_on()`).
+  - Replaced the per-row `self.cache.evict_range[l]` linear scan inside `moe_batch`'s union-grouping loop with `O(1)` `res_in_evict` counting.
+  - Benchmarked on `mixD18` (`--gpus 0,1 --ctx 65536 --ram-tier-gib 16`, 4 arms x 4 runs x 300 tokens greedy via `tools/spec_decode_ab.py`, `8081` down):
+    - **`base` (`--spec 3 --slots 2`):** long (~20.2k ctx) decode improved from `51.0–51.9` (`51.45` avg in STATUS 213) to **`56.6 / 56.4 tok/s` (`56.50` avg, `+9.8%`)**; DFlash drafting time across 1,200 tokens dropped **`30.5%`** (`2.69 s` / `5.1 ms/pass` in STATUS 214 -> **`1.87 s` / `3.54 ms/pass`**); aggregate `60.3 tok/s`.
+    - **`slots1` (`--spec 3 --slots 1`):** single-slot frees `+1.22 GiB` (`+888` VRAM expert cache slots: `11,002 -> 11,890`), reaching **`58.0 / 59.7 tok/s` (`58.85` avg, `+4.2%` vs `base`, `+14.4%` vs STATUS 213)** on 20k-ctx decode and **`69.7 / 66.9 tok/s` (`68.30` avg, `+5.6%` vs `base`)** on short decode (`63.2 tok/s` aggregate, `32.3 ms/pass` checking, `3.29 ms/pass` drafting).
+    - **`spec2` (`--spec 2 --slots 2`):** reduced per-pass checking (`33.2 -> 31.2 ms/pass`) and improved short decode (`67.8 / 66.7 tok/s`, `67.25` avg) with `56.7 tok/s` long-ctx avg and `61.5 tok/s` aggregate.
+
+## [0.1.70] — 2026-11-23
+### Changed / Fixed
+- **FP32 Warp-Register MoE Routers (`kernels/forward.cu`, `crates/shadowzero-cuda/src/{kernels.rs, session.rs}`):**
+  - Added fast-mode warp-register FP32 kernels `route_topk_rows_f32` (zero shared memory vs `32 KiB`, eliminating `512` 1/64-rate GeForce FP64 `exp(double)` calls and the single-thread `512`-step serial sum via per-lane 16-register `expf` + 32-bit warp shuffles and cancelling the redundant full-vocabulary denominator `1/z`) and `route_plan_res_small_f32` (`4.1 KiB` shared memory vs `32 KiB`) using shared helper `route_topk_warp_f32` (`SHADOWZERO_ROUTE_F32=0` off; `--exact` and `SHADOWZERO_DEVPLAN_CHECK=1` keep the exact FP64 kernels).
+  - Consolidated `dev_plan`, `dev_plan_buckets`, and `dev_plan_resident` router dispatch through `launch_route_topk`, resolving an unused `rl` binding in `dev_plan_buckets`.
+  - Measured on RTX 5070 (`crates/shadowzero-cuda/tests/gpu.rs::route_f32_and_dflash_parity_and_speedup`): `route_topk_rows` at `m = 2048` accelerated **`23.12x`** (`403.3 -> 17.4 us`) and `route_plan_res_small` at `m = 4` accelerated **`3.95x`** (`41.0 -> 10.4 us`) with `100%` top-k expert/histogram parity (`weight diff < 1e-5`).
+- **DFlash Drafter Norm & Attention Optimizations (`kernels/forward.cu`):**
+  - Switched `df_rmsnorm` and `df_add_rmsnorm` from 1/64-rate `double` summation + `sqrt` to FP32 `fmaf` + `block_sum_f` + hardware `rsqrtf`.
+  - Refactored `df_attention_impl` to keep `q0..q3` in registers (eliminating `__shared__ float qv[128]`), use `fmaf` in the V loop, and replace the two 6-stage `__syncthreads()` tree reductions (`red[128]`) with warp shuffles + `__shared__ float red_m[4], red_s[4]`, cutting block barriers from `14` to `3` per layer (`< 1e-4` scalar parity).
+- **Batched Expert DMA (`cuMemcpyBatchAsync`) & Immediate WDDM Stream Flushes (`crates/shadowzero-cuda/src/session.rs`):**
+  - Replaced per-expert `fetch_expert` loops with `fetch_experts_batch` + `issue_moe_copies` (removing duplicate copy loops in `moe_batch`, claiming/batching RAM-tier hits before file promotions, guarding `upload_batch` against unmapped host buffers, and flushes `copy_stream` via `cuStreamQuery` immediately before `grouped_plan_into` and resident `routed_grouped`, recording `copy_event` early when `pending` is empty).
+  - Converted `read_drive`, `prefetch_next`, `moe`, and `routed_overlapped` to batched `upload_batch` transfers + `copy_stream.flush()`, added `copy_stream.flush()` in `stage_copy`, and added WDDM `up_stream` flushes (`cuStreamQuery`) in `HopPipe::pull` and `hop_pull_on` when `use_up_stream` is true.
+
 ## [0.1.69] — 2026-11-19
 ### Added
 - **4-Way Trigram `SuffixDrafter` + `propose_after` Lookup Chaining + Online Cost-Per-ms `DraftPolicy` (`crates/shadowzero-serve/src/engine.rs`, `crates/shadowzero-cuda/src/session.rs`, `docs/charts/basalt-exl3-optimizations-v0163-to-v0169.svg`):**

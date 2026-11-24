@@ -1152,6 +1152,68 @@ pub fn route_into(logits: &[f32], k: usize, out: &mut Vec<(usize, f64)>) {
     out.extend(top.iter().map(|&e| (e, (ex[e] / z) / tz)));
 }
 
+/// Fast-mode host top-k router: selects the top `k` experts by comparing raw `f32` logits (scanning `<= 512` logits
+/// with zero `exp()` calls) and computes `((v - mx) as f64).exp()` only for the `k` selected experts (common `1 / z`
+/// factor cancels algebraically). Falls back to `route_into` for `> 512` experts, `k > 16`, or non-finite logits.
+pub fn route_fast_into(logits: &[f32], k: usize, out: &mut Vec<(usize, f64)>) {
+    out.clear();
+    if k == 0 || logits.is_empty() {
+        return;
+    }
+    if logits.len() <= 512 && k <= 16 {
+        let mut top = [0usize; 16];
+        let mut top_v = [0.0f32; 16];
+        let mut top_len = 0usize;
+        let mut last_v = f32::NEG_INFINITY;
+        let mut last_idx = usize::MAX;
+        for (i, &vi) in logits.iter().enumerate() {
+            if !vi.is_finite() {
+                route_into(logits, k, out);
+                return;
+            }
+            if top_len == k && (vi < last_v || (vi == last_v && i > last_idx)) {
+                continue;
+            }
+            let mut pos = top_len;
+            while pos > 0 {
+                let prev = top[pos - 1];
+                let vp = top_v[pos - 1];
+                if vp > vi || (vp == vi && prev < i) {
+                    break;
+                }
+                if pos < k {
+                    top[pos] = prev;
+                    top_v[pos] = vp;
+                }
+                pos -= 1;
+            }
+            if pos < k {
+                top[pos] = i;
+                top_v[pos] = vi;
+                if top_len < k {
+                    top_len += 1;
+                }
+                let tail = top_len - 1;
+                last_v = top_v[tail];
+                last_idx = top[tail];
+            }
+        }
+        let mx = top_v[0];
+        let mut ex_top = [0.0f64; 16];
+        let mut tz = 0.0f64;
+        for t in 0..top_len {
+            let e = ((top_v[t] - mx) as f64).exp();
+            ex_top[t] = e;
+            tz += e;
+        }
+        for t in 0..top_len {
+            out.push((top[t], ex_top[t] / tz));
+        }
+        return;
+    }
+    route_into(logits, k, out);
+}
+
 /// The router's choice from its logits: the `k` most probable experts, most probable first (lower index first at a
 /// tie), each with its renormalized weight - softmax over all experts, then the top k divided by their sum.
 pub fn route(logits: &[f32], k: usize) -> Vec<(usize, f64)> {
@@ -1271,7 +1333,7 @@ pub fn check_layout(g: &Gguf, c: &Config) -> Result<(), String> {
 
 #[cfg(test)]
 mod route_tests {
-    use super::route;
+    use super::{route, route_fast_into, route_into};
 
     /// The insertion top-k against the full sort it replaced, ties included.
     #[test]
@@ -1297,6 +1359,33 @@ mod route_tests {
             for (g, w) in got.iter().zip(&want) {
                 assert_eq!(g.0, w.0, "trial {trial}");
                 assert_eq!(g.1.to_bits(), w.1.to_bits(), "trial {trial}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_route_fast_into_matches_route_into() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let (mut fast_out, mut ref_out) = (Vec::new(), Vec::new());
+        for trial in 0..500 {
+            let logits: Vec<f32> = (0..512).map(|i| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                if trial % 3 == 0 {
+                    (s % 16) as f32 * 0.5 - 4.0
+                } else if i % 41 == 0 {
+                    -((s % 50) as f32) - 5.0
+                } else {
+                    (s % 100_000) as f32 / 7919.0 - 6.0
+                }
+            }).collect();
+            route_into(&logits, 10, &mut ref_out);
+            route_fast_into(&logits, 10, &mut fast_out);
+            assert_eq!(fast_out.len(), 10);
+            for (slot, (f, r)) in fast_out.iter().zip(&ref_out).enumerate() {
+                assert_eq!(f.0, r.0, "trial {trial} slot {slot}: expert id mismatch");
+                assert!((f.1 - r.1).abs() < 1e-12, "trial {trial} slot {slot}: weight diff {}", (f.1 - r.1).abs());
             }
         }
     }

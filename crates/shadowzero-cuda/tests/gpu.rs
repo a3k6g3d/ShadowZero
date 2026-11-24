@@ -458,3 +458,307 @@ fn hop_ring_f32_roundtrip_is_bit_exact() {
         eprintln!("hop ring f32: m={m} rows, {fm} feature rows: bit-exact");
     }
 }
+
+/// Fast-mode FP32 router kernels (`route_topk_rows_f32`, `route_plan_res_small_f32`) match the exact FP64 kernels'
+/// top-k expert selection and group tables (`max weight diff < 1e-5`) and report latency speedup, plus DFlash norm
+/// / attention sanity against scalar reference.
+#[test]
+fn route_f32_and_dflash_parity_and_speedup() {
+    let Ok(ctx) = Context::new(0) else { return eprintln!("SKIPPED: no CUDA device") };
+    if nvrtc::version().is_err() {
+        return eprintln!("SKIPPED: no NVRTC");
+    }
+    let f = file("forward.cu").unwrap();
+    let prog = Program::load(&ctx, f).expect("compile forward.cu");
+    let (ne, k) = (512usize, 10usize);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut nxt = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // 1. route_topk_rows vs route_topk_rows_f32 across decode, verify, and prefill sizes (m = 1..2048)
+    let max_m = 2048usize;
+    let dlog = ctx.alloc(max_m * ne * 4).unwrap();
+    let mut tidx_64 = ctx.alloc(max_m * k * 4).unwrap();
+    let mut tidx_32 = ctx.alloc(max_m * k * 4).unwrap();
+    let mut w_64 = ctx.alloc(max_m * k * 4).unwrap();
+    let mut w_32 = ctx.alloc(max_m * k * 4).unwrap();
+    let mut cnt_64 = ctx.alloc(ne * 4).unwrap();
+    let mut cnt_32 = ctx.alloc(ne * 4).unwrap();
+    for &m in &[1usize, 4, 8, 64, 512, 2048] {
+        let logits: Vec<f32> = (0..m * ne)
+            .map(|i| {
+                let r = ((nxt() % 1000) as f32) * 0.01f32;
+                if i % 53 == 0 { r + 6.0 } else if i % 97 == 1 { -1.0e30 } else { r }
+            })
+            .collect();
+        dlog.upload(&logits.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        for b in [&mut cnt_64, &mut cnt_32, &mut tidx_64, &mut tidx_32, &mut w_64, &mut w_32] {
+            b.zero().unwrap();
+        }
+        let grid = (m.div_ceil(8) as u32, 1, 1);
+        unsafe {
+            prog.launch("route_topk_rows", grid, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_64.ptr), Arg::Ptr(w_64.ptr), Arg::Ptr(cnt_64.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32),
+            ]).unwrap();
+            prog.launch("route_topk_rows_f32", grid, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_32.ptr), Arg::Ptr(w_32.ptr), Arg::Ptr(cnt_32.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32),
+            ]).unwrap();
+        }
+        ctx.synchronize().unwrap();
+        let to_u32 = |buf: &shadowzero_cuda::driver::DeviceBuffer<'_>, n: usize| {
+            let mut b = vec![0u8; n * 4];
+            buf.download(&mut b).unwrap();
+            b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>()
+        };
+        let to_f32 = |buf: &shadowzero_cuda::driver::DeviceBuffer<'_>, n: usize| {
+            let mut b = vec![0u8; n * 4];
+            buf.download(&mut b).unwrap();
+            b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>()
+        };
+        assert_eq!(to_u32(&tidx_32, m * k), to_u32(&tidx_64, m * k), "m={m}: tidx mismatch");
+        assert_eq!(to_u32(&cnt_32, ne), to_u32(&cnt_64, ne), "m={m}: cnt mismatch");
+        let w64 = to_f32(&w_64, m * k);
+        let w32 = to_f32(&w_32, m * k);
+        let max_w_diff = w64.iter().zip(&w32).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_w_diff < 1e-5, "m={m}: weight max diff {max_w_diff} >= 1e-5");
+    }
+
+    // Time route_topk_rows vs route_topk_rows_f32 at prefill chunk m = 2048
+    let (e0, e1) = (ctx.event().unwrap(), ctx.event().unwrap());
+    let g2048 = (2048u32.div_ceil(8), 1, 1);
+    for _ in 0..10 {
+        unsafe {
+            prog.launch("route_topk_rows", g2048, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_64.ptr), Arg::Ptr(w_64.ptr), Arg::Ptr(cnt_64.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(2048),
+            ]).unwrap();
+            prog.launch("route_topk_rows_f32", g2048, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_32.ptr), Arg::Ptr(w_32.ptr), Arg::Ptr(cnt_32.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(2048),
+            ]).unwrap();
+        }
+    }
+    ctx.synchronize().unwrap();
+    e0.record(None).unwrap();
+    for _ in 0..100 {
+        unsafe {
+            prog.launch("route_topk_rows", g2048, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_64.ptr), Arg::Ptr(w_64.ptr), Arg::Ptr(cnt_64.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(2048),
+            ]).unwrap();
+        }
+    }
+    e1.record(None).unwrap();
+    e1.synchronize().unwrap();
+    let t_f64_us = e1.since(&e0).unwrap() as f64 * 1e3 / 100.0;
+    e0.record(None).unwrap();
+    for _ in 0..100 {
+        unsafe {
+            prog.launch("route_topk_rows_f32", g2048, (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(tidx_32.ptr), Arg::Ptr(w_32.ptr), Arg::Ptr(cnt_32.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(2048),
+            ]).unwrap();
+        }
+    }
+    e1.record(None).unwrap();
+    e1.synchronize().unwrap();
+    let t_f32_us = e1.since(&e0).unwrap() as f64 * 1e3 / 100.0;
+    eprintln!("route_topk_rows m=2048 ({}): fp64 {t_f64_us:.1} us -> f32 {t_f32_us:.1} us ({:.2}x)", ctx.name, t_f64_us / t_f32_us.max(0.01));
+
+    // 2. route_plan_res_small vs route_plan_res_small_f32 across m = 1..=8
+    let max_res_m = 8usize;
+    let deaddr = ctx.alloc(3 * ne * 8).unwrap();
+    let ea: Vec<u8> = (0..3 * ne).flat_map(|i| (0x1000_0000u64 + (i as u64) * 4096).to_le_bytes()).collect();
+    deaddr.upload(&ea).unwrap();
+    let max_g = max_res_m * k;
+    let rec_bytes = 4 * (1 + 2 * 8);
+    let r0_max = (3 * max_g * 8) as u32;
+    let w_off_max = r0_max + (3 * max_g * rec_bytes) as u32;
+    let base_bytes = w_off_max as usize + max_res_m * (k + 1) * 4;
+    let mut db_64 = ctx.alloc(base_bytes).unwrap();
+    let mut db_32 = ctx.alloc(base_bytes).unwrap();
+    for m in 1..=max_res_m {
+        let gm = m * k;
+        let a0 = 0u32;
+        let r0 = (3 * gm * 8) as u32;
+        let w_off = r0 + (3 * gm * rec_bytes) as u32;
+        let counts_off = w_off + (m * k * 4) as u32;
+        let cur_bytes = counts_off as usize + m * 4;
+        db_64.zero().unwrap();
+        db_32.zero().unwrap();
+        unsafe {
+            prog.launch("route_plan_res_small", (1, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(deaddr.ptr), Arg::Ptr(db_64.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(gm as u32),
+                Arg::U32((max_res_m * k) as u32), Arg::U32(a0), Arg::U32(r0), Arg::U32(w_off), Arg::U32(counts_off),
+            ]).unwrap();
+            prog.launch("route_plan_res_small_f32", (1, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(deaddr.ptr), Arg::Ptr(db_32.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(gm as u32),
+                Arg::U32((max_res_m * k) as u32), Arg::U32(a0), Arg::U32(r0), Arg::U32(w_off), Arg::U32(counts_off),
+            ]).unwrap();
+        }
+        ctx.synchronize().unwrap();
+        let (mut b64, mut b32) = (vec![0u8; cur_bytes], vec![0u8; cur_bytes]);
+        db_64.download(&mut b64).unwrap();
+        db_32.download(&mut b32).unwrap();
+        assert_eq!(b32[..w_off as usize], b64[..w_off as usize], "res_small m={m}: addr/rec mismatch");
+        assert_eq!(b32[counts_off as usize..cur_bytes], b64[counts_off as usize..cur_bytes], "res_small m={m}: counts mismatch");
+        for i in 0..m * k {
+            let off = w_off as usize + i * 4;
+            let f64v = f32::from_le_bytes(b64[off..off + 4].try_into().unwrap());
+            let f32v = f32::from_le_bytes(b32[off..off + 4].try_into().unwrap());
+            assert!((f64v - f32v).abs() < 1e-5, "res_small m={m} i={i}: {f64v} vs {f32v}");
+        }
+    }
+
+    // Time route_plan_res_small vs route_plan_res_small_f32 at m = 4
+    let m = 4usize;
+    let gm = m * k;
+    let (a0, r0) = (0u32, (3 * gm * 8) as u32);
+    let w_off = r0 + (3 * gm * rec_bytes) as u32;
+    let counts_off = w_off + (m * k * 4) as u32;
+    e0.record(None).unwrap();
+    for _ in 0..200 {
+        unsafe {
+            prog.launch("route_plan_res_small", (1, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(deaddr.ptr), Arg::Ptr(db_64.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(gm as u32),
+                Arg::U32((max_res_m * k) as u32), Arg::U32(a0), Arg::U32(r0), Arg::U32(w_off), Arg::U32(counts_off),
+            ]).unwrap();
+        }
+    }
+    e1.record(None).unwrap();
+    e1.synchronize().unwrap();
+    let rs_f64_us = e1.since(&e0).unwrap() as f64 * 1e3 / 200.0;
+    e0.record(None).unwrap();
+    for _ in 0..200 {
+        unsafe {
+            prog.launch("route_plan_res_small_f32", (1, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(dlog.ptr), Arg::Ptr(deaddr.ptr), Arg::Ptr(db_32.ptr),
+                Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(gm as u32),
+                Arg::U32((max_res_m * k) as u32), Arg::U32(a0), Arg::U32(r0), Arg::U32(w_off), Arg::U32(counts_off),
+            ]).unwrap();
+        }
+    }
+    e1.record(None).unwrap();
+    e1.synchronize().unwrap();
+    let rs_f32_us = e1.since(&e0).unwrap() as f64 * 1e3 / 200.0;
+    eprintln!("route_plan_res_small m=4 ({}): fp64 {rs_f64_us:.1} us -> f32 {rs_f32_us:.1} us ({:.2}x)", ctx.name, rs_f64_us / rs_f32_us.max(0.01));
+
+    // 3. DFlash rmsnorm / add_rmsnorm / df_attention scalar parity check
+    let (h, eps, rows, win, ring) = (2560usize, 1e-6f32, 4usize, 16usize, 64usize);
+    let x_vec: Vec<f32> = (0..rows * h).map(|i| ((i % 73) as f32 - 36.0) * 0.05).collect();
+    let d_vec: Vec<f32> = (0..rows * h).map(|i| ((i % 41) as f32 - 20.0) * 0.03).collect();
+    let w_bf16: Vec<u16> = (0..h).map(|i| 0x3f80u16.wrapping_add(((i % 7) as u16) << 4)).collect();
+    let dx = ctx.alloc(rows * h * 4).unwrap();
+    let dr = ctx.alloc(rows * h * 4).unwrap();
+    let dd = ctx.alloc(rows * h * 4).unwrap();
+    let dw = ctx.alloc(h * 2).unwrap();
+    let dy = ctx.alloc(rows * h * 4).unwrap();
+    dx.upload(&x_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dr.upload(&x_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dd.upload(&d_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dw.upload(&w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    unsafe {
+        prog.launch("df_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(dx.ptr), Arg::Ptr(dw.ptr), Arg::Ptr(dy.ptr), Arg::U32(h as u32), Arg::F32(eps),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let mut yb = vec![0u8; rows * h * 4];
+    dy.download(&mut yb).unwrap();
+    let y_out: Vec<f32> = yb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for r in 0..rows {
+        let xr = &x_vec[r * h..(r + 1) * h];
+        let ss: f64 = xr.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let sc = 1.0 / (ss / h as f64 + eps as f64).sqrt();
+        for c in 0..h {
+            let wf = f32::from_bits((w_bf16[c] as u32) << 16);
+            let want = (xr[c] as f64 * sc) as f32 * wf;
+            let diff = (y_out[r * h + c] - want).abs();
+            assert!(diff < 1e-4, "df_rmsnorm r={r} c={c}: diff {diff}");
+        }
+    }
+    unsafe {
+        prog.launch("df_add_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(dr.ptr), Arg::Ptr(dd.ptr), Arg::Ptr(dw.ptr), Arg::Ptr(dy.ptr), Arg::U32(h as u32), Arg::F32(eps),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    dy.download(&mut yb).unwrap();
+    let y_add: Vec<f32> = yb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for r in 0..rows {
+        let mut ss = 0.0f64;
+        for c in 0..h {
+            let v = (x_vec[r * h + c] + d_vec[r * h + c]) as f64;
+            ss += v * v;
+        }
+        let sc = 1.0 / (ss / h as f64 + eps as f64).sqrt();
+        for c in 0..h {
+            let wf = f32::from_bits((w_bf16[c] as u32) << 16);
+            let want = ((x_vec[r * h + c] + d_vec[r * h + c]) as f64 * sc) as f32 * wf;
+            let diff = (y_add[r * h + c] - want).abs();
+            assert!(diff < 1e-4, "df_add_rmsnorm r={r} c={c}: diff {diff}");
+        }
+    }
+
+    // df_attention scalar parity
+    let (n_ctx, qd, kvd, hd, heads, kvh_count) = (12usize, 4096usize, 1024usize, 128usize, 32usize, 8usize);
+    let q_vec: Vec<f32> = (0..rows * qd).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+    let k_ring: Vec<f32> = (0..ring * kvd).map(|i| ((i % 31) as f32 - 15.0) * 0.04).collect();
+    let v_ring: Vec<f32> = (0..ring * kvd).map(|i| ((i % 37) as f32 - 18.0) * 0.03).collect();
+    let dq = ctx.alloc(rows * qd * 4).unwrap();
+    let dkc = ctx.alloc(ring * kvd * 4).unwrap();
+    let dvc = ctx.alloc(ring * kvd * 4).unwrap();
+    let mut dao = ctx.alloc(rows * qd * 4).unwrap();
+    dq.upload(&q_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dkc.upload(&k_ring.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dvc.upload(&v_ring.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    dao.zero().unwrap();
+    let scale = (hd as f32).powf(-0.5);
+    unsafe {
+        prog.launch("df_attention", (heads as u32, rows as u32, 1), (128, 1, 1), ((win + rows) * 4) as u32, None, &[
+            Arg::Ptr(dq.ptr), Arg::Ptr(dkc.ptr), Arg::Ptr(dvc.ptr), Arg::Ptr(dao.ptr),
+            Arg::U32(n_ctx as u32), Arg::U32(rows as u32), Arg::U32(win as u32), Arg::U32(ring as u32), Arg::F32(scale), Arg::U32(0),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let mut aob = vec![0u8; rows * qd * 4];
+    dao.download(&mut aob).unwrap();
+    let ao: Vec<f32> = aob.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for t in 0..rows {
+        let qpos = n_ctx + t;
+        let lo = (qpos + 1).saturating_sub(win);
+        let len = (n_ctx + rows - 1) - lo + 1;
+        for h_i in 0..heads {
+            let kvh = h_i / (heads / kvh_count);
+            let mut sc = vec![0.0f64; len];
+            for j in 0..len {
+                let mut dot = 0.0f64;
+                for d_i in 0..hd {
+                    dot += q_vec[t * qd + h_i * hd + d_i] as f64 * k_ring[((lo + j) % ring) * kvd + kvh * hd + d_i] as f64;
+                }
+                sc[j] = dot * scale as f64;
+            }
+            let mx = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let ex: Vec<f64> = sc.iter().map(|&v| (v - mx).exp()).collect();
+            let sm: f64 = ex.iter().sum();
+            for d_i in 0..hd {
+                let mut acc = 0.0f64;
+                for j in 0..len {
+                    acc += ex[j] * v_ring[((lo + j) % ring) * kvd + kvh * hd + d_i] as f64;
+                }
+                let want = (acc / sm) as f32;
+                let diff = (ao[t * qd + h_i * hd + d_i] - want).abs();
+                assert!(diff < 1e-4, "df_attention t={t} h={h_i} d={d_i}: diff {diff}");
+            }
+        }
+    }
+}

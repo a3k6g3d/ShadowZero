@@ -15,7 +15,7 @@
 use crate::driver::{Context, DeviceBuffer, Event, Graph, Stream};
 use crate::kernels::{file, Arg, Program, FAST_KERNELS, PAIR2_KERNELS, PAIR_KERNELS, QUANT_KERNELS};
 use crate::pinned::PinnedRegion;
-use shadowzero_model::forward::{ple_rows, route, route_biased, route_into, Model, Stepper};
+use shadowzero_model::forward::{ple_rows, route, route_biased, route_fast_into, route_into, Model, Stepper};
 use shadowzero_model::gguf::TensorInfo;
 use shadowzero_model::placement::{uniform_order, RoutingCounts};
 use shadowzero_model::quant::dequantize;
@@ -946,6 +946,12 @@ fn fetch_first() -> bool {
     *ON.get_or_init(|| !std::env::var("SHADOWZERO_FETCH_FIRST").is_ok_and(|v| v == "0"))
 }
 
+/// `SHADOWZERO_ROUTE_F32=0`: disable the FP32 warp-register router (`route_topk_rows_f32` / `route_plan_res_small_f32`) in `--tensor-prompt` fast mode.
+fn route_f32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ROUTE_F32").is_ok_and(|v| v == "0"))
+}
+
 /// `SHADOWZERO_NCU_RANGE=from:n` (STATUS 108): for Nsight Compute started with `--profile-from-start off`: the driver's profiler range covers batched passes of 2..=`MAX_VERIFY` rows number
 /// `from` up to (not including) `from + n`, counted from 0 since the start.  Nsight Compute's `--launch-skip` made every launch it skipped cost ~2 s (it backs the device memory up
 /// for each), so a decode kernel late in a run could not be reached; kernels outside the range are not intercepted at all.
@@ -1167,6 +1173,9 @@ impl<'c> HopPipe<'c> {
                     }
                     let r = (api.cuEventRecord)(self.up_done[bi].raw(), up_s);
                     assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+                    if use_up_stream {
+                        let _ = (api.cuStreamQuery)(up_s);
+                    }
                 }
                 if pingpong {
                     bi ^= 1;
@@ -1245,6 +1254,9 @@ impl<'c> HopPipe<'c> {
                 }
                 let r = unsafe { (api.cuEventRecord)(self.up_done[bi].raw(), up_s) };
                 assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+                if use_up_stream {
+                    let _ = unsafe { (api.cuStreamQuery)(up_s) };
+                }
                 if let Some(t0) = t0 {
                     t_up += t0.elapsed().as_nanos() as u64;
                 }
@@ -1292,6 +1304,9 @@ impl<'c> HopPipe<'c> {
                     }
                     let r = unsafe { (api.cuEventRecord)(self.up_done[bi].raw(), up_s) };
                     assert_eq!(r, 0, "hop: cuEventRecord failed ({r})");
+                    if use_up_stream {
+                        let _ = unsafe { (api.cuStreamQuery)(up_s) };
+                    }
                     if let Some(t0) = t0 {
                         t_up += t0.elapsed().as_nanos() as u64;
                     }
@@ -4268,7 +4283,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         self.ctx.bind().unwrap();
         static NO_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if let Some(batch) = api.cuMemcpyBatchAsync.filter(|_| !*NO_BATCH.get_or_init(|| std::env::var("SHADOWZERO_NO_BATCH_COPY").is_ok_and(|v| v == "1"))) {
+        if let Some(batch) = api.cuMemcpyBatchAsync.filter(|_| {
+            srcs.iter().all(|&s| s != 0)
+                && !*NO_BATCH.get_or_init(|| std::env::var("SHADOWZERO_NO_BATCH_COPY").is_ok_and(|v| v == "1"))
+        }) {
             // CUmemcpyAttributes: source access order (STREAM = 1), two location hints (type, id), flags
             let mut attr = [1u32, 0, 0, 0, 0, 0];
             let mut idx = 0usize;
@@ -4757,6 +4775,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     let bi = slot & 1;
                     let r = unsafe { (self.ctx.api.cuEventRecord)(hop.up_done[bi].raw(), up_s_raw) };
                     assert_eq!(r, 0, "hop_p2p: cuEventRecord(up_done) failed ({r})");
+                    let _ = unsafe { (self.ctx.api.cuStreamQuery)(up_s_raw) };
                 }
                 if let Some(t0) = t0 {
                     hop_add(5, t0.elapsed().as_nanos() as u64);
@@ -5216,50 +5235,105 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
     }
 
-    /// Puts expert e of layer l (its gate, up and down slices) at the three device addresses: a DMA copy from the
-    /// pinned RAM tier if it holds the expert, otherwise read from the file (promoting into `RamTier`'s Clock ring if
-    /// active, else into the pinned staging buffer) and copied on `copy_stream`.  Those file reads wait in `pending`
-    /// for `read_drive`.
-    fn fetch_expert(&mut self, l: usize, e: usize, slot_idx: usize, names: &[String; 3], sizes: &[usize], dst: [u64; 3]) {
-        if std::env::var_os("SHADOWZERO_TIMING_NO_COPIES").is_some() {
-            return; // timing experiment only: the slot keeps whatever it held, so the output is wrong
+    /// Queues missing experts for layer `l`: claims and batches all pinned RAM-tier DMA transfers into a single
+    /// `upload_batch` (`cuMemcpyBatchAsync`) call on `copy_stream` first (so subsequent `promote_slot` calls cannot evict
+    /// experts in this batch), and queues any file-tier misses in `self.pending` for `read_drive`.
+    fn fetch_experts_batch(&mut self, l: usize, items: &[(usize, usize, [u64; 3])], names: &[String; 3], sizes: &[usize]) {
+        if std::env::var_os("SHADOWZERO_TIMING_NO_COPIES").is_some() || items.is_empty() {
+            return;
         }
-        let stream = self.copy_stream.raw();
-        let contiguous = dst[1] == dst[0] + sizes[0] as u64 && dst[2] == dst[1] + sizes[1] as u64;
         let total = sizes[0] + sizes[1] + sizes[2];
         let part_offs = [0usize, sizes[0], sizes[0] + sizes[1]];
-        if let Some(&off) = self.ram.at.get(&(l, e)) {
-            if let Some(&r_idx) = self.ram.ring_by_off.get(&off) {
-                self.ram.ring_ref[r_idx] = true;
-                self.ram.claimed.insert(off);
-            }
-            let src = self.ram.region.as_ref().unwrap().slice(off, total);
-            if contiguous {
-                self.upload_pinned_on(dst[0], src, stream);
-            } else {
-                for i in 0..3 {
-                    self.upload_pinned_on(dst[i], &src[part_offs[i]..part_offs[i] + sizes[i]], stream);
+        let mut dsts = Vec::with_capacity(items.len() * 3);
+        let mut srcs = Vec::with_capacity(items.len() * 3);
+        let mut host_srcs = Vec::with_capacity(items.len() * 3);
+        let mut lens = Vec::with_capacity(items.len() * 3);
+        let mut misses: Vec<(usize, usize, [u64; 3])> = Vec::new();
+        let mut ram_n = 0u64;
+        for &(e, slot_idx, dst) in items {
+            if let Some(&off) = self.ram.at.get(&(l, e)) {
+                if let Some(&r_idx) = self.ram.ring_by_off.get(&off) {
+                    self.ram.ring_ref[r_idx] = true;
+                    self.ram.claimed.insert(off);
                 }
+                let region = self.ram.region.as_ref().unwrap();
+                let src = region.slice(off, total);
+                let src_dev = region.dev_addr(off);
+                let src_host = src.as_ptr() as u64;
+                let contiguous = dst[1] == dst[0] + sizes[0] as u64 && dst[2] == dst[1] + sizes[1] as u64;
+                if contiguous {
+                    dsts.push(dst[0]);
+                    srcs.push(src_dev);
+                    host_srcs.push(src_host);
+                    lens.push(total);
+                } else {
+                    for i in 0..3 {
+                        dsts.push(dst[i]);
+                        srcs.push(src_dev + part_offs[i] as u64);
+                        host_srcs.push(src_host + part_offs[i] as u64);
+                        lens.push(sizes[i]);
+                    }
+                }
+                ram_n += 1;
+            } else {
+                misses.push((e, slot_idx, dst));
             }
-            self.ram.served += 1;
-            self.mark("expert upload (pinned RAM)");
-        } else if let Some(off) = self.ram.promote_slot((l, e), total.next_multiple_of(256)) {
-            self.pending.push(PendingRead { e, ring: true, off, dst });
-        } else if self.staging.is_some() {
-            self.pending.push(PendingRead { e, ring: false, off: slot_idx * self.cache.slot_bytes, dst });
-        } else {
-            let slices: Vec<Vec<u8>> = names.iter().map(|n| self.m.expert(n, e).1).collect();
-            self.mark("expert read (file)");
-            for i in 0..3 {
-                self.upload_to(dst[i], &slices[i]);
-            }
-            self.ram.drive += 1;
-            self.mark("expert upload (pageable)");
+            self.expert_uploads += 3;
         }
-        self.expert_uploads += 3;
+        if !dsts.is_empty() {
+            self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, self.copy_stream.raw());
+            self.ram.served += ram_n;
+            self.mark("expert upload (pinned RAM)");
+        }
+        for (e, slot_idx, dst) in misses {
+            if let Some(off) = self.ram.promote_slot((l, e), total.next_multiple_of(256)) {
+                self.pending.push(PendingRead { e, ring: true, off, dst });
+            } else if self.staging.is_some() {
+                self.pending.push(PendingRead { e, ring: false, off: slot_idx * self.cache.slot_bytes, dst });
+            } else {
+                let slices: Vec<Vec<u8>> = names.iter().map(|n| self.m.expert(n, e).1).collect();
+                self.mark("expert read (file)");
+                for i in 0..3 {
+                    self.upload_to(dst[i], &slices[i]);
+                }
+                self.ram.drive += 1;
+                self.mark("expert upload (pageable)");
+            }
+        }
     }
+
+    /// Issues a verify/prefill group's missing experts (`copying`), syncing `copy_stream` first if file reads reuse staging
+    /// while pipelining, batching RAM-tier copies on `copy_stream`, and flushing WDDM immediately. Returns `true` when all
+    /// misses were uploaded directly (`self.pending` empty) and `copy_event` is recorded.
+    fn issue_moe_copies(&mut self, l: usize, copying: &[(usize, u64)], names: &[String; 3], sizes: &[usize]) -> bool {
+        if copying.is_empty() {
+            return false;
+        }
+        let mut n_file = 0;
+        if self.pipe_active && copying.iter().any(|&(e, _)| !self.ram.at.contains_key(&(l, e))) {
+            // a file read may reuse a pinned slot an earlier group's copy is still reading
+            self.copy_stream.synchronize().unwrap();
+        }
+        let part = [0u64, sizes[0] as u64, (sizes[0] + sizes[1]) as u64];
+        let items: Vec<(usize, usize, [u64; 3])> = copying.iter().map(|&(e, base)| {
+            let from_file = !self.ram.at.contains_key(&(l, e));
+            let slot_idx = n_file;
+            n_file += from_file as usize;
+            (e, slot_idx, [base, base + part[1], base + part[2]])
+        }).collect();
+        self.fetch_experts_batch(l, &items, names, sizes);
+        if self.pending.is_empty() {
+            self.copy_event.record(Some(&self.copy_stream)).unwrap();
+            self.copy_stream.flush();
+            true
+        } else {
+            self.copy_stream.flush();
+            false
+        }
+    }
+
     /// Reads every pending expert of this layer from the file at once (`Model::experts_into_many`), then queues their
-    /// copies to the device on `copy_stream`.
+    /// batched copies to the device on `copy_stream` and flushes WDDM.
     fn read_drive(&mut self, names: &[String; 3], sizes: &[usize]) {
         if self.pending.is_empty() {
             return;
@@ -5298,30 +5372,47 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         self.mark("expert read (file)");
         let stream = self.copy_stream.raw();
+        let mut dsts = Vec::with_capacity(pending.len() * 3);
+        let mut srcs = Vec::with_capacity(pending.len() * 3);
+        let mut host_srcs = Vec::with_capacity(pending.len() * 3);
+        let mut lens = Vec::with_capacity(pending.len() * 3);
         for p in &pending {
-            let region = if p.ring { self.ram.region.as_ref() } else { self.staging.as_ref() };
-            let src = region.unwrap().slice(p.off, total);
+            let region = if p.ring { self.ram.region.as_ref() } else { self.staging.as_ref() }.unwrap();
+            let src = region.slice(p.off, total);
+            let src_dev = region.dev_addr(p.off);
+            let src_host = src.as_ptr() as u64;
             if p.dst[1] == p.dst[0] + sizes[0] as u64 && p.dst[2] == p.dst[1] + sizes[1] as u64 {
-                self.upload_pinned_on(p.dst[0], src, stream);
+                dsts.push(p.dst[0]);
+                srcs.push(src_dev);
+                host_srcs.push(src_host);
+                lens.push(total);
             } else {
                 for i in 0..3 {
-                    self.upload_pinned_on(p.dst[i], &src[part_offs[i]..part_offs[i] + sizes[i]], stream);
+                    dsts.push(p.dst[i]);
+                    srcs.push(src_dev + part_offs[i] as u64);
+                    host_srcs.push(src_host + part_offs[i] as u64);
+                    lens.push(sizes[i]);
                 }
             }
             self.ram.drive += 1;
         }
+        self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, stream);
+        self.copy_stream.flush();
         self.mark("expert upload (pageable)");
     }
 
     /// Copies layer `l`'s likeliest experts (by its router's `logits` on the previous layer's input) from the RAM tier
-    /// into VRAM cache slots on `copy_stream`, without waiting: the cache treats them as resident from now on, and
-    /// layer l waits for `copy_event` (or for `copy_stream`) before its experts run.
+    /// into VRAM cache slots on `copy_stream` via `upload_batch`, without waiting: the cache treats them as resident
+    /// from now on, and layer l waits for `copy_event` before its experts run.
     fn prefetch_next(&mut self, l: usize, logits: &[f32]) {
         let k = self.prefetch.as_ref().unwrap().k;
         let names = ["gate", "up", "down"].map(|p| format!("blk.{l}.ffn_{p}_exps.weight"));
         let sizes: Vec<usize> = names.iter().map(|n| self.m.expert_bytes(n)).collect();
         let total: usize = sizes.iter().sum();
-        let stream = self.copy_stream.raw();
+        let mut dsts = Vec::with_capacity(k);
+        let mut srcs = Vec::with_capacity(k);
+        let mut host_srcs = Vec::with_capacity(k);
+        let mut lens = Vec::with_capacity(k);
         let mut n = 0u64;
         for (e, _) in route(logits, k) {
             if self.cache.map.contains_key(&(l, e)) {
@@ -5336,8 +5427,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
             let s = self.cache.victim(l);
             let base = self.cache.arena.as_ref().unwrap().ptr + self.cache.slot_offset[s];
-            let src = self.ram.region.as_ref().unwrap().slice(off, total);
-            self.upload_pinned_on(base, src, stream);
+            let region = self.ram.region.as_ref().unwrap();
+            let src = region.slice(off, total);
+            dsts.push(base);
+            srcs.push(region.dev_addr(off));
+            host_srcs.push(src.as_ptr() as u64);
+            lens.push(total);
             self.cache.owner[s] = Some((l, e));
             self.cache.map.insert((l, e), s);
             self.cache.stamp[s] = self.cache.clock;
@@ -5345,7 +5440,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             n += 1;
         }
         if n > 0 {
+            self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, self.copy_stream.raw());
             self.copy_event.record(Some(&self.copy_stream)).unwrap();
+            self.copy_stream.flush();
             let pf = self.prefetch.as_mut().unwrap();
             pf.wait = true;
             pf.issued += n;
@@ -5806,6 +5903,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let sp = self.sp.as_mut().unwrap();
         sp.events[p].record(Some(&self.copy_stream)).unwrap();
         sp.buf_done[rb].record(Some(&self.copy_stream)).unwrap();
+        self.copy_stream.flush();
         sp.ready[p] = l;
         heap_check("stage_copy");
     }
@@ -6496,6 +6594,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // where each expert's three slices are on the device this time
         let mut at: Vec<[u64; 3]> = Vec::with_capacity(top.len());
         let mut layer_misses = 0usize;
+        let mut copy_items: Vec<(usize, usize, [u64; 3])> = Vec::new();
         if self.cache.slots > 0 {
             self.cache.clock += 1;
             for &(e, _) in &top[..ng] {
@@ -6516,7 +6615,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         let s = self.cache.victim(l);
                         let base = self.cache.arena.as_ref().unwrap().ptr + self.cache.slot_offset[s];
                         let dst = [base, base + sizes[0] as u64, base + (sizes[0] + sizes[1]) as u64];
-                        self.fetch_expert(l, e, i, &names, &sizes, dst);
+                        copy_items.push((e, i, dst));
                         self.cache.owner[s] = Some((l, e));
                         self.cache.map.insert((l, e), s);
                         self.cache.stamp[s] = self.cache.clock;
@@ -6534,15 +6633,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 layer_misses += 1;
                 let dst = [self.b.wg.ptr + i as u64 * stride, self.b.wu.ptr + i as u64 * stride,
                            self.b.wd.ptr + i as u64 * stride];
-                self.fetch_expert(l, e, i, &names, &sizes, dst);
+                copy_items.push((e, i, dst));
                 at.push(dst);
             }
+        }
+        if !copy_items.is_empty() {
+            self.fetch_experts_batch(l, &copy_items, &names, &sizes);
         }
         if self.pending.iter().any(|p| p.ring && cpu_offs.contains(&p.off)) {
             cpu_out = Some(self.cpu.as_mut().unwrap().0.wait());
         }
         self.read_drive(&names, &sizes);
         if layer_misses > 0 {
+            self.copy_stream.flush();
             let t_wait = std::time::Instant::now();
             self.copy_stream.synchronize().unwrap();
             self.waits[1] += t_wait.elapsed().as_secs_f64();
@@ -8630,6 +8733,27 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             && self.m.cfg.n_expert <= 512 && self.m.cfg.n_expert_used <= 16
     }
 
+    /// Dispatches the device top-k MoE router for `m` rows: uses `route_topk_rows_f32` in fast mode (`--tensor-prompt`)
+    /// unless disabled (`SHADOWZERO_ROUTE_F32=0`) or checking bit-exact routing parity (`SHADOWZERO_DEVPLAN_CHECK`).
+    fn launch_route_topk(&self, m: usize, tidx_ptr: u64, weights_ptr: u64, cnt_ptr: u64) {
+        let c = &self.m.cfg;
+        let (k, ne) = (c.n_expert_used, c.n_expert);
+        assert!(ne <= 512 && k <= 16, "route_topk_rows: {ne} experts, top {k}");
+        let route_args = [
+            Arg::Ptr(self.bb.rl.ptr), Arg::Ptr(tidx_ptr), Arg::Ptr(weights_ptr), Arg::Ptr(cnt_ptr),
+            Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32),
+        ];
+        if std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1") {
+            self.k1("route_uniform_rows", m * k, &route_args);
+        } else if std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1") {
+            self.k1("route_topk_rows_1t", m, &route_args);
+        } else if self.tensor_prompt && route_f32_on() && std::env::var_os("SHADOWZERO_DEVPLAN_CHECK").is_none() {
+            self.k("route_topk_rows_f32", m.div_ceil(8) as u32, 256, &route_args);
+        } else {
+            self.k("route_topk_rows", m.div_ceil(8) as u32, 256, &route_args);
+        }
+    }
+
     /// Routes (`route_topk_rows`) and plans (`plan_scan`, `plan_fill`) layer l's m tokens on the device, into `bb.gtab` in the layout `routed_grouped` reads, with room
     /// for the most groups a phase can have; the host sends only the per-expert tables (where each expert is, and whether it is resident), which do not depend on the routing.
     fn dev_plan(&mut self, l: usize, m: usize, sizes: &[usize], chunk_n: usize) -> GroupedPlan {
@@ -8670,15 +8794,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if let Some(mask) = self.expert_mask_dev.as_ref() {
             self.k1("add_mask_rows", m * ne, &[Arg::Ptr(rl), Arg::Ptr(mask.ptr + (l * ne * 4) as u64), Arg::U32(ne as u32), Arg::U32((m * ne) as u32)]);
         }
-        assert!(ne <= 512 && k <= 16, "route_topk_rows: {ne} experts, top {k}");
-        let route_args = [Arg::Ptr(rl), Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(gt + w as u64), Arg::Ptr(self.dp_cnt.ptr), Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32)];
-        if std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1") {
-            self.k1("route_uniform_rows", m * k, &route_args);
-        } else if std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1") {
-            self.k1("route_topk_rows_1t", m, &route_args);
-        } else {
-            self.k("route_topk_rows", m.div_ceil(8) as u32, 256, &route_args);
-        }
+        self.launch_route_topk(m, self.dp_tidx.ptr, gt + w as u64, self.dp_cnt.ptr);
 
         self.k("plan_scan", 1, 1024, &[Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::U32(ne as u32), Arg::U32(chunk_n as u32)]);
         self.k("plan_fill", ne as u32, 256, &[Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_eaddr.ptr),
@@ -8794,19 +8910,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
             any_res
         };
-        let (gt, rl) = (self.bb.gtab.ptr, self.bb.rl.ptr);
+        let gt = self.bb.gtab.ptr;
         if !fused_only {
             let nrec = (lay.weights - lay.roff[0][0]) / 4;
             self.k1("zero_words", ne, &[Arg::Ptr(self.dp_cnt.ptr), Arg::U32(ne as u32)]);
             self.k1("zero_words", nrec, &[Arg::Ptr(gt + lay.roff[0][0] as u64), Arg::U32(nrec as u32)]);
         }
-        assert!(ne <= 512 && k <= 16, "route_topk_rows: {ne} experts, top {k}");
-        let route_args = [Arg::Ptr(rl), Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(gt + lay.weights as u64), Arg::Ptr(self.dp_cnt.ptr), Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32)];
-        if std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1") {
-            self.k1("route_uniform_rows", m * k, &route_args);
-        } else {
-            self.k("route_topk_rows", m.div_ceil(8) as u32, 256, &route_args);
-        }
+        self.launch_route_topk(m, self.dp_tidx.ptr, gt + lay.weights as u64, self.dp_cnt.ptr);
         if !fused_only {
             self.k("plan_scan_w", 1, 1024, &[Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::U32(ne as u32)]);
             self.k("plan_fill_w", ne as u32, 256, &[Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_eaddr.ptr),
@@ -9003,7 +9113,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             if let Some(mask) = self.expert_mask_dev.as_ref() {
                 self.k1("add_mask_rows", m * ne, &[Arg::Ptr(rl), Arg::Ptr(mask.ptr + (l * ne * 4) as u64), Arg::U32(ne as u32), Arg::U32((m * ne) as u32)]);
             }
-            self.k("route_plan_res_small", 1, 256, &[
+            static RES_BITMASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_bitmask = *RES_BITMASK.get_or_init(|| !std::env::var("SHADOWZERO_RES_SMALL_BITMASK").is_ok_and(|v| v == "0"));
+            let res_small_k = if self.tensor_prompt && route_f32_on() && use_bitmask { "route_plan_res_small_f32" } else { "route_plan_res_small" };
+            self.k(res_small_k, 1, 256, &[
                 Arg::Ptr(rl), Arg::Ptr(eaddr_ptr), Arg::Ptr(gt),
                 Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(g as u32),
                 Arg::U32((self.rows * k) as u32), Arg::U32(a0 as u32), Arg::U32(r0 as u32),
@@ -9017,14 +9130,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if let Some(mask) = self.expert_mask_dev.as_ref() {
             self.k1("add_mask_rows", m * ne, &[Arg::Ptr(rl), Arg::Ptr(mask.ptr + (l * ne * 4) as u64), Arg::U32(ne as u32), Arg::U32((m * ne) as u32)]);
         }
-        let route_args = [Arg::Ptr(rl), Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(gt + w as u64), Arg::Ptr(self.dp_cnt.ptr), Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32)];
-        if std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1") {
-            self.k1("route_uniform_rows", m * k, &route_args);
-        } else if std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1") {
-            self.k1("route_topk_rows_1t", m, &route_args);
-        } else {
-            self.k("route_topk_rows", m.div_ceil(8) as u32, 256, &route_args);
-        }
+        self.launch_route_topk(m, self.dp_tidx.ptr, gt + w as u64, self.dp_cnt.ptr);
         self.k("plan_scan", 1, 1024, &[Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::U32(ne as u32), Arg::U32(chunk_n as u32)]);
         self.k("plan_fill", ne as u32, 256, &[Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(eaddr_ptr),
                                               Arg::Ptr(gt), Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(g as u32), Arg::U32((self.rows * k) as u32),
@@ -9121,8 +9227,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 tops.resize_with(m, Vec::new);
             }
             tops.truncate(m);
+            let use_fast = self.tensor_prompt && route_f32_on();
             for j in 0..m {
-                route_into(&sc.logits_flat[j * ne..(j + 1) * ne], k, &mut tops[j]);
+                let row = &sc.logits_flat[j * ne..(j + 1) * ne];
+                if use_fast {
+                    route_fast_into(row, k, &mut tops[j]);
+                } else {
+                    route_into(row, k, &mut tops[j]);
+                }
             }
             vt_lap(&mut vt, 2);
         } else {
@@ -9365,9 +9477,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             set.clear();
             let mut end = start;
             if host_fast && ne <= 512 {
+                let evict_r = &self.cache.evict_range[l];
+                let evict_len = evict_r.len();
                 let mut seen = [0u64; 8];
                 let mut miss_cnt = 0usize;
                 let mut file_cnt = 0usize;
+                let mut res_in_evict = 0usize;
                 while end < m {
                     let prev_len = set.len();
                     let prev_miss = miss_cnt;
@@ -9376,7 +9491,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         if (seen[e >> 6] >> (e & 63)) & 1 == 0 && !cpu_skip.contains(&e) {
                             seen[e >> 6] |= 1u64 << (e & 63);
                             set.push(e);
-                            if !self.cache.map.contains_key(&(l, e)) {
+                            if let Some(&s) = self.cache.map.get(&(l, e)) {
+                                if evict_r.contains(&s) {
+                                    res_in_evict += 1;
+                                }
+                            } else {
                                 miss_cnt += 1;
                                 if !self.ram.at.contains_key(&(l, e)) {
                                     file_cnt += 1;
@@ -9384,9 +9503,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                             }
                         }
                     }
-                    let free = self.cache.evict_range[l].clone()
-                        .filter(|&i| self.cache.owner[i].is_none_or(|(ol, oe)| ol != l || ((seen[oe >> 6] >> (oe & 63)) & 1 == 0)))
-                        .count();
+                    let free = evict_len - res_in_evict;
                     if end > start && (miss_cnt > free + scratch.1 || file_cnt > max_file) {
                         for &e in &set[prev_len..] {
                             seen[e >> 6] &= !(1u64 << (e & 63));
@@ -9480,25 +9597,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             // the copies are the long pole of a layer with misses: their calls go out before the plan is built and the resident experts are launched (`SHADOWZERO_FETCH_FIRST=0`: after, as
             // before STATUS 107); the resident experts' kernels run while the copies do either way
             let fetch_first = fetch_first();
-            if fetch_first {
-                // the group's RAM-tier misses keep their ring slots: a promotion for one of its file reads must not
-                // evict an expert the group is about to copy (it would turn into a file read past the staging slots)
-                for &(e, _) in &copying {
-                    if let Some(&off) = self.ram.at.get(&(l, e)).filter(|off| self.ram.ring_by_off.contains_key(off)) {
-                        self.ram.claimed.insert(off);
-                    }
-                }
-                let mut n_file = 0;
-                if self.pipe_active && copying.iter().any(|&(e, _)| !self.ram.at.contains_key(&(l, e))) {
-                    // a file read may reuse a pinned slot an earlier group's copy is still reading
-                    self.copy_stream.synchronize().unwrap();
-                }
-                for &(e, base) in &copying {
-                    let from_file = !self.ram.at.contains_key(&(l, e));
-                    self.fetch_expert(l, e, n_file, names, sizes, [base, base + part[1], base + part[2]]);
-                    n_file += from_file as usize;
-                }
-            }
+            let mut copy_ev_ready = if fetch_first {
+                self.issue_moe_copies(l, &copying, names, sizes)
+            } else {
+                false
+            };
             if overlap {
                 let addr = |e: usize| match self.cache.map.get(&(l, e)) {
                     Some(&s) => arena + self.cache.slot_offset[s],
@@ -9527,24 +9630,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
             vt_lap(&mut vt, 8);
             if !fetch_first {
-                // the group's RAM-tier misses keep their ring slots: a promotion for one of its file reads must not
-                // evict an expert the group is about to copy (it would turn into a file read past the staging slots)
-                for &(e, _) in &copying {
-                    if let Some(&off) = self.ram.at.get(&(l, e)).filter(|off| self.ram.ring_by_off.contains_key(off)) {
-                        self.ram.claimed.insert(off);
-                    }
-                }
-                let mut n_file = 0;
-                if self.pipe_active && copying.iter().any(|&(e, _)| !self.ram.at.contains_key(&(l, e))) {
-                    // a file read may reuse a pinned slot an earlier group's copy is still reading
-                    self.copy_stream.synchronize().unwrap();
-                }
-                for &(e, base) in &copying {
-                    let from_file = !self.ram.at.contains_key(&(l, e));
-                    self.fetch_expert(l, e, n_file, names, sizes, [base, base + part[1], base + part[2]]);
-                    n_file += from_file as usize;
-                }
+                copy_ev_ready = self.issue_moe_copies(l, &copying, names, sizes);
             }
+            let had_pending = !self.pending.is_empty();
             self.read_drive(names, sizes);
             if cpu_pending {
                 let t_join = std::time::Instant::now();
@@ -9562,7 +9650,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             vt_lap(&mut vt, 9);
             if let Some(p) = plan.as_ref() {
                 if !copying.is_empty() {
-                    self.copy_event.record(Some(&self.copy_stream)).unwrap();
+                    if !copy_ev_ready || had_pending {
+                        self.copy_event.record(Some(&self.copy_stream)).unwrap();
+                        self.copy_stream.flush();
+                    }
                     self.ctx.stream_wait_event(None, &self.copy_event).unwrap();
                 }
                 self.routed_grouped(p, 1, start, end, infos);
@@ -9881,12 +9972,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             s.mv_batch(&infos[2], tab_ptr + (16 * n + 8 * first) as u64, cnt, act, ff, b.eo.ptr + (first * h * 4) as u64, h);
         };
         run(self, 0, nh);
-        for &(i, e, base) in &misses {
-            self.fetch_expert(l, e, i, names, sizes, [base, base + part[1], base + part[2]]);
-        }
-        self.read_drive(names, sizes);
         if !misses.is_empty() {
+            let items: Vec<(usize, usize, [u64; 3])> = misses.iter()
+                .map(|&(i, e, base)| (e, i, [base, base + part[1], base + part[2]]))
+                .collect();
+            self.fetch_experts_batch(l, &items, names, sizes);
+            self.read_drive(names, sizes);
             self.copy_event.record(Some(&self.copy_stream)).unwrap();
+            self.copy_stream.flush();
             self.ctx.stream_wait_event(None, &self.copy_event).unwrap();
         }
         run(self, nh, misses.len());
