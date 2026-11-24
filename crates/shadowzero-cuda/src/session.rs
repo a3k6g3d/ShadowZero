@@ -644,6 +644,7 @@ pub struct GpuSession<'c, 'm> {
     group_event: Event<'c>,
     ticket_stage: [usize; 2],
     prefetch: Option<Prefetch<'c>>,
+    vpf: Option<VerifyPrefetch<'c>>,
     /// Mapped pinned memory the router logits are copied into by a kernel, and the event the host waits on for them:
     /// a device-to-host memcpy would queue in the copy engine behind `copy_stream`'s uploads.
     mapped: PinnedRegion<'c>,
@@ -745,6 +746,38 @@ struct Prefetch<'c> {
     wait: bool,
     issued: u64,
     used: u64,
+}
+
+/// `SHADOWZERO_VERIFY_PREFETCH=N` (STATUS 219; opt-in, fast mode only): the batched verify path's cross-layer prefetch.  While layer l's router logits come down, layer
+/// l+1's router runs on layer l's MoE input (the proxy `--pregate` uses); once layer l's own copies are queued, the top N experts of each row that are neither in VRAM nor
+/// only on the drive (at most `max` a layer, `SHADOWZERO_VERIFY_PREFETCH_MAX`, default 4) are copied from the RAM tier into layer l+1's cache slots on `copy_stream`, and
+/// layer l+1's experts wait for `ev` on the GPU only.  Unlike `--pregate` it leaves batching and the verify graphs on.
+struct VerifyPrefetch<'c> {
+    n: usize,
+    max: usize,
+    /// the proxy logits (MAX_VERIFY rows of n_expert) on the device, and mapped on the host
+    dev: DeviceBuffer<'c>,
+    out: PinnedRegion<'c>,
+    /// recorded on the default stream after the proxy logits are in `out`; `ev` on `copy_stream` after the prefetch copies
+    ready: Event<'c>,
+    ev: Event<'c>,
+    /// the layer whose prefetched experts are in flight, and whether its experts already wait for them
+    target: Option<usize>,
+    waited: bool,
+    ahead: std::collections::HashSet<(usize, usize)>,
+    /// the RAM-tier offsets the copies read (kept claimed against file reads until the target layer is done)
+    offs: Vec<usize>,
+    /// cache misses when the target layer started
+    miss0: u64,
+    layers: u64,
+    copied_layers: u64,
+    issued: u64,
+    used: u64,
+    misses_after: u64,
+}
+
+fn verify_prefetch_env(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
 /// The mapped staging region for small uploads (`GpuSession::upload_to`).
@@ -3371,6 +3404,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 k => Some(Prefetch { k, buf: ctx.alloc(c.n_expert * 4).map_err(e)?, ahead: Default::default(), wait: false,
                                      issued: 0, used: 0 }),
             },
+            vpf: match verify_prefetch_env("SHADOWZERO_VERIFY_PREFETCH", 0) {
+                n if n > 0 && tiers.tensor_prompt => {
+                    let max = verify_prefetch_env("SHADOWZERO_VERIFY_PREFETCH_MAX", 4).max(1);
+                    eprintln!("verify prefetch: on (top {n} of each row, at most {max} experts a layer)");
+                    Some(VerifyPrefetch { n: n.min(c.n_expert_used), max, dev: ctx.alloc(MAX_VERIFY * c.n_expert * 4).map_err(e)?,
+                                          out: PinnedRegion::new(ctx, MAX_VERIFY * c.n_expert * 4)?, ready: ctx.event().map_err(e)?,
+                                          ev: ctx.event().map_err(e)?, target: None, waited: false, ahead: Default::default(), offs: vec![],
+                                          miss0: 0, layers: 0, copied_layers: 0, issued: 0, used: 0, misses_after: 0 })
+                }
+                _ => None,
+            },
             pregate: match std::env::var("SHADOWZERO_PREGATE_PROBE").is_ok_and(|v| v == "1") {
                 true => Some(Pregate { buf: ctx.alloc(c.n_expert * 4).map_err(e)?, pred: vec![None; c.n_layer],
                                        counts: vec![[0; 5]; c.n_layer] }),
@@ -5448,6 +5492,140 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             pf.issued += n;
             self.ram.served += n;
             self.expert_uploads += 3 * n as usize;
+        }
+    }
+
+    /// Whether layer l of an m-row pass predicts and prefetches layer l+1's experts (`VerifyPrefetch`): a verify-sized pass, the next layer in this stage, routed
+    /// through the cache (not permanently resident), the RAM tier there, nothing else steering the copies or the scratch (a lent cache, the pipeline, CPU experts, profiling).
+    fn vpf_target(&self, l: usize, m: usize) -> bool {
+        let c = &self.m.cfg;
+        self.vpf.is_some() && m <= MAX_VERIFY && l + 1 < self.layers.1 && c.is_moe(l + 1) && self.res_eaddr[l + 1].is_none()
+            && self.cache.slots > 0 && self.ram.region.is_some() && self.lent.is_none() && !self.pipe_active && self.cpu.is_none()
+            && !self.timing_no_sync && self.prof.is_none()
+    }
+
+    /// Queues layer l+1's router on layer l's MoE input rows (`bb.u`) and the copy of its logits into the mapped buffer, then records `ready`.
+    fn vpf_launch(&self, l: usize, m: usize) {
+        let v = self.vpf.as_ref().unwrap();
+        let (h, ne) = (self.m.cfg.hidden, self.m.cfg.n_expert);
+        self.mv_cols(&format!("blk.{}.ffn_gate_inp.weight", l + 1), self.bb.u.ptr, h, v.dev.ptr, ne, m);
+        self.k1("copy", m * ne, &[Arg::Ptr(v.out.dev_ptr), Arg::Ptr(v.dev.ptr), Arg::U32((m * ne) as u32)]);
+        v.ready.record(None).unwrap();
+    }
+
+    /// The layer's experts may have been copied ahead by the layer before: the default stream waits for those copies (once a layer; the host does not wait).
+    fn vpf_wait(&mut self, l: usize) {
+        if let Some(v) = self.vpf.as_mut() {
+            if v.target == Some(l) && !v.waited {
+                self.ctx.stream_wait_event(None, &v.ev).unwrap();
+                v.waited = true;
+            }
+        }
+    }
+
+    /// Layer l is done with its prefetched experts: what was used and what was not.
+    fn vpf_finish(&mut self, l: usize) {
+        let misses = self.cache.misses;
+        if let Some(v) = self.vpf.as_mut() {
+            if v.target == Some(l) {
+                v.misses_after += misses - v.miss0;
+                v.ahead.clear();
+                v.offs.clear();
+                v.target = None;
+                v.waited = false;
+            }
+        }
+    }
+
+    /// After layer l's own copies are queued: reads the proxy logits, takes each row's top `n` (rank by rank, row 0 first), and copies those of layer l+1's
+    /// experts that only the RAM tier holds into its cache victims on `copy_stream` (at most `max`), recording `ev`.  The cache treats them as resident from now on,
+    /// so layer l+1's routing (and `--tail-skip`) sees them in VRAM; its experts wait for `ev` (`vpf_wait`).
+    fn vpf_issue(&mut self, l: usize, m: usize) {
+        let ne = self.m.cfg.n_expert;
+        let l1 = l + 1;
+        let (n, max) = {
+            let v = self.vpf.as_ref().unwrap();
+            v.ready.synchronize().unwrap();
+            (v.n, v.max)
+        };
+        let tops: Vec<Vec<(usize, f64)>> = {
+            let base = self.vpf.as_ref().unwrap().out.as_slice().as_ptr() as *const f32;
+            let mut row = vec![0f32; ne];
+            (0..m).map(|j| {
+                for (i, x) in row.iter_mut().enumerate() {
+                    // SAFETY: the copy kernel wrote m * ne floats at base before `ready` completed; nothing writes there until the next `vpf_launch`.
+                    *x = unsafe { std::ptr::read_volatile(base.add(j * ne + i)) };
+                }
+                route(&row, n)
+            }).collect()
+        };
+        let sizes: Vec<usize> = match self.moe_meta[l1].as_ref() {
+            Some(mt) => mt.sizes.to_vec(),
+            None => ["gate", "up", "down"].iter().map(|p| self.m.expert_bytes(&format!("blk.{l1}.ffn_{p}_exps.weight"))).collect(),
+        };
+        let total: usize = sizes.iter().sum();
+        let arena = self.cache.arena.as_ref().unwrap().ptr;
+        let mut dsts = Vec::with_capacity(max);
+        let mut srcs = Vec::with_capacity(max);
+        let mut host_srcs = Vec::with_capacity(max);
+        let mut lens = Vec::with_capacity(max);
+        let mut ahead = std::mem::take(&mut self.vpf.as_mut().unwrap().ahead);
+        let mut offs = std::mem::take(&mut self.vpf.as_mut().unwrap().offs);
+        ahead.clear();
+        offs.clear();
+        'pick: for r in 0..n {
+            for top in &tops {
+                let Some(&(e, _)) = top.get(r) else { continue };
+                if dsts.len() == max {
+                    break 'pick;
+                }
+                if self.cache.map.contains_key(&(l1, e)) || ahead.contains(&(l1, e)) {
+                    continue;
+                }
+                let Some(&off) = self.ram.at.get(&(l1, e)) else { continue };
+                if !self.cache.has_victim(l1) {
+                    break 'pick;
+                }
+                if let Some(&ri) = self.ram.ring_by_off.get(&off) {
+                    self.ram.ring_ref[ri] = true;
+                }
+                let s = self.cache.victim(l1);
+                self.cache.owner[s] = Some((l1, e));
+                self.cache.map.insert((l1, e), s);
+                self.cache.stamp[s] = self.cache.clock;
+                let region = self.ram.region.as_ref().unwrap();
+                dsts.push(arena + self.cache.slot_offset[s]);
+                srcs.push(region.dev_addr(off));
+                host_srcs.push(region.slice(off, total).as_ptr() as u64);
+                lens.push(total);
+                ahead.insert((l1, e));
+                offs.push(off);
+            }
+        }
+        let got = dsts.len() as u64;
+        if got > 0 {
+            self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, self.copy_stream.raw());
+            self.vpf.as_ref().unwrap().ev.record(Some(&self.copy_stream)).unwrap();
+            self.copy_stream.flush();
+            self.ram.served += got;
+            self.expert_uploads += 3 * got as usize;
+        }
+        let miss0 = self.cache.misses;
+        let v = self.vpf.as_mut().unwrap();
+        if got > 0 {
+            v.target = Some(l1);
+            v.waited = false;
+            v.miss0 = miss0;
+            v.copied_layers += 1;
+        }
+        v.layers += 1;
+        v.issued += got;
+        v.ahead = ahead;
+        v.offs = offs;
+        if v.layers % 2000 == 0 {
+            // the counters so far (the engine prints the session's stats line only when it is ready), for this stage's layers
+            eprintln!("verify prefetch (layers {}..{}): {} layers predicted, {} with copies, {} copied ahead, {} used ({:.1}%), {} misses left in the layers with copies",
+                      self.layers.0, self.layers.1, v.layers, v.copied_layers, v.issued, v.used, 100.0 * v.used as f64 / v.issued.max(1) as f64, v.misses_after);
         }
     }
 
@@ -9196,6 +9374,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 return;
             }
         }
+        // SHADOWZERO_VERIFY_PREFETCH: layer l+1's proxy router is queued with this layer's logits read, its copies after this layer's
+        let pf_l = ticket.is_none() && self.vpf_target(l, m);
         let t_wait = std::time::Instant::now();
         let mut vt = (vtime_on() && self.replay.on.get() && m <= MAX_VERIFY).then(std::time::Instant::now);
         // SHADOWZERO_TIMING_NO_SYNC=1 (timing only, wrong output): last time's router logits, no wait for the GPU
@@ -9215,7 +9395,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let t_woke: std::time::Instant;
         let t_routed0: std::time::Duration;
         if direct_fast {
-            self.download_mapped_into(self.bb.rl.ptr, m * ne, &mut sc.logits_flat, &|| self.shared_expert_batch(l, m));
+            self.download_mapped_into(self.bb.rl.ptr, m * ne, &mut sc.logits_flat, &|| {
+                if pf_l {
+                    self.vpf_launch(l, m);
+                }
+                self.shared_expert_batch(l, m)
+            });
             self.waits[0] += t_wait.elapsed().as_secs_f64();
             t_woke = std::time::Instant::now();
             vt_lap(&mut vt, 1);
@@ -9254,9 +9439,18 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 let early = shared_early();
                 let mut got = if early {
                     shared_done = true;
-                    self.download_mapped_with(&srcs, &|| self.shared_expert_batch(l, m))
+                    self.download_mapped_with(&srcs, &|| {
+                        if pf_l {
+                            self.vpf_launch(l, m);
+                        }
+                        self.shared_expert_batch(l, m)
+                    })
                 } else {
-                    self.download_mapped(&srcs)
+                    let got = self.download_mapped(&srcs);
+                    if pf_l {
+                        self.vpf_launch(l, m);
+                    }
+                    got
                 };
                 if want_u {
                     u_host = Some(got.remove(1));
@@ -9542,6 +9736,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 self.ctx.synchronize().unwrap();
             }
             self.ram.claimed.clear(); // the previous group's copies were waited for
+            if let Some(v) = self.vpf.as_ref().filter(|v| v.target == Some(l)) {
+                // the copies the layer before queued for this one may still be reading their RAM-tier slots: no file read takes them
+                self.ram.claimed.extend(v.offs.iter().copied());
+            }
             if cpu_pending {
                 for &off in &cpu_offs {
                     if let Some(&r) = self.ram.ring_by_off.get(&off) {
@@ -9560,6 +9758,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             for &e in &set {
                 if self.cache.map.contains_key(&(l, e)) {
                     self.cache.hits += 1;
+                    if let Some(v) = self.vpf.as_mut().filter(|v| v.target == Some(l)) {
+                        v.used += v.ahead.remove(&(l, e)) as u64;
+                    }
                     continue;
                 }
                 self.cache.misses += 1;
@@ -9588,6 +9789,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 copying.push((e, base));
             }
             vt_lap(&mut vt, 6);
+            // the experts the layer before copied ahead for this one: their kernels wait for those copies on the GPU
+            self.vpf_wait(l);
             // grouped and overlapped: each union expert once, on all of the group's tokens that route to it - the
             // resident ones while the misses copy, then (the GPU waiting for the copies) the copied ones
             // (an EXL3 matrix: `matvec_grouped_exl3_*`; `SHADOWZERO_EXL3_GROUPED=0`: its tokens go through `routed_qwen`, one token at a time)
@@ -9680,6 +9883,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 VT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 vt_report();
             }
+        }
+        self.vpf_finish(l);
+        if pf_l {
+            // this layer's copies are queued: layer l+1's likeliest misses go out behind them, while this layer's copied experts and the next layer's mixer run
+            self.vpf_issue(l, m);
         }
         if self.pipe_active {
             self.group_event.record(None).unwrap();
@@ -10221,6 +10429,9 @@ impl Stepper for GpuSession<'_, '_> {
             }
             + &self.prefetch.as_ref().map(|p| format!("; pre-gated prefetch: top {}, {} copied ahead, {} used ({:.1}%)", p.k,
                                                        p.issued, p.used, 100.0 * p.used as f64 / p.issued.max(1) as f64))
+                .unwrap_or_default()
+            + &self.vpf.as_ref().map(|v| format!("; verify prefetch: top {} (at most {} a layer), {} layers predicted, {} with copies, {} copied ahead, {} used ({:.1}%), {} misses left in the layers with copies",
+                                                  v.n, v.max, v.layers, v.copied_layers, v.issued, v.used, 100.0 * v.used as f64 / v.issued.max(1) as f64, v.misses_after))
                 .unwrap_or_default()
             + &self.pregate.as_ref().map(|p| {
                 let t = p.counts.iter().fold([0u64; 5], |a, k| std::array::from_fn(|i| a[i] + k[i]));
