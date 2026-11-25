@@ -183,7 +183,7 @@ fn spawn(cfg: &Value) -> Result<Child, String> {
         c.args(argv)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(env) = cfg.get("env").and_then(Value::as_object) {
             for (k, v) in env {
                 if let Some(v) = v.as_str() {
@@ -217,6 +217,72 @@ fn spawn(cfg: &Value) -> Result<Child, String> {
         tie_to_shadowzero(c);
     }
     started
+}
+
+/// The last lines a server wrote to stderr, kept so a server that dies says why (stderr is drained for the server's whole life: a full pipe
+/// would stop it).
+struct ErrTail(Arc<Mutex<std::collections::VecDeque<String>>>, Option<mpsc::Receiver<()>>);
+
+impl ErrTail {
+    fn drain(stderr: Option<std::process::ChildStderr>) -> Self {
+        let tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let Some(stderr) = stderr else { return Self(tail, None) };
+        let (done, ended) = mpsc::channel();
+        let keep = tail.clone();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line).trim().to_string();
+                line.clear();
+                if !text.is_empty() {
+                    let mut t = keep.lock().unwrap();
+                    t.push_back(text.chars().take(200).collect::<String>());
+                    if t.len() > 3 {
+                        t.pop_front();
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
+        Self(tail, Some(ended))
+    }
+
+    /// `error`, followed by what the server said on stderr, if anything (waits a moment for the last lines of a server that just ended).
+    fn explain(&self, error: String) -> String {
+        if let Some(ended) = &self.1 {
+            let _ = ended.recv_timeout(Duration::from_millis(500));
+        }
+        let t = self.0.lock().unwrap();
+        if t.is_empty() {
+            error
+        } else {
+            format!("{error}: {}", t.iter().cloned().collect::<Vec<_>>().join(" "))
+        }
+    }
+}
+
+/// A model often copies an element reference the way the snapshot prints it (`ref=e31`) into the browser tools, which take `e31`.
+fn bare_refs(args: &mut Value) {
+    match args {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match v {
+                    Value::String(s) if matches!(k.as_str(), "target" | "startTarget" | "endTarget" | "ref") => {
+                        let t = s.trim().trim_start_matches('[').trim_end_matches(']');
+                        if let Some(r) = t.strip_prefix("ref=") {
+                            if !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                *s = r.to_string();
+                            }
+                        }
+                    }
+                    _ => bare_refs(v),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(bare_refs),
+        _ => {}
+    }
 }
 
 /// One request and its answer (messages that are not the answer, notifications and the server's own requests, are skipped).
@@ -277,6 +343,7 @@ fn start_server(name: &str, cfg: &Value) -> Server {
             }
         }
     });
+    let errs = ErrTail::drain(child.stderr.take());
     let mut io = Io { stdin, rx, next: 1 };
     let init = rpc(
         &mut io,
@@ -286,7 +353,7 @@ fn start_server(name: &str, cfg: &Value) -> Server {
     );
     if let Err(e) = init {
         let _ = child.kill();
-        return fail(format!("initialize: {e}"));
+        return fail(errs.explain(format!("initialize: {e}")));
     }
     let _ = writeln!(
         io.stdin,
@@ -302,7 +369,7 @@ fn start_server(name: &str, cfg: &Value) -> Server {
             Ok(r) => r,
             Err(e) => {
                 let _ = child.kill();
-                return fail(format!("tools/list: {e}"));
+                return fail(errs.explain(format!("tools/list: {e}")));
             }
         };
         for t in r
@@ -436,11 +503,14 @@ pub fn call(name: &str, arguments: &Value) -> Result<McpOut, String> {
 
 fn call_raw(server: &Server, raw: &str, arguments: &Value) -> Result<McpOut, String> {
     let io = server.io.as_ref().ok_or("the server is not running")?;
-    let args = if arguments.is_object() {
+    let mut args = if arguments.is_object() {
         arguments.clone()
     } else {
         json!({})
     };
+    if raw.starts_with("browser_") {
+        bare_refs(&mut args);
+    }
     let r = rpc(
         &mut io.lock().unwrap(),
         "tools/call",
@@ -522,6 +592,22 @@ mod tests {
         assert_eq!(l[0].0, "a");
         assert!(parse_config("{}").is_err());
         assert!(parse_config("nope").is_err());
+    }
+
+    #[test]
+    fn browser_refs_lose_their_prefix() {
+        let mut a = json!({"target": "ref=e31", "element": "ref=e31 button", "fields": [{"target": "[ref=f1e2]"}, {"target": "#ref=x"}], "startTarget": "e4"});
+        bare_refs(&mut a);
+        assert_eq!(a, json!({"target": "e31", "element": "ref=e31 button", "fields": [{"target": "f1e2"}, {"target": "#ref=x"}], "startTarget": "e4"}));
+    }
+
+    #[test]
+    fn a_server_that_dies_says_why() {
+        let program = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let flag = if cfg!(windows) { "/C" } else { "-c" };
+        let s = start_server("broken", &json!({"command": program, "args": [flag, "echo no such program 1>&2"]}));
+        let e = s.error.clone().expect("it must fail");
+        assert!(e.starts_with("initialize: ") && e.contains("no such program"), "{e}");
     }
 
     #[test]

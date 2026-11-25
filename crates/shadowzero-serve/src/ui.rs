@@ -10,8 +10,17 @@ pub fn index_response() -> Response<Body> {
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-cache")
-        .body(Full::new(Bytes::from_static(INDEX_HTML.as_bytes())).boxed())
+        .body(Full::new(Bytes::from_static(index_page().as_bytes())).boxed())
         .unwrap()
+}
+
+/// `INDEX_HTML` with the media folder named where the tool rules speak of it (forward slashes: it sits inside a JavaScript string).
+fn index_page() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        let dir: String = crate::media_dir().to_string_lossy().replace('\\', "/").chars().filter(|c| !matches!(c, '"' | '<' | '>')).collect();
+        INDEX_HTML.replace("__MEDIA_DIR__", &dir)
+    })
 }
 
 pub fn monitor_response() -> Response<Body> {
@@ -196,6 +205,39 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .bubble ul, .bubble ol { margin: 5px 0 6px 1.35em; padding: 0; }
     .bubble li { margin: 3px 0; }
     .md-gap { height: 0.55em; }
+    .md-media { display: block; max-width: min(100%, 720px); max-height: 560px; height: auto; margin: 6px 0; border: 1px solid var(--border); border-radius: 0.65rem; background: var(--surface-elevated); }
+    #messages img.md-media, #messages .media-card > img, #messages .att-note img, #messages .tool-output img, .att-chip img, #bp-img { cursor: zoom-in; }
+    .model-card { display: flex; flex-direction: column; width: min(100%, 480px); margin: 6px 0; border: 1px solid var(--border); border-radius: 0.7rem; overflow: hidden; background: var(--surface-elevated); cursor: pointer; transition: border-color 0.15s ease; }
+    .model-card:hover, .model-card:focus-visible { border-color: var(--accent); outline: none; }
+    .model-thumb { display: block; width: 100%; height: auto; aspect-ratio: 8 / 5; }
+    .model-ph { display: flex; align-items: center; justify-content: center; aspect-ratio: 8 / 5; padding: 1rem; text-align: center; color: var(--text-muted); font-size: 0.85rem; background: #121622; }
+    .model-cap { display: flex; flex-direction: column; padding: 0.45rem 0.7rem; font-size: 0.82rem; overflow-wrap: anywhere; }
+    .model-cap small { color: var(--text-muted); }
+    .media-card:has(.model-card) { border: none; }
+    .ovl { position: fixed; inset: 0; z-index: 100000; display: flex; flex-direction: column; background: rgba(5, 7, 12, 0.97); outline: none; }
+    .ovl[hidden] { display: none; }
+    .ovl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.5rem; padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--border); background: var(--surface); font-size: 0.82rem; }
+    .ovl-title { font-weight: 600; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ovl-info { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .ovl-space { flex: 1; }
+    .ovl-group { display: inline-flex; align-items: center; gap: 0.25rem; }
+    .ovl-group + .ovl-group { padding-left: 0.5rem; border-left: 1px solid var(--border); }
+    .ovl-bar button, .ovl-bar .ovl-btn, .ovl-bar select { background: var(--bg); border: 1px solid var(--border); border-radius: 0.45rem; color: var(--text); font: inherit; padding: 0.28rem 0.65rem; cursor: pointer; text-decoration: none; min-width: 2rem; }
+    .ovl-bar button[hidden], .ovl-bar select[hidden], .ovl-bar input[hidden] { display: none; }
+    .ovl-bar button:hover, .ovl-bar .ovl-btn:hover { border-color: var(--accent); }
+    .ovl-bar button[aria-pressed=true] { background: var(--accent-light); border-color: var(--accent); }
+    .ovl-bar .v3d-colors button { width: 1.35rem; min-width: 1.35rem; height: 1.35rem; padding: 0; border-radius: 50%; }
+    .ovl-bar .v3d-colors button[aria-pressed=true] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--text); }
+    .lb-stage { flex: 1; position: relative; overflow: hidden; touch-action: none; }
+    .lb-stage img { position: absolute; left: 50%; top: 50%; max-width: none; transform-origin: 50% 50%; user-select: none; box-shadow: 0 12px 48px rgba(0, 0, 0, 0.5); cursor: zoom-in; }
+    .lb-stage.zoomed img { cursor: grab; }
+    .v3d-stage { flex: 1; position: relative; overflow: hidden; background: radial-gradient(ellipse at 50% 40%, #2a3145, #0b0e15 75%); }
+    .v3d-stage.light { background: radial-gradient(ellipse at 50% 40%, #ffffff, #d9dee9 80%); }
+    .v3d-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+    .v3d-stage canvas:active { cursor: grabbing; }
+    .v3d-stage canvas[hidden] { display: none; }
+    .v3d-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 2rem; text-align: center; color: var(--text-muted); pointer-events: none; }
+    .v3d-help { position: absolute; left: 0.8rem; bottom: 0.6rem; font-size: 0.74rem; color: #8b93a8; pointer-events: none; }
     .md-h { font-weight: 600; margin: 10px 0 4px; color: var(--text); }
     .md-h1 { font-size: 1.15rem; } .md-h2 { font-size: 1.05rem; }
     .reading-note { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--text-muted); font-size: 0.86rem; margin-right: 6px; font-variant-numeric: tabular-nums; }
@@ -287,6 +329,14 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .proj-new-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .proj-card { display: flex; flex-direction: column; border-radius: 0.55rem; border: 1px solid transparent; margin-bottom: 0.25rem; }
     .proj-card.open { background: rgba(255, 255, 255, 0.02); border-color: rgba(255, 255, 255, 0.05); }
+    .proj-head[draggable] { cursor: grab; }
+    .proj-grip { color: var(--text-dim); font-size: 0.7rem; letter-spacing: -0.18em; padding: 0 0.1rem 0 0.15rem; opacity: 0; transition: opacity 0.12s ease; align-self: center; user-select: none; }
+    .proj-head:hover .proj-grip, .proj-head:focus-within .proj-grip { opacity: 1; }
+    .proj-card.dragging { opacity: 0.45; }
+    .proj-card.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+    .proj-card.drop-after { box-shadow: 0 2px 0 var(--accent); }
+    .proj-sort { align-self: flex-end; background: none; border: none; color: var(--text-dim); font: inherit; font-size: 0.72rem; cursor: pointer; padding: 0.1rem 0.3rem 0.35rem; display: block; margin-left: auto; }
+    .proj-sort:hover { color: var(--text); }
     .proj-head { display: flex; align-items: center; gap: 0.2rem; padding: 0.2rem 0.25rem; min-inline-size: 0; }
     .proj-head-btn { flex: 1; min-inline-size: 0; display: flex; align-items: center; gap: 0.4rem; background: none; border: none; color: var(--text); font: inherit; font-size: 0.84rem; font-weight: 600; padding: 0.35rem 0.35rem; min-height: 28px; cursor: pointer; text-align: left; border-radius: 0.4rem; }
     .proj-head-btn:hover { background: var(--surface-hover); }
@@ -372,13 +422,27 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .set-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .set-wrap .dcard[id] { scroll-margin-top: 1rem; }
     .set-toggle { display: flex; gap: 0.5rem; align-items: center; font-size: 0.88rem; cursor: pointer; }
-    #set-mem-list { display: flex; flex-direction: column; gap: 0.3rem; }
-    .mem-item { display: flex; align-items: center; gap: 0.6rem; background: var(--bg); border: 1px solid var(--border-subtle); border-radius: 0.5rem; padding: 0.4rem 0.6rem; font-size: 0.86rem; min-inline-size: 0; }
-    .mem-item .badge { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); background: var(--accent-light); border-radius: 9999px; padding: 0.1rem 0.5rem; flex: none; }
-    .mem-item .mem-text { flex: 1; min-inline-size: 0; cursor: text; color: var(--text); }
-    .mem-item .mem-edit { flex: 1; min-inline-size: 0; background: var(--surface); border: 1px solid var(--accent); border-radius: 0.4rem; padding: 0.2rem 0.4rem; color: var(--text); font: inherit; }
-    .mem-item button { background: none; border: none; color: var(--text-dim); cursor: pointer; }
-    .mem-item button:hover { color: var(--danger); }
+    .mem-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    .mem-bar input[type=text] { flex: 1 1 220px; min-width: 0; background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.45rem 0.7rem; color: var(--text); font: inherit; font-size: 0.86rem; }
+    .mem-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+    .mem-chip { background: var(--bg); border: 1px solid var(--border); border-radius: 9999px; color: var(--text-muted); font: inherit; font-size: 0.78rem; padding: 0.28rem 0.7rem; cursor: pointer; display: inline-flex; gap: 0.4rem; align-items: center; }
+    .mem-chip[aria-pressed=true] { border-color: var(--accent); background: var(--accent-light); color: var(--text); }
+    .mem-chip b { font-weight: 600; font-variant-numeric: tabular-nums; }
+    .mem-dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--mem-c, var(--accent)); flex: none; }
+    [data-kind=user] { --mem-c: #818cf8; } [data-kind=preference] { --mem-c: #34d399; } [data-kind=project] { --mem-c: #fbbf24; } [data-kind=reference] { --mem-c: #38bdf8; }
+    #set-mem-list { display: flex; flex-direction: column; gap: 0.9rem; max-height: 62vh; overflow-y: auto; padding-right: 0.2rem; }
+    .mem-group h4 { margin: 0 0 0.4rem; font-size: 0.74rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); display: flex; align-items: center; gap: 0.45rem; }
+    .mem-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.5rem; }
+    .mem-card { display: flex; flex-direction: column; gap: 0.45rem; background: var(--bg); border: 1px solid var(--border-subtle); border-left: 3px solid var(--mem-c, var(--accent)); border-radius: 0.55rem; padding: 0.55rem 0.7rem; min-inline-size: 0; }
+    .mem-card:hover { border-color: var(--border); border-left-color: var(--mem-c, var(--accent)); }
+    .mem-text { font-size: 0.86rem; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; cursor: text; flex: 1; }
+    .mem-card textarea.mem-edit { width: 100%; min-height: 5.5rem; resize: vertical; background: var(--surface); border: 1px solid var(--accent); border-radius: 0.4rem; padding: 0.35rem 0.45rem; color: var(--text); font: inherit; font-size: 0.86rem; line-height: 1.45; }
+    .mem-foot { display: flex; align-items: center; gap: 0.5rem; font-size: 0.72rem; color: var(--text-dim); }
+    .mem-foot span { flex: 1; }
+    .mem-foot button { background: none; border: none; color: var(--text-dim); cursor: pointer; font: inherit; padding: 0 0.2rem; }
+    .mem-foot button:hover { color: var(--text); }
+    .mem-foot button.mem-del:hover { color: var(--danger); }
+    .mem-how summary { cursor: pointer; color: var(--text-muted); font-size: 0.8rem; }
     .sug { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.86rem; padding: 0.3rem 0; }
     .sug input { margin-top: 0.2rem; }
 
@@ -696,12 +760,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       color: #a7f3d0;
     }
 
-    /* Settings > Display: shorten long thinking and tool output (a click on the clipped text shows all of it) */
-    body.trunc-on .think-content { max-height: calc(var(--trunc-lines, 8) * 1.5em); overflow: hidden; }
-    body.trunc-on .tool-output { max-height: calc(var(--trunc-lines, 8) * 1.4em + 1em); overflow: hidden; }
-    body.trunc-on .think-content.clipped, body.trunc-on .tool-output.clipped { cursor: pointer; -webkit-mask-image: linear-gradient(#000 75%, transparent); mask-image: linear-gradient(#000 75%, transparent); }
-    body.trunc-on .think-content.expanded, body.trunc-on .tool-output.expanded { max-height: none; -webkit-mask-image: none; mask-image: none; overflow-y: auto; }
-    body.trunc-on .tool-output.expanded { max-height: 60vh; }
     .set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.6rem; }
     .set-grid label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.78rem; color: var(--text-muted); }
     .set-grid input[type=number] { background: var(--bg); border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.45rem 0.6rem; color: var(--text); font: inherit; font-size: 0.88rem; min-inline-size: 0; }
@@ -1436,7 +1494,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         <nav class="set-nav" aria-label="Jump to a setting">
           <a href="#set-card-persona">Persona</a>
           <a href="#set-card-sampling">Sampling</a>
-          <a href="#set-card-display">Display</a>
           <a href="#set-card-task">Task status</a>
           <a href="#set-card-tools">Tools</a>
           <a href="#set-card-pc">PC Control</a>
@@ -1458,7 +1515,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <h3>Sampling <span class="tag" id="set-samp-note"></span></h3>
           <div class="set-row">
             <select id="set-samp-preset" aria-label="Sampling preset" style="max-inline-size:100%" onchange="setSamplingPreset(this.value)">
-              <option value="focused">Focused (temperature 0.6, top-k 20, top-p 0.95): code and tools, the default</option>
+              <option value="focused">Focused (temperature 0.6, top-k 20, top-p 0.95, min-p 0.05): code and tools, the default</option>
               <option value="model">Model default (temperature 1.0, top-k 20, top-p 0.95): more varied, fewer exact answers</option>
               <option value="greedy">Greedy (always the likeliest token, repeats itself more)</option>
               <option value="custom">Custom</option>
@@ -1474,14 +1531,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
             <label>Seed (empty = random)<input type="number" id="set-samp-seed" min="0" step="1" oninput="samplingFieldChanged()"></label>
           </div>
           <p class="set-help">How ShadowZero picks each word. Greedy always takes the single likeliest token, which on a 3-bit model is what makes it circle back on itself while thinking; sampling picks among the likely ones instead, so a reply can differ each time (Regenerate asks again). The presence and repeat penalties push down tokens the reply has already used. Temperature 0 is greedy. The draft model still speeds sampled replies up, a little less than greedy ones. Applies from your next message.</p>
-        </div>
-        <div class="dcard" id="set-card-display">
-          <h3>Display <span class="tag">only how the page looks, never what the model reads</span></h3>
-          <label class="set-toggle"><input type="checkbox" id="set-collapse-tools" onchange="setCollapseTools(this.checked)"> Auto-collapse completed tool steps into one summary line</label>
-          <p class="set-help">Off by default: tool steps stay visible in chronological order between ShadowZero's replies. On: finished tool batches fold into a one-line summary that you can click to reopen.</p>
-          <label class="set-toggle"><input type="checkbox" id="set-trunc-on" onchange="setTruncOn(this.checked)"> Shorten long thinking and tool output in the chat</label>
-          <div class="set-row"><span class="set-help">Lines to show:</span> <input type="number" id="set-trunc-lines" min="2" max="60" step="1" style="width:5rem" onchange="setTruncLines(this.value)"></div>
-          <p class="set-help">Thinking shows its latest lines and tool results their first ones; click the clipped text to open all of it, click again to close it. This is only how the page draws them: ShadowZero still reads the full text.</p>
         </div>
         <div class="dcard" id="set-card-task">
           <h3>Task status <span class="tag">how a run that used tools ends</span></h3>
@@ -1509,13 +1558,19 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         <div class="dcard" id="set-card-memory">
           <h3>Memory <span class="tag" id="set-mem-count">--</span></h3>
           <label class="set-toggle"><input type="checkbox" id="set-mem-on" onchange="setMemoryOn(this.checked)"> Remember things about you between chats</label>
-          <p class="set-help">Short notes about you that ShadowZero reads at the start of every chat. It adds notes itself when you tell it something lasting about you or your work (or say "remember ..."); edit one by clicking it, delete with the cross. Kept on this PC only, in %APPDATA%\ShadowZero\memory.json. With the notes vault, a copy is kept in its Memory folder (Memory.md, to read and search; change the notes here), and when memory is full the oldest note moves to Memory/Archive.md instead of the new one being refused.</p>
+          <div class="mem-bar">
+            <input type="text" id="set-mem-search" aria-label="Search memory notes" placeholder="Search notes" oninput="renderMemory()">
+            <div class="mem-chips" id="set-mem-chips" role="group" aria-label="Show one category"></div>
+          </div>
           <div id="set-mem-list"></div>
           <div class="set-row">
-            <input type="text" id="set-mem-new" aria-label="Add a memory note" placeholder="Add a note, e.g. I prefer short answers with the code first" onkeydown="if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addMemory(); }">
+            <input type="text" id="set-mem-new" maxlength="400" aria-label="Add a memory note" placeholder="Add a note, e.g. I prefer short answers with the code first" onkeydown="if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addMemory(); }">
             <select id="set-mem-kind" aria-label="Memory category"><option value="user">about me</option><option value="preference">preference</option><option value="project">project</option><option value="reference">reference</option></select>
             <button class="dash-btn" onclick="addMemory()">Add</button>
           </div>
+          <details class="mem-how"><summary>How memory works</summary>
+            <p class="set-help">Short notes about you that ShadowZero reads at the start of every chat. It adds notes itself when you tell it something lasting about you or your work (or say "remember ..."); edit one by clicking it, delete with the cross. Kept on this PC only, in %APPDATA%\ShadowZero\memory.json. With the notes vault, a copy is kept in its Memory folder (Memory.md, to read and search; change the notes here), and when memory is full the oldest note moves to Memory/Archive.md instead of the new one being refused.</p>
+          </details>
           <div class="set-row">
             <button class="dash-btn" id="set-learn" onclick="learnFromChats()">Learn from my past chats</button>
             <span class="tag" id="set-learn-note"></span>
@@ -1663,6 +1718,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               <span aria-hidden="true">🖥️</span>
               <span id="pc-control-btn-label">PC Control: OFF</span>
             </button>
+            <button type="button" class="menu-pill-btn" id="viewer3d-btn" onclick="openViewer()" title="Open the 3-D model viewer (STL, OBJ, STEP)">
+              <span aria-hidden="true">🧊</span>
+              <span>3D Viewer</span>
+            </button>
             <!-- Regenerate -->
             <button type="button" class="menu-pill-btn" id="regen-btn" onclick="regenerateLast()" title="Throw the last reply away and ask again (with sampling on, the answer will differ). Not offered after a reply that used tools: they would run again.">
               <span>↻</span>
@@ -1796,6 +1855,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     const LEGACY_PERSONA = "You are ShadowZero, a capable AI assistant running locally on the user's Windows PC: nothing you are told leaves this machine. Be direct and accurate, keep answers as short as the question allows, and say so when you are unsure. You can use tools: read_file, glob, grep, edit_file, write_file, cmd (PowerShell), web_search and web_fetch (use these for anything current or that you are not sure of, and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. If the user asks you to take a role for a task (for example 'act as a software engineer and design this'), do that for the task. Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. For anything longer or that should outlast this chat (plans, findings, how-tos), write a note in the notes vault with note_write (markdown, kept across chats, link notes with [[name]]); find notes again with note_search and note_read. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
     const DEFAULT_PERSONA = "You are ShadowZero, a capable assistant running locally on the user's Windows PC; nothing you are told leaves this machine. Be direct and accurate, and keep answers as short as the question allows. Say so when you are unsure, and never claim you ran, tested or verified something you did not. Answer ordinary questions directly, and use tools only when the task is about files, commands or current information. Think briefly: if you notice you are repeating a point you already reasoned through, stop and commit to an answer. Use markdown and fenced code blocks for code. Reply in the user's language. If asked to take a role for a task (for example 'act as a software engineer and design this'), do that for the task.";
     const ENGINE_RULES = "Use tools for anything about files, commands or current information: web_search and web_fetch for anything current or that you are not sure of (and cite the page), and any mcp__ tools you are given. When asked to look at, test or change files, use the tools instead of describing what you would do. Give every cmd call a short description (what it does, in a few words). Your context window is small. Earlier tool outputs are shortened to a preview that says how to read them again (recall with id=N or message=N, optionally a line range or a text to search for), old turns become one-line summaries that name their messages (recall with message=N), and recall with only a text searches everything earlier (search finds files and earlier outputs by keyword, ranked by BM25 and path match). Keep pinned notes with the notes tool (the plan, the decisions, the facts you will need with file and line numbers): they are shown to you at the end of every request and never shortened. For anything longer or that should outlast this chat (plans, findings, how-tos), write a note in the notes vault with note_write (markdown, kept across chats, link notes with [[name]]); find notes again with note_search and note_read. To change code: read just the lines you need with read_file (about 100), then replace them by line number with replace_lines (give expect, a piece of the old text, so a stale number cannot overwrite the wrong lines), or use edit_file with the exact old text. After reading something you will need later, put the facts in your notes, and do not read the same part twice; after about eight reads in a row, stop reading, save your notes and make the edit. Work in small steps and finish with an answer.";
+    // how a reply shows a model or a picture (the server fills in the folder); sent with the tools, whatever the saved persona holds
+    const MEDIA_HINT = "To show the user a 3-D model, copy its .stl or .obj file into __MEDIA_DIR__ and write ![name](/v1/media/name.stl) in your reply: the chat renders it and opens it in an interactive 3-D viewer, so do not draw your own pictures of a model unless asked. Pictures copied there show the same way: ![name](/v1/media/name.png). File names there use only letters, digits, _ . and -. Show meshes (.stl, .obj), which render shaded; a .step file only previews as a wireframe of its edges, so show one only when asked or when there is no mesh.";
     let currentPersona = localStorage.getItem('shadow_persona') || DEFAULT_PERSONA;
     {
       const saved = currentPersona.trim();
@@ -2011,8 +2072,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         { l: 'Edit the persona', d: 'the system prompt of this assistant', r: () => openPersonaModal() },
         { l: 'Reset the persona', d: 'back to the built-in default', r: () => resetPersonaSetting() },
         { l: 'Toggle tools', d: 'let the assistant call tools or not', r: () => toggleTools() },
+        { l: '3-D model viewer', d: 'open an STL, OBJ or STEP file and look around it', r: () => openViewer() },
         { l: 'Toggle PC Control', d: 'allow or revoke screen, mouse, keyboard, and window control (Ctrl+Alt+Esc stops anytime)', r: () => togglePcControl() },
-        { l: 'Toggle auto-collapse tool steps', d: 'keep tool step lists expanded or fold completed batches', r: () => setCollapseTools(!collapseTools) },
         { l: 'Toggle the finish pass', d: 'the closing answer after the tool steps', r: () => setFinishOn(!finishOn) },
         { l: 'Toggle memory', d: 'what the assistant remembers about you', r: () => setMemoryOn(!memoryOn) }
       ];
@@ -2687,16 +2748,521 @@ canvas.spark { width: 100%; height: 64px; display: block; }
 
     // A small Markdown subset, escape-first: everything the model wrote is HTML-escaped before any tag is added, so model
     // output can never inject markup.  Fenced code, inline code, bold, italics, headings, bullet and numbered lists.
+    // `![alt](/v1/media/name.png)` in a reply: the server's own media files only (what the agent copies into outputs\ and /v1/media serves), a
+    // localhost prefix allowed; matched on the escaped text, so `alt` is already escaped and the url can only be this path.  A 3-D model file
+    // shows as a model card, also when written as a plain link.
+    const MD_MEDIA = /(!?)\[([^\]\n]*)\]\((?:https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)?(\/v1\/media\/[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|gif|mp4|webm|stl|obj|step|stp))\)(?:[ \t]*[.,;|·•–—]+(?=[ \t]*(?:$|!?\[[^\]\n]*\]\((?:https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)?\/v1\/media\/)))?/gi;
+    function mdMediaHtml(bang, alt, url) {
+      if (/\.(stl|obj|step|stp)$/i.test(url)) return modelCardHtml(alt, url);
+      if (!bang) return null;
+      if (/\.(mp4|webm)$/i.test(url)) return `<video class="md-media" controls playsinline preload="metadata" src="${url}"></video>`;
+      return `<img class="md-media" src="${url}" alt="${alt}" title="Click to enlarge" tabindex="0" loading="lazy" decoding="async">`;
+    }
+
+    // ---- picture viewer: a click on a picture in the chat opens it over the page; wheel zooms at the pointer, drag moves, arrows step through the
+    // chat's pictures, Esc or a click beside the picture closes
+    const LB_PICTURES = '#messages img.md-media, #messages .media-card > img, #messages .att-note img, #messages .tool-output img, .att-chip img, #bp-img';
+    let lb = null;
+    function lbBuild() {
+      const root = document.createElement('div');
+      root.id = 'lightbox'; root.className = 'ovl'; root.hidden = true; root.tabIndex = -1;
+      root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', 'Picture viewer');
+      root.innerHTML = '<div class="ovl-bar"><span class="ovl-title"></span><span class="ovl-info"></span><span class="ovl-space"></span>' +
+        '<button type="button" data-lb="prev" title="Previous picture (Left arrow)">&#8592;</button><button type="button" data-lb="next" title="Next picture (Right arrow)">&#8594;</button>' +
+        '<button type="button" data-lb="out" title="Zoom out (-)">&#8722;</button><button type="button" data-lb="fit" title="Fit to window (0)">Fit</button>' +
+        '<button type="button" data-lb="full" title="Actual size (1)">100%</button><button type="button" data-lb="in" title="Zoom in (+)">+</button>' +
+        '<a class="ovl-btn" data-lb="save" download>Save</a><button type="button" data-lb="close" title="Close (Esc)" aria-label="Close">&#10005;</button></div>' +
+        '<div class="lb-stage"><img alt="" draggable="false"></div>';
+      document.body.appendChild(root);
+      const stage = root.querySelector('.lb-stage'), img = stage.querySelector('img');
+      lb = { root, stage, img, list: [], at: 0, s: 1, x: 0, y: 0, fit: 1, back: null };
+      img.addEventListener('load', () => { lbFit(); root.querySelector('.ovl-info').textContent = img.naturalWidth + ' × ' + img.naturalHeight; });
+      root.addEventListener('click', e => {
+        const b = e.target.closest('[data-lb]');
+        if (!b) return;
+        const a = b.dataset.lb;
+        if (a === 'close') lbClose(); else if (a === 'prev') lbStep(-1); else if (a === 'next') lbStep(1);
+        else if (a === 'in') lbZoom(1.4); else if (a === 'out') lbZoom(1 / 1.4); else if (a === 'fit') lbFit(); else if (a === 'full') lbZoom(1 / lb.s);
+      });
+      stage.addEventListener('wheel', e => { e.preventDefault(); lbZoom(Math.exp(-e.deltaY * 0.0016), e.clientX, e.clientY); }, { passive: false });
+      let drag = null;
+      stage.addEventListener('pointerdown', e => { if (e.button !== 0) return; drag = { x: e.clientX, y: e.clientY, ox: lb.x, oy: lb.y, moved: false, onImg: e.target === img }; stage.setPointerCapture(e.pointerId); });
+      stage.addEventListener('pointermove', e => {
+        if (!drag) return;
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+        if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+        if (drag.moved) { lb.x = drag.ox + dx; lb.y = drag.oy + dy; lbPaint(); }
+      });
+      stage.addEventListener('pointerup', () => { if (drag && !drag.moved && !drag.onImg) lbClose(); drag = null; });
+      stage.addEventListener('pointercancel', () => { drag = null; });
+      stage.addEventListener('dblclick', e => { if (lb.s > lb.fit * 1.01) lbFit(); else lbZoom(Math.max(1 / lb.s, 2), e.clientX, e.clientY); });
+      window.addEventListener('resize', () => { if (!root.hidden) lbFit(); });
+    }
+    function lbPaint() { lb.img.style.transform = `translate(-50%, -50%) translate(${lb.x}px, ${lb.y}px) scale(${lb.s})`; lb.stage.classList.toggle('zoomed', lb.s > lb.fit * 1.01); }
+    function lbFit() {
+      const w = lb.img.naturalWidth || 1, h = lb.img.naturalHeight || 1;
+      lb.fit = Math.min((lb.stage.clientWidth - 32) / w, (lb.stage.clientHeight - 32) / h, 1);
+      lb.s = lb.fit; lb.x = 0; lb.y = 0; lbPaint();
+    }
+    // zoom by `f`, keeping the point under (cx, cy) where it is
+    function lbZoom(f, cx, cy) {
+      const r = lb.stage.getBoundingClientRect();
+      const px = (cx === undefined ? r.left + r.width / 2 : cx) - r.left - r.width / 2, py = (cy === undefined ? r.top + r.height / 2 : cy) - r.top - r.height / 2;
+      const s = Math.max(lb.fit * 0.5, Math.min(12, lb.s * f)), k = s / lb.s;
+      lb.x = px - (px - lb.x) * k; lb.y = py - (py - lb.y) * k; lb.s = s;
+      if (lb.s <= lb.fit) { lb.x = 0; lb.y = 0; }
+      lbPaint();
+    }
+    function lbShow(i) {
+      lb.at = (i + lb.list.length) % lb.list.length;
+      const it = lb.list[lb.at];
+      lb.img.src = it.src; lb.img.alt = it.name;
+      if (lb.img.complete && lb.img.naturalWidth) lbFit();
+      lb.root.querySelector('.ovl-title').textContent = it.name + (lb.list.length > 1 ? `  (${lb.at + 1} of ${lb.list.length})` : '');
+      const save = lb.root.querySelector('[data-lb="save"]');
+      save.href = it.src; save.setAttribute('download', it.file);
+      lb.root.querySelectorAll('[data-lb="prev"], [data-lb="next"]').forEach(b => { b.hidden = lb.list.length < 2; });
+    }
+    function lbStep(d) { if (lb.list.length > 1) lbShow(lb.at + d); }
+    function lbItem(el) {
+      const src = el.currentSrc || el.src;
+      const m = /\/v1\/media\/([^?#]+)/.exec(src), ext = (/^data:image\/(\w+)/.exec(src) || [])[1];
+      const file = m ? m[1] : 'picture.' + (ext === 'jpeg' ? 'jpg' : ext || 'png');
+      return { src, file, name: el.getAttribute('alt') && el.getAttribute('alt') !== 'Generated image preview' ? el.getAttribute('alt') : file };
+    }
+    function openLightbox(el) {
+      if (!lb) lbBuild();
+      const seen = new Set();
+      lb.list = Array.from(document.querySelectorAll(LB_PICTURES)).concat(el).map(lbItem).filter(i => i.src && !seen.has(i.src) && seen.add(i.src));
+      const src = el.currentSrc || el.src;
+      lb.back = document.activeElement;
+      lb.root.hidden = false;
+      lbShow(Math.max(0, lb.list.findIndex(i => i.src === src)));
+      lb.root.focus();
+    }
+    function lbClose() { if (!lb || lb.root.hidden) return; lb.root.hidden = true; lb.img.removeAttribute('src'); if (lb.back && lb.back.focus) lb.back.focus(); }
+
+    // ---- 3-D viewer (WebGL2, no libraries): STL and OBJ meshes shaded with creased smooth normals and their feature edges, STEP files as wireframes;
+    // orbit / pan / zoom, set views, a section cut, and a supersampled PNG of the view
+    const MODEL_URL = /\.(stl|obj|step|stp)$/i;
+    function modelFromBuffer(name, buf) {
+      const ext = name.split('.').pop().toLowerCase();
+      if (ext === 'stl' || ext === 'obj') {
+        const m = ext === 'stl' ? parseSTL(buf) : parseOBJ(new TextDecoder().decode(buf));
+        if (!m.tris.length) throw new Error('no triangles found');
+        return { name, kind: m.kind, tris: m.tris };
+      }
+      const m = parseSTEP(new TextDecoder().decode(buf));
+      if (!m.edges.length) throw new Error('no edges found');
+      return { name, kind: 'STEP wireframe', lines: Float32Array.from(m.edges.flat()), units: m.units };
+    }
+    // vertices welded, a normal for each corner (smooth where faces meet at under 35 degrees, a crease above that), the edges to draw (over 28 degrees, or open)
+    function prepModel(model) {
+      if (model.prep) return model.prep;
+      const src = model.tris || model.lines;
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < src.length; i++) { const v = src[i], c = i % 3; if (v < lo[c]) lo[c] = v; if (v > hi[c]) hi[c] = v; }
+      if (!lo.every(Number.isFinite) || !hi.every(Number.isFinite)) throw new Error('the file holds coordinates that are not numbers');
+      const mid = [0, 1, 2].map(c => (lo[c] + hi[c]) / 2), size = [0, 1, 2].map(c => hi[c] - lo[c]);
+      const radius = Math.hypot(...size) / 2 || 1;
+      // centred on the origin: large coordinates would lose precision in the shader
+      const pos = new Float32Array(src.length);
+      for (let i = 0; i < src.length; i++) pos[i] = src[i] - mid[i % 3];
+      const prep = { pos, size, radius, mid, lo, hi, nrm: null, edges: null, triangles: model.tris ? src.length / 9 : 0 };
+      if (!model.tris) { prep.edges = pos; return (model.prep = prep); }
+      const nT = prep.triangles, nrm = new Float32Array(nT * 9), fn = new Float32Array(nT * 3), un = new Float32Array(nT * 3);
+      for (let f = 0; f < nT; f++) {
+        const o = f * 9;
+        const ax = pos[o + 3] - pos[o], ay = pos[o + 4] - pos[o + 1], az = pos[o + 5] - pos[o + 2];
+        const bx = pos[o + 6] - pos[o], by = pos[o + 7] - pos[o + 1], bz = pos[o + 8] - pos[o + 2];
+        const x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx, l = Math.hypot(x, y, z) || 1;
+        fn[f * 3] = x; fn[f * 3 + 1] = y; fn[f * 3 + 2] = z; un[f * 3] = x / l; un[f * 3 + 1] = y / l; un[f * 3 + 2] = z / l;
+      }
+      if (nT > 1500000) {   // too big to weld without stalling the page: flat shading, no edges
+        for (let f = 0; f < nT; f++) for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) nrm[f * 9 + k * 3 + c] = un[f * 3 + c];
+        prep.nrm = nrm; prep.edges = new Float32Array(0);
+        return (model.prep = prep);
+      }
+      const q = 2e5 / (radius * 2), ids = new Map(), vid = new Int32Array(nT * 3), first = [];
+      for (let i = 0; i < nT * 3; i++) {
+        const key = Math.round(pos[i * 3] * q) + ',' + Math.round(pos[i * 3 + 1] * q) + ',' + Math.round(pos[i * 3 + 2] * q);
+        let v = ids.get(key);
+        if (v === undefined) { v = first.length; ids.set(key, v); first.push(i); }
+        vid[i] = v;
+      }
+      const nV = first.length, start = new Int32Array(nV + 1), faces = new Int32Array(nT * 3);
+      for (let i = 0; i < nT * 3; i++) start[vid[i] + 1]++;
+      for (let v = 0; v < nV; v++) start[v + 1] += start[v];
+      const fill = start.slice(0, nV);
+      for (let i = 0; i < nT * 3; i++) faces[fill[vid[i]]++] = (i / 3) | 0;
+      const SMOOTH = Math.cos(35 * Math.PI / 180), SHARP = Math.cos(28 * Math.PI / 180);
+      for (let i = 0; i < nT * 3; i++) {
+        const f = (i / 3) | 0, v = vid[i];
+        let x = 0, y = 0, z = 0;
+        for (let k = start[v]; k < start[v + 1]; k++) {
+          const g = faces[k];
+          if (un[g * 3] * un[f * 3] + un[g * 3 + 1] * un[f * 3 + 1] + un[g * 3 + 2] * un[f * 3 + 2] > SMOOTH) { x += fn[g * 3]; y += fn[g * 3 + 1]; z += fn[g * 3 + 2]; }
+        }
+        const l = Math.hypot(x, y, z);
+        if (l > 0) { nrm[i * 3] = x / l; nrm[i * 3 + 1] = y / l; nrm[i * 3 + 2] = z / l; } else for (let c = 0; c < 3; c++) nrm[i * 3 + c] = un[f * 3 + c];
+      }
+      const seen = new Map(), lines = [];
+      const line = (i, j) => { for (let c = 0; c < 3; c++) lines.push(pos[i * 3 + c]); for (let c = 0; c < 3; c++) lines.push(pos[j * 3 + c]); };
+      for (let f = 0; f < nT; f++) for (let k = 0; k < 3; k++) {
+        const i = f * 3 + k, j = f * 3 + (k + 1) % 3, a = vid[i], b = vid[j];
+        if (a === b) continue;
+        const key = a < b ? a * nV + b : b * nV + a, e = seen.get(key);
+        if (e === undefined) seen.set(key, { f, i, j, n: 1 });
+        else { e.n++; if (e.n === 2 && un[e.f * 3] * un[f * 3] + un[e.f * 3 + 1] * un[f * 3 + 1] + un[e.f * 3 + 2] * un[f * 3 + 2] < SHARP) line(e.i, e.j); }
+      }
+      for (const e of seen.values()) if (e.n === 1) line(e.i, e.j);
+      prep.nrm = nrm; prep.edges = Float32Array.from(lines);
+      return (model.prep = prep);
+    }
+    const V3D_VS = `#version 300 es
+in vec3 aPos; in vec3 aNrm; uniform mat4 uView, uProj; out vec3 vN, vE, vP;
+void main() { vec4 e = uView * vec4(aPos, 1.0); vE = e.xyz; vN = mat3(uView) * aNrm; vP = aPos; gl_Position = uProj * e; }`;
+    const V3D_FS = `#version 300 es
+precision highp float;
+in vec3 vN, vE, vP; uniform vec3 uColor, uUp, uAxis; uniform float uCut; uniform int uLine; out vec4 o;
+void main() {
+  if (dot(vP, uAxis) > uCut) discard;
+  if (uLine == 1) { o = vec4(uColor, 1.0); return; }
+  vec3 base = pow(uColor, vec3(2.2));
+  if (!gl_FrontFacing && dot(uAxis, uAxis) > 0.0) { o = vec4(0.86, 0.42, 0.24, 1.0); return; }   // inside surfaces opened by the cut
+  vec3 N = normalize(vN), V = normalize(-vE);
+  if (dot(N, V) < 0.0) N = -N;
+  vec3 amb = mix(vec3(0.10, 0.09, 0.09), vec3(0.36, 0.40, 0.46), 0.5 + 0.5 * dot(N, uUp));
+  vec3 L1 = normalize(vec3(-0.45, 0.62, 0.64)), L2 = normalize(vec3(0.78, 0.12, 0.42)), L3 = normalize(vec3(0.15, -0.55, 0.35));
+  vec3 c = base * (amb + max(dot(N, L1), 0.0) * vec3(0.82, 0.79, 0.74) + max(dot(N, L2), 0.0) * vec3(0.20, 0.24, 0.32) + max(dot(N, L3), 0.0) * vec3(0.10));
+  c += pow(max(dot(N, normalize(L1 + V)), 0.0), 56.0) * 0.30 + pow(max(dot(N, normalize(L2 + V)), 0.0), 18.0) * 0.06;
+  c += pow(1.0 - max(dot(N, V), 0.0), 3.0) * vec3(0.07, 0.09, 0.13);
+  c = c / (1.0 + 0.16 * c) * 1.08;
+  o = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+    function glScene(canvas, opts) {
+      const gl = canvas.getContext('webgl2', Object.assign({ alpha: true, antialias: true, premultipliedAlpha: true }, opts || {}));
+      if (!gl) throw new Error('this browser has no WebGL2');
+      let prog = null, loc = null, bufs = null, model = null;
+      const build = () => {
+        const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s)); return s; };
+        prog = gl.createProgram();
+        gl.attachShader(prog, sh(gl.VERTEX_SHADER, V3D_VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, V3D_FS));
+        gl.bindAttribLocation(prog, 0, 'aPos'); gl.bindAttribLocation(prog, 1, 'aNrm');
+        gl.linkProgram(prog);
+        loc = {};
+        for (const n of ['uView', 'uProj', 'uColor', 'uUp', 'uAxis', 'uCut', 'uLine']) loc[n] = gl.getUniformLocation(prog, n);
+      };
+      const vao = (pos, nrm) => {
+        const a = gl.createVertexArray(); gl.bindVertexArray(a);
+        const made = [];
+        [pos, nrm].forEach((data, i) => { if (!data) return; const b = gl.createBuffer(); made.push(b); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 0, 0); });
+        gl.bindVertexArray(null);
+        return { a, made, n: pos.length / 3 };
+      };
+      const drop = () => { if (!bufs) return; for (const v of [bufs.mesh, bufs.edges]) if (v) { gl.deleteVertexArray(v.a); v.made.forEach(b => gl.deleteBuffer(b)); } bufs = null; };
+      const upload = () => {
+        if (!prog) build();
+        drop();
+        const p = prepModel(model);
+        bufs = { mesh: p.nrm ? vao(p.pos, p.nrm) : null, edges: p.edges.length ? vao(p.edges, null) : null };
+      };
+      canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+      canvas.addEventListener('webglcontextrestored', () => { prog = null; bufs = null; if (model) upload(); });
+      return {
+        gl,
+        set(m) { model = m; upload(); },
+        // view: {az, el (degrees), zoom, pan: [x, y] (in model units on the screen plane), edges, color: [r,g,b], light (light background), cut: null | {axis, at (0..1)}}
+        draw(view) {
+          const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+          gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          if (!bufs) return;
+          const p = prepModel(model), R = p.radius;
+          const a = view.az * Math.PI / 180, e = view.el * Math.PI / 180;
+          const r = [Math.cos(a), Math.sin(a), 0], u = [-Math.sin(a) * Math.sin(e), Math.cos(a) * Math.sin(e), Math.cos(e)], f = [-Math.sin(a) * Math.cos(e), Math.cos(a) * Math.cos(e), -Math.sin(e)];
+          const tan = Math.tan(14 * Math.PI / 180), aspect = w / h, dist = R / Math.sin(Math.atan(tan * Math.min(1, aspect))) * 1.02 / view.zoom;
+          const t = [0, 1, 2].map(i => r[i] * view.pan[0] + u[i] * view.pan[1]), dot = (x, y) => x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+          const V = new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -dot(r, t), -dot(u, t), dot(f, t) - dist, 1]);
+          const near = Math.max(dist - 2.5 * R, R * 0.002), far = dist + 2.5 * R + Math.hypot(...view.pan);
+          const P = new Float32Array([1 / (tan * aspect), 0, 0, 0, 0, 1 / tan, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
+          gl.useProgram(prog); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+          gl.uniformMatrix4fv(loc.uView, false, V); gl.uniformMatrix4fv(loc.uProj, false, P);
+          gl.uniform3f(loc.uUp, r[2], u[2], -f[2]);
+          const axis = [0, 0, 0];
+          let cut = 1;
+          // the half that goes is the one nearer the isometric view (+X, -Y, +Z), so the cut faces the eye
+          if (view.cut) { const c = view.cut.axis, s = c === 1 ? -1 : 1; axis[c] = s; cut = s * (-p.size[c] / 2 + p.size[c] * view.cut.at) + R * 1e-5; }
+          gl.uniform3fv(loc.uAxis, axis); gl.uniform1f(loc.uCut, cut);
+          if (bufs.mesh) {
+            gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+            gl.uniform1i(loc.uLine, 0); gl.uniform3fv(loc.uColor, view.color);
+            gl.bindVertexArray(bufs.mesh.a); gl.drawArrays(gl.TRIANGLES, 0, bufs.mesh.n);
+            gl.disable(gl.POLYGON_OFFSET_FILL);
+          }
+          if (bufs.edges && (view.edges || !bufs.mesh)) {
+            gl.uniform1i(loc.uLine, 1);
+            gl.uniform3fv(loc.uColor, bufs.mesh ? view.color.map(c => c * 0.28) : view.light ? [0.1, 0.2, 0.35] : [0.62, 0.76, 1.0]);
+            gl.vertexAttrib3f(1, 0, 0, 1);
+            gl.bindVertexArray(bufs.edges.a); gl.drawArrays(gl.LINES, 0, bufs.edges.n);
+          }
+          gl.bindVertexArray(null);
+        }
+      };
+    }
+    const V3D_VIEWS = { iso: [35, 30], front: [0, 0], top: [0, 90], right: [90, 0] };
+    const V3D_COLORS = [['Steel', '#aab4c8'], ['Indigo', '#7c83f2'], ['Clay', '#d99a6c'], ['Green', '#6fc49a'], ['Graphite', '#6a7080']];
+    const hexRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+    const defaultView = () => ({ az: 35, el: 30, zoom: 1, pan: [0, 0], edges: true, color: hexRgb(V3D_COLORS[0][1]), light: false, cut: null });
+    // a picture of a model, drawn `ss` times larger and scaled down (smooth edges), on a gradient background: a canvas of w x h
+    let v3dOff = null;
+    function paintModel(model, view, w, h, ss) {
+      if (!v3dOff || v3dOff.scene.gl.isContextLost()) { const c = document.createElement('canvas'); v3dOff = { canvas: c, scene: glScene(c, { antialias: false, preserveDrawingBuffer: true }), model: null }; }
+      const { canvas, scene } = v3dOff, max = Math.min(4096, scene.gl.getParameter(scene.gl.MAX_RENDERBUFFER_SIZE));
+      const k = Math.min(ss, max / Math.max(w, h));
+      canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
+      if (v3dOff.model !== model) { scene.set(model); v3dOff.model = model; }
+      scene.draw(view);
+      const out = document.createElement('canvas'); out.width = w; out.height = h;
+      const g = out.getContext('2d'), bg = g.createRadialGradient(w / 2, h * 0.42, 0, w / 2, h * 0.42, Math.max(w, h) * 0.75);
+      bg.addColorStop(0, view.light ? '#ffffff' : '#2a3145'); bg.addColorStop(1, view.light ? '#dfe3ec' : '#0d1018');
+      g.fillStyle = bg; g.fillRect(0, 0, w, h);
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+      g.drawImage(canvas, 0, 0, w, h);
+      return out;
+    }
+
+    let v3d = null;
+    function v3dBuild() {
+      const root = document.createElement('div');
+      root.id = 'viewer3d'; root.className = 'ovl'; root.hidden = true; root.tabIndex = -1;
+      root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', '3-D model viewer');
+      root.innerHTML = '<div class="ovl-bar"><span class="ovl-title">3-D viewer</span><span class="ovl-info"></span><span class="ovl-space"></span>' +
+        '<span class="ovl-group"><button type="button" data-view="iso">Iso</button><button type="button" data-view="front">Front</button><button type="button" data-view="top">Top</button><button type="button" data-view="right">Right</button><button type="button" data-v="fit" title="Fit (F)">Fit</button></span>' +
+        '<span class="ovl-group"><button type="button" data-v="edges" aria-pressed="true">Edges</button><button type="button" data-v="cut" aria-pressed="false" title="Cut the model open">Section</button>' +
+        '<select data-v="axis" aria-label="Section axis" hidden><option value="0">X</option><option value="1" selected>Y</option><option value="2">Z</option></select><input type="range" data-v="at" min="0" max="1000" value="500" aria-label="Section position" hidden></span>' +
+        '<span class="ovl-group v3d-colors">' + V3D_COLORS.map((c, i) => `<button type="button" data-color="${c[1]}" title="${c[0]}" aria-label="${c[0]}" aria-pressed="${i === 0}" style="background:${c[1]}"></button>`).join('') + '</span>' +
+        '<span class="ovl-group"><button type="button" data-v="light" aria-pressed="false">Light</button><button type="button" data-v="png" title="Save this view as a high-resolution PNG">Save PNG</button><button type="button" data-v="open">Open file&#8230;</button></span>' +
+        '<button type="button" data-v="close" title="Close (Esc)" aria-label="Close">&#10005;</button></div>' +
+        '<div class="v3d-stage"><canvas></canvas><div class="v3d-msg"></div><div class="v3d-help">Drag to rotate &middot; right-drag or Shift-drag to move &middot; wheel to zoom &middot; double-click to fit &middot; drop a file to open it</div></div>' +
+        '<input type="file" accept=".stl,.obj,.step,.stp" hidden>';
+      document.body.appendChild(root);
+      const stage = root.querySelector('.v3d-stage'), canvas = stage.querySelector('canvas'), file = root.querySelector('input[type=file]');
+      v3d = { root, stage, canvas, scene: null, model: null, view: defaultView(), pending: 0, back: null, token: 0 };
+      new ResizeObserver(() => v3dDraw()).observe(stage);
+      root.addEventListener('click', e => {
+        const b = e.target.closest('button');
+        if (!b) return;
+        const v = v3d.view;
+        if (b.dataset.view) { [v.az, v.el] = V3D_VIEWS[b.dataset.view]; v.pan = [0, 0]; v.zoom = 1; }
+        else if (b.dataset.color) { v.color = hexRgb(b.dataset.color); root.querySelectorAll('[data-color]').forEach(x => x.setAttribute('aria-pressed', x === b)); }
+        else if (b.dataset.v === 'fit') { v.pan = [0, 0]; v.zoom = 1; }
+        else if (b.dataset.v === 'edges') { v.edges = !v.edges; b.setAttribute('aria-pressed', v.edges); }
+        else if (b.dataset.v === 'cut') { v.cut = v.cut ? null : v3dCut(); b.setAttribute('aria-pressed', !!v.cut); root.querySelectorAll('[data-v="axis"], [data-v="at"]').forEach(x => { x.hidden = !v.cut; }); }
+        else if (b.dataset.v === 'light') { v.light = !v.light; b.setAttribute('aria-pressed', v.light); stage.classList.toggle('light', v.light); }
+        else if (b.dataset.v === 'png') v3dSave();
+        else if (b.dataset.v === 'open') file.click();
+        else if (b.dataset.v === 'close') v3dClose();
+        v3dDraw();
+      });
+      root.addEventListener('input', e => { if (v3d.view.cut && e.target.matches('[data-v="axis"], [data-v="at"]')) { v3d.view.cut = v3dCut(); v3dDraw(); } });
+      file.addEventListener('change', () => { if (file.files[0]) v3dFile(file.files[0]); file.value = ''; });
+      // a file dropped on the viewer opens here and is not attached to the message
+      for (const t of ['dragenter', 'dragover', 'dragleave', 'drop']) root.addEventListener(t, e => {
+        e.preventDefault(); e.stopPropagation();
+        if (t === 'drop' && e.dataTransfer.files[0]) v3dFile(e.dataTransfer.files[0]);
+      });
+      const pts = new Map();
+      let span = 0;
+      canvas.addEventListener('contextmenu', e => e.preventDefault());
+      canvas.addEventListener('pointerdown', e => { pts.set(e.pointerId, [e.clientX, e.clientY]); canvas.setPointerCapture(e.pointerId); span = 0; });
+      const lift = e => { pts.delete(e.pointerId); span = 0; };
+      canvas.addEventListener('pointerup', lift); canvas.addEventListener('pointercancel', lift);
+      canvas.addEventListener('pointermove', e => {
+        const was = pts.get(e.pointerId);
+        if (!was || !v3d.model) return;
+        const dx = e.clientX - was[0], dy = e.clientY - was[1], v = v3d.view;
+        pts.set(e.pointerId, [e.clientX, e.clientY]);
+        if (pts.size === 2) {   // two fingers: apart or together zooms, moving them moves the model (each finger's event is half of the move)
+          const [p, q] = [...pts.values()], d = Math.hypot(p[0] - q[0], p[1] - q[1]);
+          if (span) v3dZoom(d / span);
+          span = d;
+          const k = prepModel(v3d.model).radius * 2.1 / v.zoom / Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight)) / 2;
+          v.pan = [v.pan[0] - dx * k, v.pan[1] + dy * k];
+        }
+        else if (e.shiftKey || (e.buttons & 6)) { const k = prepModel(v3d.model).radius * 2.1 / v.zoom / Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight)); v.pan = [v.pan[0] - dx * k, v.pan[1] + dy * k]; }
+        else { v.az = v.az - dx * 0.4; v.el = Math.max(-90, Math.min(90, v.el + dy * 0.4)); }
+        v3dDraw();
+      });
+      canvas.addEventListener('wheel', e => { e.preventDefault(); v3dZoom(Math.exp(-e.deltaY * 0.0012)); v3dDraw(); }, { passive: false });
+      canvas.addEventListener('dblclick', () => { v3d.view.pan = [0, 0]; v3d.view.zoom = 1; v3dDraw(); });
+    }
+    function v3dCut() { return { axis: Number(v3d.root.querySelector('[data-v="axis"]').value), at: Number(v3d.root.querySelector('[data-v="at"]').value) / 1000 }; }
+    function v3dZoom(f) { v3d.view.zoom = Math.max(0.2, Math.min(60, v3d.view.zoom * f)); }
+    function v3dDraw() {
+      if (!v3d || v3d.root.hidden || v3d.pending) return;
+      v3d.pending = requestAnimationFrame(() => {
+        v3d.pending = 0;
+        if (!v3d.scene || !v3d.model) return;
+        const dpr = Math.min(2, window.devicePixelRatio || 1), c = v3d.canvas;
+        const w = Math.max(1, Math.round(v3d.stage.clientWidth * dpr)), h = Math.max(1, Math.round(v3d.stage.clientHeight * dpr));
+        if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+        v3d.scene.draw(v3d.view);
+      });
+    }
+    function v3dMessage(text) { v3d.root.querySelector('.v3d-msg').textContent = text; }
+    function v3dShow(model) {
+      if (!v3d.scene) v3d.scene = glScene(v3d.canvas);
+      v3d.scene.set(model);
+      v3d.model = model;
+      const p = prepModel(model), n = x => Number(x.toPrecision(4));
+      v3d.root.querySelector('.ovl-title').textContent = model.name;
+      v3d.root.querySelector('.ovl-info').textContent = (p.triangles ? p.triangles.toLocaleString() + ' triangles' : model.kind) + '  ·  ' + p.size.map(n).join(' × ') + (model.units && model.units !== 'not stated' ? ' ' + model.units : '');
+      v3d.canvas.hidden = false;
+      v3dMessage('');
+      v3dDraw();
+    }
+    // opens the viewer: on a model already read, on a /v1/media address, or empty (open or drop a file)
+    async function openViewer(what) {
+      if (!v3d) v3dBuild();
+      if (v3d.root.hidden) v3d.back = document.activeElement;
+      v3d.root.hidden = false;
+      v3d.root.focus();
+      if (!what) { if (!v3d.model) { v3d.canvas.hidden = true; v3dMessage('Drop an STL, OBJ or STEP file here, or use Open file…'); } else v3dDraw(); return; }
+      const token = ++v3d.token;
+      Object.assign(v3d.view, { az: 35, el: 30, zoom: 1, pan: [0, 0] });
+      v3d.canvas.hidden = true;
+      v3dMessage('Reading the model…');
+      try {
+        const model = typeof what === 'string' ? await fetchModel(what) : what;
+        if (token !== v3d.token) return;
+        await new Promise(r => setTimeout(r, 30));   // let the message paint before a large mesh is prepared
+        v3dShow(model);
+      } catch (e) { if (token === v3d.token) { v3d.model = null; v3d.canvas.hidden = true; v3dMessage('Could not show this model: ' + e.message); } }
+    }
+    async function v3dFile(f) {
+      if (!MODEL_URL.test(f.name)) { v3dMessage('Only STL, OBJ and STEP files open here.'); return; }
+      try { openViewer(modelFromBuffer(f.name, await f.arrayBuffer())); }
+      catch (e) { v3d.model = null; v3d.canvas.hidden = true; v3dMessage('Could not read ' + f.name + ': ' + e.message); }
+    }
+    function v3dClose() { if (!v3d || v3d.root.hidden) return; v3d.token++; v3d.root.hidden = true; if (v3d.back && v3d.back.focus) v3d.back.focus(); }
+    function v3dSave() {
+      if (!v3d.model) return;
+      const aspect = Math.max(0.5, Math.min(2.4, v3d.stage.clientWidth / Math.max(1, v3d.stage.clientHeight)));
+      const w = aspect >= 1 ? 3200 : Math.round(3200 * aspect), h = aspect >= 1 ? Math.round(3200 / aspect) : 3200;
+      paintModel(v3d.model, v3d.view, w, h, 2).toBlob(blob => {
+        if (!blob) { v3dMessage('The picture could not be made.'); return; }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob); a.download = v3d.model.name.replace(/\.[^.]+$/, '') + '_view.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      }, 'image/png');
+    }
+    async function fetchModel(url) {
+      const r = await fetch(url, { cache: 'no-cache' });
+      if (!r.ok) throw new Error(r.status === 404 ? 'the file is not in the outputs folder' : 'the server answered ' + r.status);
+      return modelFromBuffer(url.split('/').pop(), await r.arrayBuffer());
+    }
+
+    // ---- model cards: `![name](/v1/media/part.stl)` in a reply shows a rendered picture of the model that opens the viewer
+    const modelThumbs = new Map();      // address -> picture (data URL) once drawn
+    const modelThumbJobs = new Map();   // address -> promise
+    const modelSheets = new Map();      // the four-view picture of an attached model -> the model (this window's session)
+    function modelCardHtml(name, url) {
+      const done = modelThumbs.get(url);
+      return `<span class="model-card" data-model="${url}" role="button" tabindex="0" title="Open the 3-D view">` +
+        (done ? `<img class="model-thumb" src="${done}" alt="">` : '<span class="model-ph">Drawing the model…</span>') +
+        `<span class="model-cap"><b>${name || url.split('/').pop()}</b><small>${/\.(step|stp)$/i.test(url) ? 'STEP wireframe (edges only, no surfaces)' : '3-D model'} · click to rotate and inspect</small></span></span>`;
+    }
+    // the card picture of a wireframe: its edges as anti-aliased 2-D lines, seen like the viewer's first view
+    function paintWire(model, w, h) {
+      const L = model.lines, n = L.length / 3, q = new Float32Array(n * 2);
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const p = project([L[i * 3], L[i * 3 + 1], L[i * 3 + 2]], 35, 30);
+        q[i * 2] = p[0]; q[i * 2 + 1] = p[1];
+        x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
+      }
+      const out = document.createElement('canvas'); out.width = w; out.height = h;
+      const g = out.getContext('2d'), bg = g.createRadialGradient(w / 2, h * 0.42, 0, w / 2, h * 0.42, Math.max(w, h) * 0.75);
+      bg.addColorStop(0, '#2a3145'); bg.addColorStop(1, '#0d1018');
+      g.fillStyle = bg; g.fillRect(0, 0, w, h);
+      const k = Math.min(0.88 * w / Math.max(x1 - x0, 1e-9), 0.88 * h / Math.max(y1 - y0, 1e-9)), X = i => w / 2 + k * (q[i * 2] - (x0 + x1) / 2), Y = i => h / 2 - k * (q[i * 2 + 1] - (y0 + y1) / 2);
+      g.strokeStyle = '#a9c4ff'; g.lineWidth = 1.6; g.lineCap = 'round'; g.beginPath();
+      for (let i = 0; i + 1 < n; i += 2) { g.moveTo(X(i), Y(i)); g.lineTo(X(i + 1), Y(i + 1)); }
+      g.stroke();
+      return out;
+    }
+    function modelThumb(url) {
+      if (!modelThumbJobs.has(url)) modelThumbJobs.set(url, fetchModel(url).then(m => {
+        const data = (m.lines ? paintWire(m, 960, 600) : paintModel(m, defaultView(), 960, 600, 2)).toDataURL('image/webp', 0.94);
+        modelThumbs.set(url, data);
+        return data;
+      }));
+      return modelThumbJobs.get(url);
+    }
+    function fillModelCards(root) {
+      root.querySelectorAll('.model-card > .model-ph:not([data-busy])').forEach(ph => {
+        ph.dataset.busy = '1';
+        const card = ph.parentElement, url = card.dataset.model;
+        modelThumb(url).then(data => {
+          const img = document.createElement('img'); img.className = 'model-thumb'; img.alt = ''; img.src = data;
+          if (ph.isConnected) ph.replaceWith(img);
+        }).catch(e => { ph.textContent = 'Could not show this model: ' + e.message; modelThumbJobs.delete(url); });
+      });
+    }
+
+    // clicks and keys for both viewers
+    document.addEventListener('click', e => {
+      if (!e.target.closest) return;
+      const card = e.target.closest('.model-card');
+      if (card) { e.preventDefault(); openViewer(card.dataset.model); return; }
+      const open = e.target.closest('.media-actions a:not([download])');
+      const pic = open ? open.closest('.media-card').querySelector(':scope > img') : e.target.closest(LB_PICTURES);
+      if (!pic || !(pic.currentSrc || pic.src)) return;
+      e.preventDefault();
+      const model = modelSheets.get(pic.getAttribute('src'));
+      if (model) openViewer(model); else openLightbox(pic);
+    });
+    window.addEventListener('keydown', e => {
+      const lbOpen = lb && !lb.root.hidden, v3Open = v3d && !v3d.root.hidden;
+      if (!lbOpen && !v3Open) {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('.model-card, img.md-media')) { e.preventDefault(); e.stopImmediatePropagation(); if (e.target.dataset.model) openViewer(e.target.dataset.model); else openLightbox(e.target); }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Tab' || e.key === 'Enter' || e.key === ' ') return;
+      const k = e.key;
+      let handled = true;
+      if (k === 'Escape') { if (lbOpen) lbClose(); else v3dClose(); }
+      else if (lbOpen && k === 'ArrowLeft') lbStep(-1);
+      else if (lbOpen && k === 'ArrowRight') lbStep(1);
+      else if (lbOpen && (k === '+' || k === '=')) lbZoom(1.4);
+      else if (lbOpen && k === '-') lbZoom(1 / 1.4);
+      else if (lbOpen && k === '0') lbFit();
+      else if (lbOpen && k === '1') lbZoom(1 / lb.s);
+      else if (!lbOpen && (k === 'f' || k === 'F')) { v3d.view.pan = [0, 0]; v3d.view.zoom = 1; v3dDraw(); }
+      else handled = false;
+      // the page's own shortcuts (Esc stops a reply) stay quiet while a viewer is open
+      if (handled) e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
+
     function renderMarkdown(raw) {
       const blocks = [];
       let text = raw.replace(/```(\w*)\n?([\s\S]*?)(```|$)/g, (_, lang, code) => {
         blocks.push(`<pre><button class="copy-btn" onclick="copyCodeBlock(this)">Copy</button><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`);
         return `\u0000${blocks.length - 1}\u0000`;
       });
-      const inline = (t) => escapeHtml(t)
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
-        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, '$1<em>$2</em>');
+      // code spans and `![alt](/v1/media/file)` pictures are set aside before bold/italic, so `*` and `_` inside them stay as written
+      const inline = (t) => {
+        const keep = [];
+        const hold = h => `\u0001${keep.push(h) - 1}\u0001`;
+        return escapeHtml(t)
+          .replace(/`([^`]+)`/g, (_, c) => hold(`<code>${c}</code>`))
+          .replace(MD_MEDIA, (all, bang, alt, url) => { const h = mdMediaHtml(bang, alt, url); return h === null ? all : hold(h); })
+          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+          .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, '$1<em>$2</em>')
+          .replace(/\u0001(\d+)\u0001/g, (_, k) => keep[+k]);
+      };
       const out = [];
       let list = null; // 'ul' | 'ol'
       const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
@@ -2913,7 +3479,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     function renderMediaCardsHtml(outText, images, isSaved) {
       const seen = new Set();
       const cards = [];
-      const re = /\/v1\/media\/([A-Za-z0-9_.-]+\.(?:png|jpg|jpeg|webp|mp4|webm))/gi;
+      const re = /\/v1\/media\/([A-Za-z0-9_.-]+\.(?:png|jpg|jpeg|webp|mp4|webm|stl|obj|step|stp))/gi;
       let m;
       while ((m = re.exec(String(outText || ''))) !== null) {
         const file = m[1];
@@ -2921,6 +3487,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         if (seen.has(url)) continue;
         seen.add(url);
         const ext = file.split('.').pop().toLowerCase();
+        if (MODEL_URL.test(file)) { cards.push(modelCardHtml(escapeHtml(file), url)); continue; }
         const dim = /_(\d+)x(\d+)[_.]/i.exec(file) || /(\d+)x(\d+)/i.exec(String(outText || ''));
         const w = dim ? Math.max(64, Number(dim[1]) || 1280) : 1280;
         const h = dim ? Math.max(64, Number(dim[2]) || 720) : 720;
@@ -2985,7 +3552,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const prev = beforeEl ? beforeEl.previousElementSibling : (bubbleEl.querySelector(':scope > .msg-meta')?.previousElementSibling || bubbleEl.lastElementChild);
       if (prev && prev.classList.contains('tool-group')) return prev;
       const g = document.createElement('div');
-      const isOpen = !collapseTools;
+      const isOpen = true;
       g.className = 'tool-group' + (isOpen ? ' open' : '');
       g.innerHTML = `<button type="button" class="tool-group-head" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="toggleToolGroup(this)"><span class="tool-group-chev">\u25b8</span><span class="tool-group-label"></span></button><div class="tool-group-body"></div>`;
       if (beforeEl) bubbleEl.insertBefore(g, beforeEl);
@@ -3003,7 +3570,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const running = cards.some(c => c.dataset.state === 'running' || c.dataset.waiting === '1');
       g.classList.toggle('running', running);
       g.querySelector('.tool-group-label').textContent = toolGroupText(cards.map(c => c.dataset.kind), cards.filter(c => c.dataset.state === 'error').length, running);
-      if (!g.dataset.touched) g.classList.toggle('open', running || !collapseTools);
+      if (!g.dataset.touched) g.classList.add('open');
       if (cards.some(c => c.dataset.waiting === '1')) g.classList.add('open');
       const head = g.querySelector(':scope > .tool-group-head');
       if (head) head.setAttribute('aria-expanded', g.classList.contains('open') ? 'true' : 'false');
@@ -3048,7 +3615,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     function toolGroupHtml(items) {
       const cards = items.map(it => toolCardHtml(it.tc, it.state, it.state === 'error' ? 'Error' : 'Done', it.out)).join('');
-      const isOpen = !collapseTools;
+      const isOpen = true;
       return `<div class="tool-group${isOpen ? ' open' : ''}"><button type="button" class="tool-group-head" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="toggleToolGroup(this)"><span class="tool-group-chev">\u25b8</span><span class="tool-group-label">${escapeHtml(toolGroupText(items.map(it => toolKind(it.tc.name)), items.filter(it => it.state === 'error').length, false))}</span></button><div class="tool-group-body">${cards}</div></div>`;
     }
 
@@ -3056,7 +3623,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const card = headerEl.closest('.tool-call-block');
       if (!card) return;
       card.classList.toggle('open');
-      card.querySelectorAll('.tool-output').forEach(markClipped);
     }
 
     // Execute tool on Windows via /v1/tools/execute
@@ -3262,16 +3828,175 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       }
       return { tris: Float32Array.from(t), kind: 'OBJ' };
     }
+    // STEP (ISO 10303-21), read for its edges: there is no CAD kernel here to tessellate surfaces, so a STEP file shows as the curves where its
+    // faces meet - circles, ellipses and splines drawn as curves, and the parts of an assembly moved to where the file places them
+    function stepArgs(s, i) {   // the argument list that opens at s[i] === '(': [values, index after it]
+      const out = [];
+      i++;
+      while (i < s.length) {
+        const c = s[i];
+        if (c === ')') return [out, i + 1];
+        if (c === ',' || c <= ' ') { i++; continue; }
+        if (c === '(') { const [v, j] = stepArgs(s, i); out.push(v); i = j; continue; }
+        if (c === "'") { let j = s.indexOf("'", i + 1); while (j >= 0 && s[j + 1] === "'") j = s.indexOf("'", j + 2); if (j < 0) break; out.push(s.slice(i + 1, j)); i = j + 1; continue; }
+        let j = i;
+        while (j < s.length && s[j] !== ',' && s[j] !== ')' && s[j] !== '(') j++;
+        const word = s.slice(i, j).trim();
+        if (s[j] === '(') { const [v, k] = stepArgs(s, j); out.push(v); i = k; continue; }   // a typed value: NAME(...)
+        out.push(word[0] === '#' || word[0] === '.' || word === '$' || word === '*' ? word : Number(word));
+        i = j;
+      }
+      return [out, i];
+    }
     function parseSTEP(s) {
-      const pt = new Map(), vx = new Map(), edges = [], count = {};
-      for (const m of s.matchAll(/#(\d+)\s*=\s*([A-Z_0-9]+)\s*\(/g)) count[m[2]] = (count[m[2]] || 0) + 1;
-      for (const m of s.matchAll(/#(\d+)\s*=\s*CARTESIAN_POINT\s*\([^(]*\(\s*([^)]*)\)/g)) pt.set(m[1], m[2].split(',').map(Number));
-      for (const m of s.matchAll(/#(\d+)\s*=\s*VERTEX_POINT\s*\([^#]*#(\d+)/g)) vx.set(m[1], pt.get(m[2]));
-      for (const m of s.matchAll(/#\d+\s*=\s*EDGE_CURVE\s*\([^#]*#(\d+)\s*,\s*#(\d+)/g)) { const a = vx.get(m[1]), b = vx.get(m[2]); if (a && b) edges.push(a, b); }
+      const body = new Map(), count = {};
+      for (const m of s.matchAll(/#(\d+)\s*=\s*([^';]*(?:'[^']*'[^';]*)*);/g)) body.set('#' + m[1], m[2].trim());
+      const typeOf = id => { const b = body.get(id); if (!b) return ''; const m = /^([A-Z0-9_]+)/.exec(b); return m ? m[1] : ''; };
+      for (const id of body.keys()) { const t = typeOf(id); if (t) count[t] = (count[t] || 0) + 1; }
+      const cache = new Map();
+      // the arguments of an entity; `part` picks one of the types a complex entity "( A(..) B(..) )" is made of
+      const args = (id, part) => {
+        const key = part ? id + ' ' + part : id;
+        if (!cache.has(key)) {
+          const b = body.get(id) || '';
+          let at = -1;
+          if (part) { const m = new RegExp('(?:^|[\\s()])' + part + '\\s*\\(').exec(b); if (m) at = m.index + m[0].length - 1; } else at = b.indexOf('(');
+          cache.set(key, at < 0 ? null : stepArgs(b, at)[0]);
+        }
+        return cache.get(key);
+      };
+      const add = (a, b, k = 1) => [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const unit = a => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }, far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      const triple = id => { const a = args(id); const v = a && a[1]; return Array.isArray(v) ? [v[0] || 0, v[1] || 0, v[2] || 0] : null; };
+      const placement = id => {   // AXIS2_PLACEMENT_3D -> origin and its three axes
+        const a = args(id) || [];
+        const o = triple(a[1]) || [0, 0, 0], z = unit(triple(a[2]) || [0, 0, 1]);
+        let x = triple(a[3]) || [1, 0, 0];
+        x = add(x, z, -dot(x, z));
+        if (Math.hypot(...x) < 1e-9) x = add([0, 1, 0], z, -z[1]);
+        x = unit(x);
+        return { o, x, y: cross(z, x), z };
+      };
+      const spline = (id, v1, v2, forward) => {
+        let deg, cps, mults, knots, weights = null;
+        if (typeOf(id) === 'B_SPLINE_CURVE_WITH_KNOTS') { const a = args(id); [deg, cps, mults, knots] = [a[1], a[2], a[6], a[7]]; }
+        else {
+          const base = args(id, 'B_SPLINE_CURVE'), k = args(id, 'B_SPLINE_CURVE_WITH_KNOTS'), w = args(id, 'RATIONAL_B_SPLINE_CURVE');
+          if (!base || !k) return null;
+          [deg, cps, mults, knots] = [base[0], base[1], k[0], k[1]];
+          if (w) weights = w[0];
+        }
+        const P = (cps || []).map((p, i) => { const q = triple(p) || [0, 0, 0], w = weights ? weights[i] : 1; return [q[0] * w, q[1] * w, q[2] * w, w]; });
+        const U = [];
+        (knots || []).forEach((u, i) => { for (let k = 0; k < mults[i]; k++) U.push(u); });
+        const n = P.length;
+        if (!(deg >= 1) || n <= deg || U.length !== n + deg + 1) return null;
+        const at = u => {   // de Boor
+          let k = deg;
+          while (k < n - 1 && u >= U[k + 1]) k++;
+          const d = [];
+          for (let j = 0; j <= deg; j++) d.push(P[j + k - deg].slice());
+          for (let r = 1; r <= deg; r++) for (let j = deg; j >= r; j--) {
+            const l = U[j + k - deg], h = U[j + 1 + k - r], t = h > l ? (u - l) / (h - l) : 0;
+            for (let c = 0; c < 4; c++) d[j][c] = (1 - t) * d[j - 1][c] + t * d[j][c];
+          }
+          const q = d[deg];
+          return [q[0] / q[3], q[1] / q[3], q[2] / q[3]];
+        };
+        const steps = Math.min(4000, Math.max(24, 8 * n)), u0 = U[deg], u1 = U[n];   // a thread is one long spline of many turns
+        let line = Array.from({ length: steps + 1 }, (_, i) => at(u0 + (u1 - u0) * i / steps));
+        if (!forward) line.reverse();
+        if (far(v1, v2) > 1e-9) {   // an edge may use a piece of its curve
+          const near = v => line.reduce((best, p, i) => far(p, v) < far(line[best], v) ? i : best, 0), i = near(v1), j = near(v2);
+          if (i < j) line = line.slice(i, j + 1);
+          else if (i > j && far(line[0], line[line.length - 1]) < 1e-6) line = line.slice(i).concat(line.slice(1, j + 1));   // across a closed curve's seam
+        }
+        return line;
+      };
+      const polyline = (curve, v1, v2, forward, depth = 0) => {
+        const t = typeOf(curve), a = args(curve);
+        if ((t === 'SURFACE_CURVE' || t === 'SEAM_CURVE' || t === 'INTERSECTION_CURVE' || t === 'TRIMMED_CURVE') && depth < 4) return polyline(a[1], v1, v2, forward, depth + 1);
+        let line = null;
+        if (t === 'CIRCLE' || t === 'ELLIPSE') {
+          const f = placement(a[1]), rx = a[2], ry = t === 'CIRCLE' ? a[2] : a[3];
+          const angle = v => { const d = add(v, f.o, -1); return Math.atan2(dot(d, f.y) / ry, dot(d, f.x) / rx); };
+          const from = angle(v1), TURN = 2 * Math.PI;
+          let sweep = ((forward ? angle(v2) - from : from - angle(v2)) % TURN + TURN) % TURN;
+          if (sweep < 1e-6 || far(v1, v2) < 1e-7 * Math.max(1, rx)) sweep = TURN;
+          if (!forward) sweep = -sweep;
+          const steps = Math.max(2, Math.ceil(Math.abs(sweep) / (Math.PI / 36)));
+          line = Array.from({ length: steps + 1 }, (_, i) => { const w = from + sweep * i / steps; return add(add(f.o, f.x, rx * Math.cos(w)), f.y, ry * Math.sin(w)); });
+        } else if (t === 'B_SPLINE_CURVE_WITH_KNOTS' || !t) line = spline(curve, v1, v2, forward);
+        if (!line || line.length < 2 || line.some(p => !p.every(Number.isFinite))) return [v1, v2];
+        line[0] = v1; line[line.length - 1] = v2;
+        return line;
+      };
+      const point = vertex => { const a = args(vertex); return a ? triple(a[1]) : null; };
+      const edgeLine = new Map();   // EDGE_CURVE id -> its points
+      for (const id of body.keys()) {
+        if (typeOf(id) !== 'EDGE_CURVE') continue;
+        const a = args(id), v1 = point(a[1]), v2 = point(a[2]);
+        if (v1 && v2) edgeLine.set(id, polyline(a[3], v1, v2, a[4] !== '.F.'));
+      }
+      // where each edge goes: the representation that holds it, and the transforms that place that representation inside the assembly
+      const isShape = id => /SHAPE_REPRESENTATION$/.test(typeOf(id));
+      const group = new Map(), find = r => { while (group.has(r) && group.get(r) !== r) r = group.get(r); return r; };
+      const links = [];
+      for (const [id, b] of body) {
+        if (typeOf(id) === 'SHAPE_REPRESENTATION_RELATIONSHIP') { const a = args(id), x = find(a[2]), y = find(a[3]); group.set(x, y); if (!group.has(y)) group.set(y, y); }
+        else if (b[0] === '(' && b.includes('REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION')) {
+          const r = args(id, 'REPRESENTATION_RELATIONSHIP'), t = args(id, 'REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION');
+          if (r && t) links.push({ child: r[2], parent: r[3], by: t[0] });
+        }
+      }
+      const local = new Map();   // group -> edge ids
+      for (const id of body.keys()) {
+        if (!isShape(id)) continue;
+        const found = [], seen = new Set(), stack = [].concat((args(id) || [])[1] || []);
+        while (stack.length) {
+          const r = stack.pop();
+          if (Array.isArray(r)) { for (const x of r) stack.push(x); continue; }
+          if (typeof r !== 'string' || r[0] !== '#' || seen.has(r) || isShape(r)) continue;
+          seen.add(r);
+          if (typeOf(r) === 'EDGE_CURVE') { found.push(r); continue; }
+          const a = args(r);
+          if (a) for (const x of a) stack.push(x);
+        }
+        const g = find(id);
+        local.set(g, (local.get(g) || []).concat(found));
+      }
+      const edges = [], pts = [], drawn = new Set();
+      let edgeCount = 0;
+      const place = (ids, move) => {
+        for (const id of ids) {
+          const line = edgeLine.get(id);
+          if (!line) continue;
+          drawn.add(id); edgeCount++;
+          const moved = line.map(move);
+          for (let i = 0; i + 1 < moved.length; i++) edges.push(moved[i], moved[i + 1]);
+          pts.push(moved[0], moved[moved.length - 1]);
+        }
+      };
+      const children = new Set(links.map(l => find(l.child)));
+      let placed = 0;
+      const walk = (g, move, depth) => {
+        if (depth > 16 || ++placed > 4000) return;
+        place(local.get(g) || [], move);
+        for (const l of links) {
+          if (find(l.parent) !== g) continue;
+          const t = args(l.by);   // ITEM_DEFINED_TRANSFORMATION: from the placement t[2] in the child to t[3] in the parent
+          const a = t ? placement(t[2]) : null, b = t ? placement(t[3]) : null;
+          const step = !t ? p => p : p => { const d = add(p, a.o, -1), u = dot(d, a.x), v = dot(d, a.y), w = dot(d, a.z); return add(add(add(b.o, b.x, u), b.y, v), b.z, w); };
+          walk(find(l.child), p => move(step(p)), depth + 1);
+        }
+      };
+      for (const g of new Set([...local.keys(), ...links.map(l => find(l.parent))])) if (!children.has(g)) walk(g, p => p, 0);
+      place([...edgeLine.keys()].filter(id => !drawn.has(id) && ![...local.values()].some(l => l.includes(id))), p => p);
       const one = re => { const m = s.match(re); return m ? m[1].trim() : ''; };
       const names = [...s.matchAll(/PRODUCT\s*\(\s*'([^']*)'/g)].map(m => m[1]).filter(x => x).slice(0, 6);
       const units = /SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\./.test(s) ? 'millimetres' : /INCH/i.test(s) ? 'inches' : /SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\./.test(s) ? 'metres' : 'not stated';
-      return { pts: [...vx.values()].filter(Boolean), edges, count, names, units, schema: one(/FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'/), desc: one(/FILE_DESCRIPTION\s*\(\s*\(\s*'([^']*)'/) };
+      return { pts, edges, edgeCount, count, names, units, schema: one(/FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'/), desc: one(/FILE_DESCRIPTION\s*\(\s*\(\s*'([^']*)'/) };
     }
     function meshStats(t) {
       const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
@@ -3290,7 +4015,25 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const a = az * Math.PI / 180, e = el * Math.PI / 180, x1 = p[0] * Math.cos(a) + p[1] * Math.sin(a), y1 = -p[0] * Math.sin(a) + p[1] * Math.cos(a);
       return [x1, y1 * Math.sin(e) + p[2] * Math.cos(e), y1 * Math.cos(e) - p[2] * Math.sin(e)];
     }
+    // the picture of an attached model: four views, shaded by the 3-D renderer (a wireframe or a PC without WebGL2: drawn by hand below)
     function renderSheet(model) {
+      if (model.tris) {
+        try {
+          const S = 768, H = S / 2, cv = document.createElement('canvas'), m = { name: '', kind: '', tris: model.tris };
+          cv.width = cv.height = S;
+          const g = cv.getContext('2d');
+          VIEWS.forEach(([name, az, el], i) => {
+            const x = (i % 2) * H, y = Math.floor(i / 2) * H;
+            g.drawImage(paintModel(m, Object.assign(defaultView(), { az, el, light: true, color: hexRgb('#9aa6bd') }), H, H, 3), x, y);
+            g.fillStyle = '#000'; g.font = 'bold 18px sans-serif'; g.fillText(name, x + 10, y + 24);
+            g.strokeStyle = '#999'; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, H - 1, H - 1);
+          });
+          return cv.toDataURL('image/jpeg', 0.92);
+        } catch (_) {}
+      }
+      return renderSheetByHand(model);
+    }
+    function renderSheetByHand(model) {
       const S = 768, H = S / 2, cv = document.createElement('canvas');
       cv.width = cv.height = S;
       const g = cv.getContext('2d');
@@ -3312,7 +4055,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           list.sort((a, b) => b.depth - a.depth);
         }
         const pts = model.pts ? model.pts.map(p => project(p, az, el)) : [];
-        const all = tris ? list.flatMap(t => t.q) : pts;
+        const all = tris ? list.flatMap(t => t.q) : model.edges.map(p => project(p, az, el));
         let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
         for (const p of all) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
         const sc = 0.82 * H / Math.max(x1 - x0, y1 - y0, 1e-9), cx = ox + H / 2 - sc * (x0 + x1) / 2, cy = oy + H / 2 + sc * (y0 + y1) / 2;
@@ -3326,8 +4069,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         } else {
           g.strokeStyle = '#235'; g.lineWidth = 1.2; g.beginPath();
           for (let i = 0; i + 1 < model.edges.length; i += 2) { const a = project(model.edges[i], az, el), b = project(model.edges[i + 1], az, el); g.moveTo(X(a), Y(a)); g.lineTo(X(b), Y(b)); }
-          g.stroke(); g.fillStyle = '#c22';
-          for (const p of pts) g.fillRect(X(p) - 1.5, Y(p) - 1.5, 3, 3);
+          g.stroke();
         }
         g.restore();
         g.fillStyle = '#000'; g.font = 'bold 18px sans-serif'; g.fillText(name, ox + 10, oy + 24);
@@ -3345,17 +4087,22 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         const summary = `3-D model file ${f.name} (${m.kind}): ${m.tris.length / 9} triangles. Bounding box ${d[0]} x ${d[1]} x ${d[2]} (x, y, z; the file states no units), ` +
           `from (${s.lo.map(fmt).join(', ')}) to (${s.hi.map(fmt).join(', ')}). Volume ${fmt(s.vol)}, surface area ${fmt(s.area)} (cubic / square file units). ` +
           'The attached picture shows it from four sides: isometric, front, top and right.';
-        return { image: renderSheet(m), summary };
+        const image = renderSheet(m);
+        modelSheets.set(image, { name: f.name, kind: m.kind, tris: m.tris });
+        return { image, summary };
       }
       const m = parseSTEP(await f.text());
       if (!m.pts.length) throw new Error('no vertices found');
-      const lo = [0, 1, 2].map(c => Math.min(...m.pts.map(p => p[c]))), hi = [0, 1, 2].map(c => Math.max(...m.pts.map(p => p[c])));
+      const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+      for (const q of m.edges) for (let c = 0; c < 3; c++) { if (q[c] < lo[c]) lo[c] = q[c]; if (q[c] > hi[c]) hi[c] = q[c]; }
       const top = Object.entries(m.count).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => `${k} ${v}`).join(', ');
       const summary = `3-D model file ${f.name} (STEP${m.schema ? ', ' + m.schema : ''}). Units: ${m.units}. ${m.names.length ? 'Products: ' + m.names.join(', ') + '. ' : ''}` +
-        `${m.desc ? 'Description: ' + m.desc + '. ' : ''}${m.pts.length} vertices, ${m.edges.length / 2} edges (curved edges drawn as straight chords). ` +
-        `Vertex bounding box ${[0, 1, 2].map(c => fmt(hi[c] - lo[c])).join(' x ')} (x, y, z). Most frequent entities: ${top}. ` +
-        'The attached picture is a wireframe of the vertices and edges from four sides: isometric, front, top and right.';
-      return { image: renderSheet({ pts: m.pts, edges: m.edges }), summary };
+        `${m.desc ? 'Description: ' + m.desc + '. ' : ''}${m.edgeCount} edges. ` +
+        `Bounding box ${[0, 1, 2].map(c => fmt(hi[c] - lo[c])).join(' x ')} (x, y, z). Most frequent entities: ${top}. ` +
+        'The attached picture is a wireframe of the edges (surfaces are not shaded) from four sides: isometric, front, top and right.';
+      const image = renderSheet({ pts: m.pts, edges: m.edges });
+      if (m.edges.length) modelSheets.set(image, { name: f.name, kind: 'STEP wireframe', lines: Float32Array.from(m.edges.flat()), units: m.units });
+      return { image, summary };
     }
 
     // the message the model gets: each file as a fenced block in front of the words
@@ -3883,7 +4630,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
                     }
                     rawThinking += delta.reasoning_content;
                     thinkContent.textContent = rawThinking;
-                    tailThinking(thinkContent);
                     const elapsed = ((performance.now() - thinkStart) / 1000).toFixed(1);
                     const timerEl = thinkBlock.querySelector('.think-timer');
                     if (timerEl) timerEl.textContent = `(${elapsed}s)`;
@@ -4100,7 +4846,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
                 toolCard.dataset.state = 'stopped';
                 toolCard.querySelector('.tool-status').textContent = 'Stopped';
                 outputEl.textContent = cancelOut;
-                markClipped(outputEl);
                 refreshToolGroupOf(toolCard);
                 history.push({ role: 'tool', content: `<tool_response>\n${cancelOut}\n</tool_response>` });
                 interruptedBatch = true;
@@ -4122,7 +4867,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               toolCard.dataset.state = toolCard.dataset.denied ? 'denied' : result.is_error ? 'error' : 'done';
               toolCard.querySelector('.tool-status').textContent = toolCard.dataset.denied ? 'Denied' : result.is_error ? 'Error' : 'Done';
               outputEl.textContent = result.output;
-              markClipped(outputEl);
               refreshToolGroupOf(toolCard);
               const mediaHtml = renderMediaCardsHtml(result.output, result.images, false);
               if (mediaHtml) {
@@ -4768,17 +5512,90 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       saveOpenProjects();
       renderProjectsList();
     }
+    // ---- the order of the project cards: the user's own once a card has been moved (drag its title row, or Alt+Up / Alt+Down); until then, and for
+    // projects made since, the most recently used first
+    const PROJECT_ORDER_KEY = 'shadow_project_order';
+    let projectDrag = null;   // the id of the card being dragged
+    function projectOrder() {
+      try { const o = JSON.parse(localStorage.getItem(PROJECT_ORDER_KEY) || '[]'); return Array.isArray(o) ? o : []; } catch (_) { return []; }
+    }
+    function orderProjects(list) {
+      const order = projectOrder(), at = p => order.indexOf(p.id), recent = p => p.updated_ts || p.created_ts || 0;
+      return list.slice().sort((a, b) => {
+        const i = at(a), j = at(b);
+        if (i < 0 || j < 0) return i < 0 && j < 0 ? recent(b) - recent(a) : i < 0 ? -1 : 1;
+        return i - j;
+      });
+    }
+    // puts project `id` just before (or after) project `target`
+    function moveProject(id, target, after) {
+      if (id === target) return;
+      const ids = orderProjects(projects).map(p => p.id).filter(x => x !== id), i = ids.indexOf(target);
+      if (i < 0) return;
+      ids.splice(i + (after ? 1 : 0), 0, id);
+      localStorage.setItem(PROJECT_ORDER_KEY, JSON.stringify(ids));
+      renderProjectsList();
+    }
+    function resetProjectOrder() { localStorage.removeItem(PROJECT_ORDER_KEY); renderProjectsList(); }
+    {
+      const box = document.getElementById('project-list');
+      const clear = () => box.querySelectorAll('.drop-before, .drop-after, .dragging').forEach(c => c.classList.remove('drop-before', 'drop-after', 'dragging'));
+      const over = e => {
+        const card = e.target.closest && e.target.closest('.proj-card');
+        if (!card || card.dataset.project === projectDrag) return null;
+        const head = card.querySelector('.proj-head').getBoundingClientRect(), whole = card.getBoundingClientRect();
+        // the top half of a card (its title row when it is closed) puts the dragged card above it
+        return { card, after: e.clientY > whole.top + Math.max(head.height, whole.height) / 2 };
+      };
+      box.addEventListener('dragstart', e => {
+        const head = e.target.closest && e.target.closest('.proj-head');
+        if (!head) return;
+        projectDrag = head.parentElement.dataset.project;
+        head.parentElement.classList.add('dragging');
+        e.dataTransfer.setData('application/x-shadow-project', projectDrag);
+        e.dataTransfer.effectAllowed = 'move';
+      });
+      box.addEventListener('dragover', e => {
+        if (!projectDrag) return;
+        const t = over(e);
+        box.querySelectorAll('.drop-before, .drop-after').forEach(c => c.classList.remove('drop-before', 'drop-after'));
+        if (!t) return;
+        e.preventDefault();
+        t.card.classList.add(t.after ? 'drop-after' : 'drop-before');
+      });
+      box.addEventListener('drop', e => {
+        if (!projectDrag) return;
+        e.preventDefault();
+        const t = over(e), id = projectDrag;
+        projectDrag = null;
+        clear();
+        if (t) moveProject(id, t.card.dataset.project, t.after); else renderProjectsList();
+      });
+      box.addEventListener('dragend', () => { if (projectDrag) { projectDrag = null; clear(); renderProjectsList(); } });
+      box.addEventListener('keydown', e => {
+        if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+        const card = e.target.closest && e.target.closest('.proj-card');
+        if (!card) return;
+        e.preventDefault();
+        const id = card.dataset.project, ids = Array.from(box.querySelectorAll('.proj-card'), c => c.dataset.project), i = ids.indexOf(id), next = ids[i + (e.key === 'ArrowUp' ? -1 : 1)];
+        if (next === undefined) return;
+        moveProject(id, next, e.key === 'ArrowDown');
+        const moved = Array.from(box.querySelectorAll('.proj-card')).find(c => c.dataset.project === id);
+        if (moved) moved.querySelector('.proj-head-btn').focus();
+      });
+    }
     function renderProjectsList() {
       const box = document.getElementById('project-list');
-      if (!box) return;
+      if (!box || projectDrag) return;   // a redraw would take the dragged card away; it is redrawn when the drag ends
       const searchEl = document.getElementById('project-search');
       const q = ((searchEl && searchEl.value) || '').trim().toLowerCase();
       if (!projects.length) {
         box.innerHTML = `<div class="side-empty">No projects yet. Click <strong>＋ New project</strong> above to group conversations by job or project, ordered newest to oldest with quick archiving.</div>`;
         return;
       }
-      const orderedProjects = projects.slice().sort((a, b) => (b.updated_ts || b.created_ts || 0) - (a.updated_ts || a.created_ts || 0));
-      let html = '';
+      const orderedProjects = orderProjects(projects);
+      let html = projectOrder().length ? '<button type="button" class="proj-sort" onclick="resetProjectOrder()" title="Forget your order and list the most recently used project first">Sort by recent use</button>' : '';
+      const empty = html.length;
       for (const p of orderedProjects) {
         const nameHit = !q || (p.name || '').toLowerCase().includes(q) || (p.description || '').toLowerCase().includes(q);
         const part = partitionProjectChats(chats, p.id, nameHit ? '' : q);
@@ -4806,15 +5623,15 @@ canvas.spark { width: 100%; height: 64px; display: block; }
             `<span class="proj-chev" aria-hidden="true">▸</span><span>Archived (${part.archived.length})</span></button>` +
             `<div class="arch-list"${archOpen ? '' : ' hidden'}>${part.archived.map(c => chatRowHtml(c, { showProjectTag: false, showDay: true })).join('')}</div></div>`;
         }
-        html += `<div class="proj-card${isOpen ? ' open' : ''}">` +
-          `<div class="proj-head">` +
+        html += `<div class="proj-card${isOpen ? ' open' : ''}" data-project="${escapeHtml(p.id)}">` +
+          `<div class="proj-head" draggable="true" title="Drag to move this project (or Alt+Up / Alt+Down)"><span class="proj-grip" aria-hidden="true">&#8942;&#8942;</span>` +
           `<button type="button" class="proj-head-btn" aria-expanded="${isOpen ? 'true' : 'false'}" onclick="toggleProjectOpen('${p.id}')">` +
           `<span class="proj-chev" aria-hidden="true">▸</span><span class="proj-name">${safeName}</span><span class="proj-count">${part.active.length}</span></button>` +
           `<button type="button" class="proj-icon-btn" title="New chat in ${safeName}" aria-label="New chat in ${safeName}" onclick="newChat('${p.id}')">＋</button>` +
           `<button type="button" class="proj-icon-btn" title="Edit ${safeName}" aria-label="Edit project ${safeName}" onclick="openProjectModal('${p.id}')">⋯</button>` +
           `</div><div class="proj-body"${isOpen ? '' : ' hidden'}>${bodyHtml}</div></div>`;
       }
-      box.innerHTML = html || `<div class="side-empty">No projects or chats match "${escapeHtml(q)}".</div>`;
+      box.innerHTML = html.length > empty ? html : `<div class="side-empty">No projects or chats match "${escapeHtml(q)}".</div>`;
       updateSideCounts();
     }
     function updateSideCounts() {
@@ -5032,7 +5849,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       }
       messagesEl.appendChild(row);
       absorbPreviousToolGroup(row);
-      if (truncOn) row.querySelectorAll('.tool-output').forEach(markClipped);
     }
     async function openChat(id, opts) {
       let c;
@@ -5508,7 +6324,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     function systemPrompt() {
       // a saved persona that still carries the old one-piece text has the mechanics in it already
       const rules = toolsEnabled && !(currentPersona || '').includes('Your context window is small.') ? ENGINE_RULES : '';
-      return [(currentPersona || '').trim(), rules, frozenMemory !== null ? frozenMemory : memoryBlock(),
+      return [(currentPersona || '').trim(), rules, toolsEnabled ? MEDIA_HINT : '', frozenMemory !== null ? frozenMemory : memoryBlock(),
         frozenProjectMemory !== null ? frozenProjectMemory : projectMemoryBlock(), finishActive() ? FINISH_HINT : ''].filter(Boolean).join('\n\n');
     }
     async function loadMemory() {
@@ -5526,18 +6342,42 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       } catch (e) { note.textContent = 'Could not reach the server.'; }
       return false;
     }
+    // the notes, grouped by what they are about: a search box and category chips narrow them; a click on a note's text edits it
+    const MEM_KINDS = [['user', 'About you'], ['preference', 'Preferences'], ['project', 'Projects'], ['reference', 'Reference']];
+    let memFilter = 'all';
+    function setMemFilter(k) { memFilter = k; renderMemory(); }
+    function memWhen(at) {
+      if (!at) return '';
+      const d = new Date(at * 1000), day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+      const n = Math.round((day(new Date()) - day(d)) / 864e5);
+      return n <= 0 ? 'Today' : n === 1 ? 'Yesterday' : n < 7 ? n + ' days ago' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+    }
+    function memCardHtml(m) {
+      return `<div class="mem-card" data-kind="${escapeHtml(m.kind)}" data-id="${Number(m.id)}"><div class="mem-text" title="Click to edit" onclick="editMemory(${Number(m.id)}, this)">${escapeHtml(m.text)}</div>` +
+        `<div class="mem-foot"><span>${escapeHtml(memWhen(m.at))}</span><button type="button" onclick="editMemory(${Number(m.id)}, this.closest('.mem-card').querySelector('.mem-text'))">Edit</button>` +
+        `<button type="button" class="mem-del" title="Forget this note" onclick="deleteMemory(${Number(m.id)})">Forget</button></div></div>`;
+    }
     function renderMemory() {
       const box = document.getElementById('set-mem-list');
       if (!box) return;
       document.getElementById('set-mem-count').textContent = memories.length + ' of 60 notes';
-      box.innerHTML = memories.length ? memories.slice().sort((a, b) => b.at - a.at).map(m =>
-        `<div class="mem-item"><span class="badge">${escapeHtml(m.kind)}</span><span class="mem-text" title="Click to edit" onclick="editMemory(${m.id}, this)">${escapeHtml(m.text)}</span>` +
-        `<button title="Forget this" onclick="deleteMemory(${m.id})">✕</button></div>`).join('')
-        : '<div class="dash-empty">Nothing remembered yet. Tell ShadowZero something lasting ("remember that I ..."), add a note below, or use Learn from my past chats.</div>';
+      const kindOf = m => MEM_KINDS.some(k => k[0] === m.kind) ? m.kind : 'user';
+      if (memFilter !== 'all' && !memories.some(m => kindOf(m) === memFilter)) memFilter = 'all';
+      document.getElementById('set-mem-chips').innerHTML = [['all', 'All'], ...MEM_KINDS].map(([k, label]) => {
+        const n = k === 'all' ? memories.length : memories.filter(m => kindOf(m) === k).length;
+        return n || k === 'all' ? `<button type="button" class="mem-chip" data-kind="${k}" aria-pressed="${memFilter === k}" onclick="setMemFilter('${k}')">${k === 'all' ? '' : '<i class="mem-dot"></i>'}${label} <b>${n}</b></button>` : '';
+      }).join('');
+      const q = (document.getElementById('set-mem-search').value || '').trim().toLowerCase();
+      const shown = memories.filter(m => (memFilter === 'all' || kindOf(m) === memFilter) && (!q || m.text.toLowerCase().includes(q))).sort((a, b) => b.at - a.at);
+      box.innerHTML = MEM_KINDS.map(([k, label]) => {
+        const rows = shown.filter(m => kindOf(m) === k);
+        return rows.length ? `<section class="mem-group" data-kind="${k}"><h4><i class="mem-dot"></i>${label}</h4><div class="mem-cards">${rows.map(memCardHtml).join('')}</div></section>` : '';
+      }).join('') || `<div class="dash-empty">${memories.length ? 'No note matches.' : 'Nothing remembered yet. Tell ShadowZero something lasting ("remember that I ..."), add a note below, or use Learn from my past chats.'}</div>`;
     }
     function editMemory(id, el) {
-      const old = el.textContent, inp = document.createElement('input');
-      inp.value = old; inp.className = 'mem-edit';
+      if (!el) return;
+      const old = el.textContent, inp = document.createElement('textarea');
+      inp.value = old; inp.className = 'mem-edit'; inp.maxLength = 400; inp.setAttribute('aria-label', 'Edit this note (Enter saves, Esc cancels)');
       el.replaceWith(inp); inp.focus();
       let done = false;
       const finish = async save => {
@@ -5552,7 +6392,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
           if (e.isComposing || e.keyCode === 229) return;
           finish(true);
         }
-        if (e.key === 'Escape') finish(false);
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
       };
       inp.onblur = () => finish(true);
     }
@@ -5566,11 +6406,12 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     // ---- sampling (Settings > Sampling): the parameters sent with every request
     const SAMPLING_PRESETS = {
       model: { temperature: 1.0, top_k: 20, top_p: 0.95 },
-      focused: { temperature: 0.6, top_k: 20, top_p: 0.95 },
+      // min_p 0.05 since STATUS 227: the only setting with every answer right at xhigh (27 of 27 against 26 without it), no speed cost
+      focused: { temperature: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05 },
       greedy: { temperature: 0 },
     };
     const SAMPLING_FIELDS = ['temperature', 'top_k', 'top_p', 'min_p', 'presence_penalty', 'repeat_penalty', 'seed'];
-    let sampling = { preset: 'focused', custom: { temperature: 0.6, top_k: 20, top_p: 0.95 } }; // Focused is the default: STATUS 121 (the model default lost tasks)
+    let sampling = { preset: 'focused', custom: { temperature: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05 } }; // Focused is the default: STATUS 121 (the model default lost tasks)
     try { const s0 = JSON.parse(localStorage.getItem('shadow_sampling') || 'null'); if (s0 && s0.preset) sampling = s0; } catch (_) {}
     function requestSampling() {
       if (sampling.preset !== 'custom') return Object.assign({}, SAMPLING_PRESETS[sampling.preset] || SAMPLING_PRESETS.model);
@@ -5606,41 +6447,6 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       saveSampling();
     }
 
-    // ---- display toggles (Settings > Display)
-    let collapseTools = localStorage.getItem('shadow_collapse_tools') === 'true';
-    function setCollapseTools(on) {
-      collapseTools = !!on;
-      localStorage.setItem('shadow_collapse_tools', collapseTools);
-      document.querySelectorAll('.tool-group').forEach(g => {
-        delete g.dataset.touched;
-        refreshToolGroup(g);
-      });
-    }
-    let truncOn = localStorage.getItem('shadow_trunc_on') === 'true';
-    let truncLines = Math.max(2, Math.min(60, Number(localStorage.getItem('shadow_trunc_lines')) || 8));
-    function applyTrunc() {
-      document.body.classList.toggle('trunc-on', truncOn);
-      document.body.style.setProperty('--trunc-lines', truncLines);
-      document.querySelectorAll('.think-content, .tool-output').forEach(markClipped);
-    }
-    function setTruncOn(on) { truncOn = on; localStorage.setItem('shadow_trunc_on', on); applyTrunc(); }
-    function setTruncLines(v) { truncLines = Math.max(2, Math.min(60, Number(v) || 8)); localStorage.setItem('shadow_trunc_lines', truncLines); document.getElementById('set-trunc-lines').value = truncLines; applyTrunc(); }
-    // marks a block whose text is cut by the line limit (for the fade and the click); thinking shows its latest lines while it streams
-    function markClipped(el) {
-      if (!el) return;
-      const clip = truncOn && !el.classList.contains('expanded') && el.scrollHeight > el.clientHeight + 2;
-      el.classList.toggle('clipped', clip);
-      if (clip) el.title = 'Click to show all';
-    }
-    function tailThinking(el) { if (truncOn && !el.classList.contains('expanded')) { el.scrollTop = el.scrollHeight; markClipped(el); } }
-    document.addEventListener('click', ev => {
-      const el = ev.target.closest && ev.target.closest('.think-content, .tool-output');
-      if (!el || !truncOn || String(window.getSelection()).length) return;
-      if (el.classList.contains('clipped') || el.classList.contains('expanded')) { el.classList.toggle('expanded'); el.title = el.classList.contains('expanded') ? 'Click to shorten' : 'Click to show all'; markClipped(el); }
-    });
-
-    applyTrunc();
-
     // ---- Regenerate: drop the last reply (everything after the last user message) and ask again
     // a turn that ran tools is not asked again: the calls (writes, edits, commands) would run a second time
     function lastTurnUsedTools() {
@@ -5669,9 +6475,6 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
 
     function settingsOpen() {
       fillSamplingFields(); showSamplingNote();
-      document.getElementById('set-collapse-tools').checked = collapseTools;
-      document.getElementById('set-trunc-on').checked = truncOn;
-      document.getElementById('set-trunc-lines').value = truncLines;
       document.getElementById('set-persona').value = currentPersona;
       document.getElementById('set-mem-on').checked = memoryOn;
       document.getElementById('set-finish-on').checked = finishOn;
@@ -6272,6 +7075,11 @@ card.addEventListener('dragstart', e => {
       }
     }
     dashEnableDrag();
+    { // model cards in the chat get their pictures as they appear (a streaming reply redraws often: the pictures are drawn once)
+      let queued = false;
+      new MutationObserver(() => { if (queued) return; queued = true; setTimeout(() => { queued = false; fillModelCards(messagesEl); }, 60); }).observe(messagesEl, { childList: true, subtree: true });
+      fillModelCards(messagesEl);
+    }
   </script>
 </body>
 </html>

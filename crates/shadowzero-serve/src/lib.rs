@@ -1557,6 +1557,10 @@ fn media_mime(name: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "mp4" => Some("video/mp4"),
         "webm" => Some("video/webm"),
+        // 3-D models, for the page's viewer
+        "stl" => Some("model/stl"),
+        "obj" => Some("model/obj"),
+        "step" | "stp" => Some("model/step"),
         _ => None,
     }
 }
@@ -2069,6 +2073,15 @@ mod tests {
                 ("end".into(), "8".into())
             ]
         );
+    }
+
+    #[test]
+    fn model_files_have_media_types_and_nothing_else_new_does() {
+        assert_eq!(media_mime("part.stl"), Some("model/stl"));
+        assert_eq!(media_mime("Part.OBJ"), Some("model/obj"));
+        assert_eq!(media_mime("part.stp"), Some("model/step"));
+        assert_eq!(media_mime("page.html"), None);
+        assert_eq!(media_mime("script.js"), None);
     }
 
     #[test]
