@@ -340,12 +340,8 @@ fn fastest_defaults(rest: &[String]) -> Vec<String> {
     if !has("--dflash-min-p") && df {
         set.extend(["--dflash-min-p".into(), "0.5".into()]);
     }
-    // two cards: two conversation slots, so two requests at once overlap the two stages (docs/PLAN_PAIR_PIPELINING_2026-11-19.md, STATUS 183 to 185: two long answers decode +48% more
-    // tokens a second, a lone request, a chat's follow-up turns and a long prompt cost nothing measurable, a second slot reserves 0.6 GiB of the expert cache); `--slots 1` is the old behaviour
-    let two_cards = rest.iter().position(|a| a == "--gpus").and_then(|i| rest.get(i + 1)).is_some_and(|v| v.split(',').filter(|x| !x.trim().is_empty()).count() >= 2);
-    if two_cards && !has("--slots") && !has("--mtp") {
-        set.extend(["--slots".into(), "2".into()]);
-    }
+    // Single-slot (`--slots 1`) is the default on dual GPUs so both cards dedicate the ~1.6 GiB second-slot KV/state budget
+    // to resident experts (unlocking +888 expert slots on GPU 0 and extra resident layers on GPU 1); pass `--slots 2` explicitly for concurrent API serving.
     if !set.is_empty() {
         eprintln!("shadowzero serve: fastest-mode defaults: {} (--exact for the exact path)", set.join(" "));
     }

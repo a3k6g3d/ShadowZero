@@ -56,6 +56,7 @@ struct ConvState<'c> {
     replay: Replay<'c>,
     graphs: HashMap<(usize, bool), Graph<'c>>,
     batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64), Graph<'c>>,
+    replay_graphs: HashMap<(usize, u64), Graph<'c>>,
     multi: HashMap<(usize, u8, bool), DeviceBuffer<'c>>,
     df: Option<crate::dflash::DfConv<'c>>,
 }
@@ -673,6 +674,8 @@ pub struct GpuSession<'c, 'm> {
     graphs: HashMap<(usize, bool), Graph<'c>>,
     /// The same for the batched step: (layer, fused norm, tokens, keeping the rollback's inputs).
     batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64), Graph<'c>>,
+    /// Batched state-only rollback replay graphs: `(m_keep, bb.r.ptr)`.
+    replay_graphs: HashMap<(usize, u64), Graph<'c>>,
     /// `SHADOWZERO_FILE_VIEWS=1`: a long prompt's file-only experts are copied to the GPU straight from the OS file cache (read-only views of the model files, registered
     /// for a layer at a time) instead of being read into pinned buffers by the CPU first
     fv_on: bool,
@@ -935,6 +938,24 @@ pub fn quantize_bf16_hc8(bf16_bytes: &[u8], rows: usize, cols: usize) -> Vec<u8>
 fn verify_graphs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SHADOWZERO_VERIFY_GRAPHS").is_ok_and(|v| v == "0"))
+}
+
+/// `SHADOWZERO_REPLAY_FAST=0`: use eager token-by-token `delta_mid` in rollback replay instead of batched graphed state-only replay.
+fn replay_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_REPLAY_FAST").is_ok_and(|v| v == "0"))
+}
+
+/// `SHADOWZERO_ATTN_FFN_GRAPHS=0`: run post-attention FFN router/norms/experts eagerly instead of capturing post-attention FFN CUDA graphs.
+fn attn_ffn_graphs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ATTN_FFN_GRAPHS").is_ok_and(|v| v == "0"))
+}
+
+/// `SHADOWZERO_CONV_F32=0`: use mixed-precision `conv_silu_steps` instead of FP32 `conv_silu_steps_f` for small batched DeltaNet steps.
+fn conv_f32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_CONV_F32").is_ok_and(|v| v == "0"))
 }
 
 /// `SHADOWZERO_VTIME=1` (STATUS 107): the host's time in `moe_batch` for a verify pass, by part, in ns summed over layers: [layers, wait for the router logits, `route_all`,
@@ -2952,7 +2973,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             };
             parked.push(Some(ConvState {
                 delta, attn, kv_regions, kv_host, ple_state, tokens: Vec::new(), reset_tokens: Vec::new(), pictures: Vec::new(), rope_tab: None, rope_on: false, replay,
-                graphs: HashMap::new(), batch_graphs: HashMap::new(), multi: HashMap::new(), df,
+                graphs: HashMap::new(), batch_graphs: HashMap::new(), replay_graphs: HashMap::new(), multi: HashMap::new(), df,
             }));
         }
 
@@ -3462,6 +3483,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             top_out: Vec::new(),
             zero_copy: std::env::var("SHADOWZERO_ZERO_COPY").is_ok_and(|v| v == "1"),
             batch_graphs: HashMap::new(),
+            replay_graphs: HashMap::new(),
             fv_on: std::env::var("SHADOWZERO_FILE_VIEWS").is_ok_and(|v| v == "1"),
             fv: None,
             fv_regs: Default::default(),
@@ -3703,6 +3725,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         std::mem::swap(&mut self.replay, &mut c.replay);
         std::mem::swap(&mut self.graphs, &mut c.graphs);
         std::mem::swap(&mut self.batch_graphs, &mut c.batch_graphs);
+        std::mem::swap(&mut self.replay_graphs, &mut c.replay_graphs);
         std::mem::swap(&mut self.multi, &mut c.multi);
         match (self.dflash.as_mut(), c.df.as_mut()) {
             (Some(d), Some(dc)) => d.swap_conv(dc),
@@ -7267,23 +7290,53 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let (kd, vh) = (c.ssm_k_heads * c.ssm_head_dim, c.ssm_v_heads);
         let chd = 2 * kd + vh * c.ssm_head_dim;
         let ch = c.hidden * c.streams;
-        for l in lo..hi {
-            if l == c.ple_layer {
-                let p = format!("blk.{l}");
-                for j in 0..kept.len() {
-                    self.k1("ple_conv_step", ch, &[Arg::Ptr(self.replay.ple.ptr + (j * ch * 4) as u64), Arg::Ptr(self.ple_state.ptr),
-                                                  Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))), Arg::Ptr(self.b.gv.ptr),
-                                                  Arg::U32(ch as u32), Arg::U32(c.ple_conv_k as u32), Arg::U32(c.ple_ngram as u32)]);
+        let m_keep = kept.len();
+        let fast_replay = self.tensor_prompt && replay_fast_on()
+            && c.ssm_head_dim == 128 && vh == 3 * c.ssm_k_heads && self.bb.x.bytes >= m_keep * chd * 4
+            && !std::env::var("SHADOWZERO_DELTA_F32").is_ok_and(|v| v == "0")
+            && !std::env::var("SHADOWZERO_DELTA_F4").is_ok_and(|v| v == "0")
+            && !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0");
+        if fast_replay {
+            let graphs = self.graphs_on && verify_graphs()
+                && self.trace.is_none() && self.stop_after.is_none() && self.prof.is_none();
+            if graphs {
+                if self.replay_graphs.len() > 64 {
+                    self.replay_graphs.clear();
                 }
+                let key = (m_keep, self.bb.x.ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.bb_sig);
+                if !self.replay_graphs.contains_key(&key) {
+                    self.gstream.begin_capture().unwrap();
+                    self.capturing.set(true);
+                    self.emit_fast_replay(m_keep);
+                    self.capturing.set(false);
+                    let g = self.gstream.end_capture().unwrap_or_else(|e| panic!("replay graph capture x {m_keep}: {e}"));
+                    self.replay_graphs.insert(key, g);
+                }
+                if let Err(e) = self.replay_graphs[&key].launch(&self.gstream) {
+                    panic!("replay graph (m_keep {m_keep}): {e}");
+                }
+            } else {
+                self.emit_fast_replay(m_keep);
             }
-            if c.is_attention(l) {
-                continue;
-            }
-            let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
-            let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
-            for j in 0..kept.len() {
-                self.delta_mid(l, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
-                               ba + ((MAX_VERIFY + j) * vh * 4) as u64, self.b.o.ptr);
+        } else {
+            for l in lo..hi {
+                if l == c.ple_layer {
+                    let p = format!("blk.{l}");
+                    for j in 0..kept.len() {
+                        self.k1("ple_conv_step", ch, &[Arg::Ptr(self.replay.ple.ptr + (j * ch * 4) as u64), Arg::Ptr(self.ple_state.ptr),
+                                                      Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))), Arg::Ptr(self.b.gv.ptr),
+                                                      Arg::U32(ch as u32), Arg::U32(c.ple_conv_k as u32), Arg::U32(c.ple_ngram as u32)]);
+                    }
+                }
+                if c.is_attention(l) {
+                    continue;
+                }
+                let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+                let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+                for j in 0..kept.len() {
+                    self.delta_mid(l, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
+                                   ba + ((MAX_VERIFY + j) * vh * 4) as u64, self.b.o.ptr);
+                }
             }
         }
         self.tokens.extend_from_slice(kept);
@@ -7293,6 +7346,71 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.k1("copy", ch, &[Arg::Ptr(last), Arg::Ptr(row(&self.bb.r, ch, kept.len() - 1)), Arg::U32(ch as u32)]);
         }
         Ok(true)
+    }
+
+    /// Batched state-only replay across this stage's layers (`m_keep <= MAX_VERIFY`): updates PLE conv history via
+    /// `ple_state_update` and DeltaNet recurrent/conv states via `conv_silu_steps_kv_f` -> K-only `l2norm_qk_rows_f` ->
+    /// `delta_replay128_kh2` without computing unused `q`, `S·q`, `o`, or gated RMSNorm.
+    fn emit_fast_replay(&self, m_keep: usize) {
+        let (lo, hi) = self.layers;
+        let c = &self.m.cfg;
+        let (kh, vh, d) = (c.ssm_k_heads, c.ssm_v_heads, c.ssm_head_dim);
+        let kd = kh * d;
+        let chd = 2 * kd + vh * d;
+        let ch = c.hidden * c.streams;
+        for l in lo..hi {
+            if l == c.ple_layer {
+                let hist = c.ple_conv_k.saturating_sub(1) * c.ple_ngram;
+                if hist > 0 {
+                    self.k1("ple_state_update", ch, &[
+                        Arg::Ptr(self.replay.ple.ptr),
+                        Arg::Ptr(self.ple_state.ptr),
+                        Arg::U32(ch as u32),
+                        Arg::U32(hist as u32),
+                        Arg::U32(m_keep as u32),
+                    ]);
+                }
+            }
+            if c.is_attention(l) {
+                continue;
+            }
+            let p = format!("blk.{l}");
+            let (s, conv) = self.delta[l].as_ref().unwrap();
+            let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+            let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+            let beta = ba;
+            let alpha = ba + (MAX_VERIFY * vh * 4) as u64;
+            self.k1("conv_silu_steps_kv_f", chd, &[
+                Arg::Ptr(qkv),
+                Arg::Ptr(conv.ptr),
+                Arg::Ptr(self.sv(&format!("{p}.ssm_conv1d.weight"))),
+                Arg::Ptr(self.bb.x.ptr),
+                Arg::U32(chd as u32),
+                Arg::U32(kd as u32),
+                Arg::U32(c.conv_k as u32),
+                Arg::U32(m_keep as u32),
+            ]);
+            self.k2("l2norm_qk_rows_f", kh as u32, m_keep as u32, 128, &[
+                Arg::Ptr(self.bb.x.ptr + (kd * 4) as u64),
+                Arg::U32(kh as u32),
+                Arg::U32(d as u32),
+                Arg::F32(1.0),
+                Arg::U32(chd as u32),
+            ]);
+            self.k("delta_replay128_kh2", (kh * 8) as u32, 64, &[
+                Arg::Ptr(self.bb.x.ptr + (kd * 4) as u64),
+                Arg::Ptr(self.bb.x.ptr + (2 * kd * 4) as u64),
+                Arg::U32(chd as u32),
+                Arg::Ptr(beta),
+                Arg::Ptr(alpha),
+                Arg::U32(vh as u32),
+                Arg::Ptr(self.sv(&format!("{p}.ssm_a"))),
+                Arg::Ptr(self.sv(&format!("{p}.ssm_dt.bias"))),
+                Arg::Ptr(s.ptr),
+                Arg::U32(kh as u32),
+                Arg::U32(m_keep as u32),
+            ]);
+        }
     }
 
     /// `step_batch_verify` through this session's layers (`step_batch_stage`): the pass also records what `rollback_replay` needs.
@@ -7884,14 +8002,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 let mut wrote_hc = false;
                 if graphs && !c.is_attention(l) && l != c.ple_layer {
                     let on = self.replay.on.get();
-                    let res_infos = if self.res_eaddr[l].is_some() {
-                        let names = [format!("blk.{l}.ffn_gate_exps.weight"), format!("blk.{l}.ffn_up_exps.weight"), format!("blk.{l}.ffn_down_exps.weight")];
-                        let infos: Vec<TensorInfo> = names.iter().map(|n| self.expert_info(n)).collect();
-                        if self.resident_dev_plan_ok(l, m, &infos) { Some(infos) } else { None }
-                    } else {
-                        None
-                    };
-                    if let Some(infos) = res_infos {
+                    if let Some(infos) = self.res_infos_if_ok(l, m) {
                         self.clear_dp_copied_if_dirty();
                         let next_ref = next.as_deref();
                         // the key holds where the batch buffers are (the graph's launches carry their addresses): the same row count at another address - a prompt that lent another stretch of the KV window - is another graph
@@ -7922,6 +8033,39 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         heap_check("delta segment (graph) queued");
                         self.moe_batch(l, m, &mut logs[s0..s0 + m], true, None);
                         heap_check("moe_batch after a graph segment");
+                        self.lt_point("moe (router wait, fetch, experts)");
+                    }
+                } else if graphs && self.tensor_prompt && c.is_attention(l) && l != c.ple_layer && attn_ffn_graphs_on() {
+                    heap_check("attention start (eager)");
+                    self.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, m);
+                    self.attention_batch(l, p0, m);
+                    self.mark("batch: mixers, norms, hc glue");
+                    self.lt_point("attention layer");
+                    heap_check("attention layer queued");
+                    if let Some(infos) = self.res_infos_if_ok(l, m) {
+                        self.clear_dp_copied_if_dirty();
+                        let next_ref = next.as_deref();
+                        self.batch_graph_segment((l, false, m, false, self.rows, self.bb.r.ptr), |s| {
+                            s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                            s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                            s.moe_router_batch(l, m);
+                            s.moe_batch_resident(l, m, &infos);
+                            s.hc_write_batch(next_ref, m);
+                        });
+                        self.cache.hits += (m * c.n_expert_used) as u64;
+                        wrote_hc = true;
+                        self.lt_point("attn ffn (graph)");
+                        heap_check("attn ffn (graph) queued");
+                    } else {
+                        self.batch_graph_segment((l, false, m, false, self.rows, self.bb.r.ptr), |s| {
+                            s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                            s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                            s.moe_router_batch(l, m);
+                        });
+                        self.lt_point("attn ffn router (graph)");
+                        heap_check("attn ffn router (graph) queued");
+                        self.moe_batch(l, m, &mut logs[s0..s0 + m], true, None);
+                        heap_check("moe_batch after attn ffn graph");
                         self.lt_point("moe (router wait, fetch, experts)");
                     }
                 } else {
@@ -8593,9 +8737,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                                             Arg::U32(ch as u32), Arg::U32(c.conv_k as u32), Arg::U32(m as u32)]);
                 self.k1("conv_state_update", ch, &[Arg::Ptr(qkv_p), Arg::Ptr(conv.ptr), Arg::U32(ch as u32), Arg::U32(c.conv_k as u32), Arg::U32(m as u32)]);
             } else {
-            self.k1("conv_silu_steps", ch, &[Arg::Ptr(qkv_p), Arg::Ptr(conv.ptr),
-                                            Arg::Ptr(self.sv(&format!("{p}.ssm_conv1d.weight"))), Arg::Ptr(bb.x.ptr),
-                                            Arg::U32(ch as u32), Arg::U32(c.conv_k as u32), Arg::U32(m as u32)]);
+                let conv_k = if self.tensor_prompt && conv_f32_on() { "conv_silu_steps_f" } else { "conv_silu_steps" };
+                self.k1(conv_k, ch, &[Arg::Ptr(qkv_p), Arg::Ptr(conv.ptr),
+                                      Arg::Ptr(self.sv(&format!("{p}.ssm_conv1d.weight"))), Arg::Ptr(bb.x.ptr),
+                                      Arg::U32(ch as u32), Arg::U32(c.conv_k as u32), Arg::U32(m as u32)]);
             }
             self.k2(self.nk("l2norm_qk_rows", "l2norm_qk_rows_f"), (2 * kh) as u32, m as u32, 128, &[Arg::Ptr(bb.x.ptr), Arg::U32(kh as u32), Arg::U32(d as u32),
                                                                        Arg::F32((d as f32).sqrt()), Arg::U32(ch as u32)]);
@@ -9222,6 +9367,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.multi_cols(l, 2, false, m);
         self.k1("swiglu", m * sff, &[Arg::Ptr(bb.sg.ptr), Arg::Ptr(bb.su.ptr), Arg::Ptr(bb.sa.ptr), Arg::U32((m * sff) as u32)]);
         self.mv_cols(&format!("blk.{l}.ffn_down_shexp.weight"), bb.sa.ptr, sff, bb.so.ptr, h, m);
+    }
+
+    fn res_infos_if_ok(&self, l: usize, m: usize) -> Option<Vec<TensorInfo>> {
+        if self.res_eaddr.get(l).and_then(|x| x.as_ref()).is_none() {
+            return None;
+        }
+        let names = [format!("blk.{l}.ffn_gate_exps.weight"), format!("blk.{l}.ffn_up_exps.weight"), format!("blk.{l}.ffn_down_exps.weight")];
+        let infos: Vec<TensorInfo> = names.iter().map(|n| self.expert_info(n)).collect();
+        self.resident_dev_plan_ok(l, m, &infos).then_some(infos)
     }
 
     fn resident_dev_plan_ok(&self, l: usize, m: usize, infos: &[TensorInfo]) -> bool {

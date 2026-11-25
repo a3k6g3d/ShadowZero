@@ -24,7 +24,7 @@ import json, os, subprocess, sys, time, urllib.error, urllib.request
 
 MODEL = "J:/Models/Lygodactylus-Qwen3.8-Flash-Next-Uncensored-exl3-mixD18"
 PORT = 8092
-EXE = "J:/ShadowZero/target/release/shadowzero.exe"
+EXE = "J:/ShadowZero/target-dev/release/shadowzero.exe"
 BASE = ["serve", MODEL, "--host", "127.0.0.1", "--port", str(PORT),
         "--gpus", "0,1", "--power-limit", "5070=200,5060=150", "--ctx", "65536",
         "--ram-tier-gib", "16", "--ram-floor-gib", "2.5"]
@@ -34,6 +34,10 @@ CAP = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
        "J:/ShadowZero/tools/run_capped.ps1", "-CapGiB", "28", "-FloorGiB", "3"]
 
 ARMS = {
+    "auto":     ([], {}),
+    "split15":  (["--split", "15"], {}),
+    "split16":  (["--split", "16"], {}),
+    "split17":  (["--split", "17"], {}),
     "base":     ([], {}),
     "spec2":    (["--spec", "2"], {}),
     "slots1":   (["--slots", "1"], {}),
@@ -42,6 +46,10 @@ ARMS = {
     "minp3":    (["--dflash-min-p", "0.3"], {}),
     "spec5":    (["--spec", "5"], {}),
     "spec7d":   (["--spec", "7"], {"SHADOWZERO_DYN_NEURAL_K": "1"}),
+    "v0172":    ([], {"SHADOWZERO_REPLAY_FAST": "0", "SHADOWZERO_ATTN_FFN_GRAPHS": "0", "SHADOWZERO_CONV_F32": "0"}),
+    "v0173":    ([], {}),
+    "admit1":   (["--admit-after", "1"], {}),
+    "vrank1":   (["--verify-rank", "1"], {}),
 }
 OUT = "J:/ShadowZero/target/bench/spec-2026-11-23"
 
@@ -161,7 +169,7 @@ def run_arm(name, extra_flags, extra_env):
         proc = subprocess.Popen(CAP + ["-Out", f"{OUT}/{name}.srv", "-Exe", EXE, "-Arguments", args],
                                 stdout=fo, stderr=fe, env=env)
         try:
-            print(f"[{name}] ready in {wait_ready(proc, name):.0f} s  env={extra_env or '-'}  flags={' '.join(extra_flags) or '-'}", flush=True)
+            print(f"[{name}] ready in {wait_ready(proc, name):.0f} s  gpu_used_mib={gpu_free()}  env={extra_env or '-'}  flags={' '.join(extra_flags) or '-'}", flush=True)
             run_client("kv_ram_client.py", 60000, 2)
             time.sleep(2)
         finally:

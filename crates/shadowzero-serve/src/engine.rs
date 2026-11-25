@@ -308,18 +308,19 @@ fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q8: b
 }
 
 /// How many of the model's first layers (`0..split`) a resident first-stage card (e.g. the 16 GiB RTX 5060 Ti when the faster RTX 5070 runs the tail + head + DFlash)
-/// can hold with every expert resident plus ~3.2 GiB reserved for its dense weights, KV window and 2,048-row prompt batch buffers (capped at 15 so only tap 5 crosses the split).
-fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_q8: bool) -> usize {
+/// can hold with every expert resident plus ~2.1 GiB (scaled for additional `--slots`) reserved for dense scratch, KV window, and 2,048-row prompt batch buffers.
+fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_q8: bool, slots: usize) -> usize {
     let c = &model.cfg;
     let gib = (1u64 << 30) as f64;
+    let n_slots = slots.max(1) as f64;
     let per = |l: usize| -> f64 {
         ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().filter_map(|r| model.g.tensor(&format!("blk.{l}.{r}.weight")).map(|t| t.nbytes() as f64)).sum::<f64>() + 80.0 * 1024.0 * 1024.0
     };
     let kv_per_pos = if kv_q8 { 22.0 * 1024.0 } else { 57.0 * 1024.0 };
-    let kv_per_layer = n_ctx as f64 * kv_per_pos / c.n_layer as f64;
-    let mut room = vram as f64 - 3.2 * gib;
+    let kv_per_layer = (n_ctx as f64 * kv_per_pos / c.n_layer as f64) * n_slots;
+    let mut room = vram as f64 - (2.1 + 0.35 * (n_slots - 1.0)) * gib;
     let mut n_first = 0;
-    for l in 0..c.n_layer.min(15) {
+    for l in 0..(c.n_layer / 2) {
         let need = per(l) + kv_per_layer;
         if room < need {
             break;
@@ -484,7 +485,7 @@ fn run_cycle(
             let kv_q8 = shadowzero_cuda::session::kv_q8_enabled(model.cfg.head_dim, cfg.tiers.tensor_prompt);
             let split = pair.split.unwrap_or_else(|| {
                 if first_resident {
-                    auto_split_first(&model, c_a.total_mem, cfg.n_ctx, kv_q8)
+                    auto_split_first(&model, c_a.total_mem, cfg.n_ctx, kv_q8, cfg.tiers.slots)
                 } else {
                     auto_split(&model, c_b.total_mem, cfg.n_ctx, if drafter { 1.5 } else { 0.0 }, kv_q8)
                 }

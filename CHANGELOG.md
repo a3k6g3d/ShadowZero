@@ -2,6 +2,26 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.73] — 2026-11-24
+### Changed / Measured
+- **Batched Graphed State-Only Rollback Replay (`kernels/forward.cu`, `crates/shadowzero-cuda/src/{kernels.rs, session.rs}`):**
+  - Added fast-mode Q-skipping conv kernel `conv_silu_steps_kv_f`, templated [`delta_kh_body<W, STATE_ONLY>`](kernels/forward.cu#L616) / `delta_replay128_kh2` (skipping `q` conv math, `q` L2 normalization, `S·q`, `o`, and `gated_rmsnorm`), and [`emit_fast_replay`](crates/shadowzero-cuda/src/session.rs#L7354) (`ple_state_update` on the PLE layer + `conv_silu_steps_kv_f` -> K-only `l2norm_qk_rows_f` -> `delta_replay128_kh2`) captured once per `(m_keep, bb_sig)` into `replay_graphs` (`SHADOWZERO_REPLAY_FAST=0` off; `--exact` keeps eager `delta_mid`).
+- **FP32 Small-Batch Conv & Post-Attention FFN CUDA Graphs (`kernels/forward.cu`, `crates/shadowzero-cuda/src/session.rs`):**
+  - Added FP32 `conv_silu_steps_f` for small verify batches (`m < 8` in `delta_batch`, eliminating 1/64-rate FP64 conv math; `SHADOWZERO_CONV_F32=0` off).
+  - Captured post-attention FFN graphs (`hc_write_batch` -> `hc_read_batch` -> `moe_router_batch`, plus `moe_batch_resident` + `hc_write_batch` when resident) in `batch` (`SHADOWZERO_ATTN_FFN_GRAPHS=0` off; `--exact` unchanged).
+- **Verified (`v0.1.73`):**
+  - `crates/shadowzero-cuda/tests/gpu.rs::delta_replay_fast_matches_delta_batch_and_speeds_up`: **`0.0e0`** diff vs `delta_steps128_kh2`, `5.96e-8` vs FP64 reference, **`12.40x`** faster 24-layer `m = 3` replay (`3,737.0 -> 301.3 us`). (`shadowzero-cuda --lib` `16/16`, `--test drift` `2/2`, `--test gpu` `9/9`, `shadowzero-serve --lib` `106/106`, `0` compiler warnings).
+  - `mixD18` (`--gpus 0,1 --ctx 65536 --ram-tier-gib 16`, `tools/spec_decode_ab.py v0172 v0173 admit1 vrank1`, 4x 300 tok greedy): **`v0173` vs `v0172`** cut rollback **`16.5x`** (`0.49 -> 0.03 s`, **`0.99 -> 0.06 ms/pass`**), reduced per-pass checking **`-0.80 ms/pass`** (`32.81 -> 32.01 ms/pass`) and total per-pass decode **`-6.3%`** (`37.07 -> 34.73 ms/pass`), lifted short decode to **`72.65 tok/s`** avg (`74.4 / 70.9`, peak `74.4 tok/s`, vs `68.85` `v0172`) with `61.15 tok/s` 20k-ctx avg (`59.7 / 62.6`), and raised aggregate decode from `65.22` (`18.40 s`) to **`66.67 tok/s` (`18.00 s`)**. `--admit-after 1` (`64.52 tok/s`) and `--verify-rank 1` (`66.67 tok/s` tie) did not clear the promotion threshold; defaults remain `--verify-rank 2`.
+
+## [0.1.72] — 2026-11-24
+### Changed / Measured
+- **Single-Slot Default (`--slots 1`) & Lifted Dual-GPU Prefix Split Cap (`crates/shadowzero/src/main.rs`, `crates/shadowzero-serve/src/engine.rs`):**
+  - Removed the automatic `--slots 2` default on dual-GPU `serve` in [`fastest_defaults`](crates/shadowzero/src/main.rs#L343-L345) so single-conversation workloads keep the second slot's `~1.6 GiB` of KV/DeltaNet/DFlash state dedicated to resident EXL3 experts (`--slots 2` remains available explicitly for concurrent multi-request serving).
+  - Updated [`auto_split_first`](crates/shadowzero-serve/src/engine.rs#L312-L332) to remove the stale `.min(15)` layer cap (written before `Q8_KV` and `hc8`), scale per-layer KV and scratch reserve with `--slots` (`(2.1 + 0.35 * (slots - 1)) GiB`), and allow up to `n_layer / 2` resident layers on GPU 1 (`RTX 5060 Ti 16 GiB`).
+  - Verified on `mixD18` (`--gpus 0,1 --ctx 65536 --ram-tier-gib 16`, `tools/spec_decode_ab.py`, `8081` parked/resumed):
+    - `auto` (`--slots 1`, **`layers 0..16` on GPU 1, `16..48` on GPU 0**): **`12,510` VRAM expert cache slots (`18.48 GiB`, `+1,508` over `v0.1.71` `base` `--slots 2 --split 15`)** using `14,880 / 16,311 MiB` on GPU 1 and `11,161 / 12,227 MiB` on GPU 0; hit **`59.0 / 59.5 tok/s` (`59.25` avg)** on ~20.2k-ctx decode (`1,256 / 1,333 tok/s` prompt prefill), **`69.5 / 65.5 tok/s`** on short decode, and **`63.2 tok/s` aggregate (`508` passes, `3.27 ms/pass` drafting)**.
+    - Compared against `--split 15` (`11,890` slots, `14,078 MiB` GPU 1, `62.5 tok/s` agg) and `--split 17` (`13,048` slots, `15,190 MiB` GPU 1 where `7/8` arena retry/headroom trimming reduced prefill to `1,251 tok/s` and decode to `61.2 tok/s` agg).
+
 ## [0.1.71] — 2026-11-23
 ### Changed / Measured
 - **`route_fast_into` + `O(1)` Evictable-Slot Tracking in `moe_batch` (`crates/shadowzero-model/src/forward.rs`, `crates/shadowzero-cuda/src/session.rs`):**

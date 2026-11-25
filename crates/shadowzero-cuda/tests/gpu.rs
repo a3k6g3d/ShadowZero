@@ -762,3 +762,261 @@ fn route_f32_and_dflash_parity_and_speedup() {
         }
     }
 }
+
+#[test]
+fn delta_replay_fast_matches_delta_batch_and_speeds_up() {
+    let Some(ctx) = context() else { return };
+    let prog = Program::load(&ctx, file("forward.cu").unwrap()).expect("forward.cu");
+
+    let (kh, vh, d, conv_k, m) = (16usize, 48usize, 128usize, 4usize, 3usize);
+    let (kd, vd) = (kh * d, vh * d);
+    let chd = 2 * kd + vd; // 10_240
+    let eps = 1e-6f32;
+    let q_div = (d as f32).sqrt();
+    let to_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let to_f32 = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+
+    let conv0: Vec<f32> = (0..(conv_k - 1) * chd).map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.03).collect();
+    let s0: Vec<f32> = (0..vh * d * d).map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.015).collect();
+    let qkv: Vec<f32> = (0..m * chd).map(|i| (((i * 13 + 5) % 47) as f32 - 23.0) * 0.04).collect();
+    let w_conv: Vec<f32> = (0..chd * conv_k).map(|i| (((i * 19 + 11) % 37) as f32 - 18.0) * 0.025).collect();
+    let beta: Vec<f32> = (0..m * vh).map(|i| (((i * 7 + 2) % 23) as f32 - 11.0) * 0.1).collect();
+    let alpha: Vec<f32> = (0..m * vh).map(|i| (((i * 11 + 1) % 29) as f32 - 14.0) * 0.08).collect();
+    let ssm_a: Vec<f32> = (0..vh).map(|i| -0.2 - (i as f32 / vh as f32) * 1.3).collect();
+    let dt_bias: Vec<f32> = (0..vh).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+    let w_norm: Vec<f32> = (0..d).map(|i| 0.8 + ((i % 17) as f32) * 0.03).collect();
+    let z: Vec<f32> = (0..m * vd).map(|i| (((i * 23 + 9) % 43) as f32 - 21.0) * 0.04).collect();
+
+    let d_qkv = ctx.alloc(m * chd * 4).unwrap();
+    let d_w_conv = ctx.alloc(chd * conv_k * 4).unwrap();
+    let d_beta = ctx.alloc(m * vh * 4).unwrap();
+    let d_alpha = ctx.alloc(m * vh * 4).unwrap();
+    let d_ssm_a = ctx.alloc(vh * 4).unwrap();
+    let d_dt_bias = ctx.alloc(vh * 4).unwrap();
+    let d_w_norm = ctx.alloc(d * 4).unwrap();
+    let d_z = ctx.alloc(m * vd * 4).unwrap();
+    d_qkv.upload(&to_bytes(&qkv)).unwrap();
+    d_w_conv.upload(&to_bytes(&w_conv)).unwrap();
+    d_beta.upload(&to_bytes(&beta)).unwrap();
+    d_alpha.upload(&to_bytes(&alpha)).unwrap();
+    d_ssm_a.upload(&to_bytes(&ssm_a)).unwrap();
+    d_dt_bias.upload(&to_bytes(&dt_bias)).unwrap();
+    d_w_norm.upload(&to_bytes(&w_norm)).unwrap();
+    d_z.upload(&to_bytes(&z)).unwrap();
+
+    // Path A: Reference FP64 token-by-token delta_mid loop
+    let d_conv_ref = ctx.alloc((conv_k - 1) * chd * 4).unwrap();
+    let d_s_ref = ctx.alloc(vh * d * d * 4).unwrap();
+    let d_x_ref = ctx.alloc(chd * 4).unwrap();
+    let d_o_ref = ctx.alloc(m * vd * 4).unwrap();
+    d_conv_ref.upload(&to_bytes(&conv0)).unwrap();
+    d_s_ref.upload(&to_bytes(&s0)).unwrap();
+    for j in 0..m {
+        let qkv_j = d_qkv.ptr + (j * chd * 4) as u64;
+        let b_j = d_beta.ptr + (j * vh * 4) as u64;
+        let a_j = d_alpha.ptr + (j * vh * 4) as u64;
+        let z_j = d_z.ptr + (j * vd * 4) as u64;
+        let o_j = d_o_ref.ptr + (j * vd * 4) as u64;
+        unsafe {
+            prog.launch("conv_silu_step", (chd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, None, &[
+                Arg::Ptr(qkv_j), Arg::Ptr(d_conv_ref.ptr), Arg::Ptr(d_w_conv.ptr), Arg::Ptr(d_x_ref.ptr),
+                Arg::U32(chd as u32), Arg::U32(conv_k as u32),
+            ]).unwrap();
+            prog.launch("l2norm_qk_heads", ((2 * kh) as u32, 1, 1), (128, 1, 1), 0, None, &[
+                Arg::Ptr(d_x_ref.ptr), Arg::U32(kh as u32), Arg::U32(d as u32), Arg::F32(q_div),
+            ]).unwrap();
+            prog.launch("delta_step", (vh as u32, 1, 1), (d as u32, 1, 1), 0, None, &[
+                Arg::Ptr(d_x_ref.ptr), Arg::Ptr(d_x_ref.ptr + (kd * 4) as u64), Arg::Ptr(d_x_ref.ptr + (2 * kd * 4) as u64),
+                Arg::Ptr(b_j), Arg::Ptr(a_j), Arg::Ptr(d_ssm_a.ptr), Arg::Ptr(d_dt_bias.ptr),
+                Arg::Ptr(d_s_ref.ptr), Arg::Ptr(o_j), Arg::U32(kh as u32), Arg::U32(d as u32),
+            ]).unwrap();
+            prog.launch("gated_rmsnorm_heads", (vh as u32, 1, 1), (128, 1, 1), 0, None, &[
+                Arg::Ptr(o_j), Arg::Ptr(d_w_norm.ptr), Arg::Ptr(z_j), Arg::U32(d as u32), Arg::F32(eps),
+            ]).unwrap();
+        }
+    }
+
+    // Path B: delta_batch fast path
+    let d_conv_bat = ctx.alloc((conv_k - 1) * chd * 4).unwrap();
+    let d_s_bat = ctx.alloc(vh * d * d * 4).unwrap();
+    let d_x_bat = ctx.alloc(m * chd * 4).unwrap();
+    let d_o_bat = ctx.alloc(m * vd * 4).unwrap();
+    d_conv_bat.upload(&to_bytes(&conv0)).unwrap();
+    d_s_bat.upload(&to_bytes(&s0)).unwrap();
+    unsafe {
+        prog.launch("conv_silu_steps_f", (chd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(d_qkv.ptr), Arg::Ptr(d_conv_bat.ptr), Arg::Ptr(d_w_conv.ptr), Arg::Ptr(d_x_bat.ptr),
+            Arg::U32(chd as u32), Arg::U32(conv_k as u32), Arg::U32(m as u32),
+        ]).unwrap();
+        prog.launch("l2norm_qk_rows_f", ((2 * kh) as u32, m as u32, 1), (128, 1, 1), 0, None, &[
+            Arg::Ptr(d_x_bat.ptr), Arg::U32(kh as u32), Arg::U32(d as u32), Arg::F32(q_div), Arg::U32(chd as u32),
+        ]).unwrap();
+        prog.launch("delta_steps128_kh2", ((kh * 8) as u32, 1, 1), (64, 1, 1), 0, None, &[
+            Arg::Ptr(d_x_bat.ptr), Arg::Ptr(d_x_bat.ptr + (kd * 4) as u64), Arg::Ptr(d_x_bat.ptr + (2 * kd * 4) as u64),
+            Arg::U32(chd as u32), Arg::Ptr(d_beta.ptr), Arg::Ptr(d_alpha.ptr), Arg::U32(vh as u32),
+            Arg::Ptr(d_ssm_a.ptr), Arg::Ptr(d_dt_bias.ptr), Arg::Ptr(d_s_bat.ptr), Arg::Ptr(d_o_bat.ptr),
+            Arg::U32(vd as u32), Arg::U32(kh as u32), Arg::U32(m as u32),
+        ]).unwrap();
+        prog.launch("gated_rmsnorm_rows_wf", (vh.div_ceil(4) as u32, m as u32, 1), (128, 1, 1), 0, None, &[
+            Arg::Ptr(d_o_bat.ptr), Arg::Ptr(d_w_norm.ptr), Arg::Ptr(d_z.ptr),
+            Arg::U32(d as u32), Arg::F32(eps), Arg::U32(vd as u32), Arg::U32(vh as u32),
+        ]).unwrap();
+    }
+
+    // Path C: State-only fast replay (Q channels skipped cleanly)
+    let d_conv_rep = ctx.alloc((conv_k - 1) * chd * 4).unwrap();
+    let d_s_rep = ctx.alloc(vh * d * d * 4).unwrap();
+    let d_x_rep = ctx.alloc(m * chd * 4).unwrap();
+    d_conv_rep.upload(&to_bytes(&conv0)).unwrap();
+    d_s_rep.upload(&to_bytes(&s0)).unwrap();
+    d_x_rep.upload(&to_bytes(&vec![-999.0f32; m * chd])).unwrap();
+    unsafe {
+        prog.launch("conv_silu_steps_kv_f", (chd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, None, &[
+            Arg::Ptr(d_qkv.ptr), Arg::Ptr(d_conv_rep.ptr), Arg::Ptr(d_w_conv.ptr), Arg::Ptr(d_x_rep.ptr),
+            Arg::U32(chd as u32), Arg::U32(kd as u32), Arg::U32(conv_k as u32), Arg::U32(m as u32),
+        ]).unwrap();
+        prog.launch("l2norm_qk_rows_f", (kh as u32, m as u32, 1), (128, 1, 1), 0, None, &[
+            Arg::Ptr(d_x_rep.ptr + (kd * 4) as u64), Arg::U32(kh as u32), Arg::U32(d as u32), Arg::F32(1.0), Arg::U32(chd as u32),
+        ]).unwrap();
+        prog.launch("delta_replay128_kh2", ((kh * 8) as u32, 1, 1), (64, 1, 1), 0, None, &[
+            Arg::Ptr(d_x_rep.ptr + (kd * 4) as u64), Arg::Ptr(d_x_rep.ptr + (2 * kd * 4) as u64),
+            Arg::U32(chd as u32), Arg::Ptr(d_beta.ptr), Arg::Ptr(d_alpha.ptr), Arg::U32(vh as u32),
+            Arg::Ptr(d_ssm_a.ptr), Arg::Ptr(d_dt_bias.ptr), Arg::Ptr(d_s_rep.ptr),
+            Arg::U32(kh as u32), Arg::U32(m as u32),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+
+    let mut conv_ref_b = vec![0u8; (conv_k - 1) * chd * 4];
+    let mut conv_bat_b = vec![0u8; (conv_k - 1) * chd * 4];
+    let mut conv_rep_b = vec![0u8; (conv_k - 1) * chd * 4];
+    let mut s_ref_b = vec![0u8; vh * d * d * 4];
+    let mut s_bat_b = vec![0u8; vh * d * d * 4];
+    let mut s_rep_b = vec![0u8; vh * d * d * 4];
+    let mut o_ref_b = vec![0u8; m * vd * 4];
+    let mut o_bat_b = vec![0u8; m * vd * 4];
+    let mut x_rep_b = vec![0u8; m * chd * 4];
+    d_conv_ref.download(&mut conv_ref_b).unwrap();
+    d_conv_bat.download(&mut conv_bat_b).unwrap();
+    d_conv_rep.download(&mut conv_rep_b).unwrap();
+    d_s_ref.download(&mut s_ref_b).unwrap();
+    d_s_bat.download(&mut s_bat_b).unwrap();
+    d_s_rep.download(&mut s_rep_b).unwrap();
+    d_o_ref.download(&mut o_ref_b).unwrap();
+    d_o_bat.download(&mut o_bat_b).unwrap();
+    d_x_rep.download(&mut x_rep_b).unwrap();
+
+    let (conv_ref, conv_bat, conv_rep) = (to_f32(&conv_ref_b), to_f32(&conv_bat_b), to_f32(&conv_rep_b));
+    let (s_ref, s_bat, s_rep) = (to_f32(&s_ref_b), to_f32(&s_bat_b), to_f32(&s_rep_b));
+    let (o_ref, o_bat) = (to_f32(&o_ref_b), to_f32(&o_bat_b));
+    let x_rep = to_f32(&x_rep_b);
+
+    for t in 0..m {
+        for i in 0..kd {
+            assert_eq!(x_rep[t * chd + i], -999.0f32, "Q channel t={t} i={i} was modified");
+        }
+    }
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let diff_conv_bat = max_abs(&conv_rep, &conv_bat);
+    let diff_conv_ref = max_abs(&conv_rep, &conv_ref);
+    let diff_s_bat = max_abs(&s_rep, &s_bat);
+    let diff_s_ref = max_abs(&s_rep, &s_ref);
+    let diff_o_ref = max_abs(&o_bat, &o_ref);
+    assert_eq!(diff_conv_bat, 0.0, "conv_rep vs conv_bat max diff {diff_conv_bat}");
+    assert_eq!(diff_conv_ref, 0.0, "conv_rep vs conv_ref max diff {diff_conv_ref}");
+    assert_eq!(diff_s_bat, 0.0, "s_rep vs s_bat max diff {diff_s_bat}");
+    assert!(diff_s_ref < 1e-4, "s_rep vs fp64 ref max diff {diff_s_ref}");
+    assert!(diff_o_ref < 1e-4, "o_bat vs fp64 ref max diff {diff_o_ref}");
+
+    // 24-layer replay benchmark (m = 3): old eager 288 launches vs batched 72-launch CUDA graph
+    let layers = 24usize;
+    let convs: Vec<_> = (0..layers).map(|_| {
+        let buf = ctx.alloc((conv_k - 1) * chd * 4).unwrap();
+        buf.upload(&to_bytes(&conv0)).unwrap();
+        buf
+    }).collect();
+    let states: Vec<_> = (0..layers).map(|_| {
+        let buf = ctx.alloc(vh * d * d * 4).unwrap();
+        buf.upload(&to_bytes(&s0)).unwrap();
+        buf
+    }).collect();
+
+    let run_eager_24 = || {
+        for l in 0..layers {
+            for j in 0..m {
+                let qkv_j = d_qkv.ptr + (j * chd * 4) as u64;
+                let b_j = d_beta.ptr + (j * vh * 4) as u64;
+                let a_j = d_alpha.ptr + (j * vh * 4) as u64;
+                let z_j = d_z.ptr + (j * vd * 4) as u64;
+                let o_j = d_o_ref.ptr;
+                unsafe {
+                    prog.launch("conv_silu_step", (chd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, None, &[
+                        Arg::Ptr(qkv_j), Arg::Ptr(convs[l].ptr), Arg::Ptr(d_w_conv.ptr), Arg::Ptr(d_x_ref.ptr),
+                        Arg::U32(chd as u32), Arg::U32(conv_k as u32),
+                    ]).unwrap();
+                    prog.launch("l2norm_qk_heads", ((2 * kh) as u32, 1, 1), (128, 1, 1), 0, None, &[
+                        Arg::Ptr(d_x_ref.ptr), Arg::U32(kh as u32), Arg::U32(d as u32), Arg::F32(q_div),
+                    ]).unwrap();
+                    prog.launch("delta_step", (vh as u32, 1, 1), (d as u32, 1, 1), 0, None, &[
+                        Arg::Ptr(d_x_ref.ptr), Arg::Ptr(d_x_ref.ptr + (kd * 4) as u64), Arg::Ptr(d_x_ref.ptr + (2 * kd * 4) as u64),
+                        Arg::Ptr(b_j), Arg::Ptr(a_j), Arg::Ptr(d_ssm_a.ptr), Arg::Ptr(d_dt_bias.ptr),
+                        Arg::Ptr(states[l].ptr), Arg::Ptr(o_j), Arg::U32(kh as u32), Arg::U32(d as u32),
+                    ]).unwrap();
+                    prog.launch("gated_rmsnorm_heads", (vh as u32, 1, 1), (128, 1, 1), 0, None, &[
+                        Arg::Ptr(o_j), Arg::Ptr(d_w_norm.ptr), Arg::Ptr(z_j), Arg::U32(d as u32), Arg::F32(eps),
+                    ]).unwrap();
+                }
+            }
+        }
+    };
+
+    let gstream = ctx.blocking_stream().unwrap();
+    gstream.begin_capture().unwrap();
+    for l in 0..layers {
+        unsafe {
+            prog.launch("conv_silu_steps_kv_f", (chd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, Some(&gstream), &[
+                Arg::Ptr(d_qkv.ptr), Arg::Ptr(convs[l].ptr), Arg::Ptr(d_w_conv.ptr), Arg::Ptr(d_x_rep.ptr),
+                Arg::U32(chd as u32), Arg::U32(kd as u32), Arg::U32(conv_k as u32), Arg::U32(m as u32),
+            ]).unwrap();
+            prog.launch("l2norm_qk_rows_f", (kh as u32, m as u32, 1), (128, 1, 1), 0, Some(&gstream), &[
+                Arg::Ptr(d_x_rep.ptr + (kd * 4) as u64), Arg::U32(kh as u32), Arg::U32(d as u32), Arg::F32(1.0), Arg::U32(chd as u32),
+            ]).unwrap();
+            prog.launch("delta_replay128_kh2", ((kh * 8) as u32, 1, 1), (64, 1, 1), 0, Some(&gstream), &[
+                Arg::Ptr(d_x_rep.ptr + (kd * 4) as u64), Arg::Ptr(d_x_rep.ptr + (2 * kd * 4) as u64),
+                Arg::U32(chd as u32), Arg::Ptr(d_beta.ptr), Arg::Ptr(d_alpha.ptr), Arg::U32(vh as u32),
+                Arg::Ptr(d_ssm_a.ptr), Arg::Ptr(d_dt_bias.ptr), Arg::Ptr(states[l].ptr),
+                Arg::U32(kh as u32), Arg::U32(m as u32),
+            ]).unwrap();
+        }
+    }
+    let replay_graph = gstream.end_capture().unwrap();
+
+    for _ in 0..5 {
+        run_eager_24();
+    }
+    ctx.synchronize().unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        run_eager_24();
+    }
+    ctx.synchronize().unwrap();
+    let eager_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+    for _ in 0..5 {
+        replay_graph.launch(&gstream).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let t1 = std::time::Instant::now();
+    for _ in 0..50 {
+        replay_graph.launch(&gstream).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let fast_us = t1.elapsed().as_secs_f64() * 1e6 / 50.0;
+    let speedup = eager_us / fast_us;
+    eprintln!(
+        "delta_replay_fast_matches_delta_batch_and_speeds_up (24L, m={m}): diff_s_bat={diff_s_bat:.1e} diff_s_ref={diff_s_ref:.2e} diff_o_ref={diff_o_ref:.2e} | eager_288={eager_us:.1} us vs graphed_fast_72={fast_us:.1} us ({speedup:.2}x)"
+    );
+    assert!(fast_us < eager_us, "expected fast graphed replay ({fast_us:.1} us) < eager ({eager_us:.1} us)");
+}

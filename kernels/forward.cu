@@ -248,6 +248,48 @@ extern "C" __global__ void conv_silu_steps(const float* x, float* state, const f
     pdl_launch_dependents();
 }
 
+// Float counterpart of `conv_silu_steps` for small fast-mode verify batches (m < 8): no FP64 pipe, bit-identical order aside from f32 fma.
+extern "C" __global__ void conv_silu_steps_f(const float* x, float* state, const float* w, float* out, unsigned int ch,
+                                             unsigned int k, unsigned int m) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ch) return;
+    pdl_wait();
+    for (unsigned int j = 0; j < m; ++j) {
+        const float xi = x[(u64) j * ch + i];
+        float acc = w[i * k + (k - 1)] * xi;
+        for (unsigned int t = 0; t + 1 < k; ++t) acc = fmaf(w[i * k + t], state[t * ch + i], acc);
+        out[(u64) j * ch + i] = siluf_ref(acc);
+        for (unsigned int t = 0; t + 2 < k; ++t) state[t * ch + i] = state[(t + 1) * ch + i];
+        state[(k - 2) * ch + i] = xi;
+    }
+    pdl_launch_dependents();
+}
+
+// Fast-mode rollback replay conv kernel: Q channels (`i < kd`) only shift `state` in one pass (skipping weight loads,
+// FMA, SiLU, and dead output stores), while K/V channels (`i >= kd`) match `conv_silu_steps_f` bit for bit.
+extern "C" __global__ void conv_silu_steps_kv_f(const float* x, float* state, const float* w, float* out, unsigned int ch,
+                                                unsigned int kd, unsigned int k, unsigned int m) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ch || m == 0) return;
+    pdl_wait();
+    if (i < kd) {
+        for (unsigned int t = 0; t + 1 < k; ++t) {
+            const int n = (int) m - (int) (k - 1) + (int) t;
+            state[(u64) t * ch + i] = n >= 0 ? x[(u64) n * ch + i] : state[(u64) (n + (int) k - 1) * ch + i];
+        }
+    } else {
+        for (unsigned int j = 0; j < m; ++j) {
+            const float xi = x[(u64) j * ch + i];
+            float acc = w[i * k + (k - 1)] * xi;
+            for (unsigned int t = 0; t + 1 < k; ++t) acc = fmaf(w[i * k + t], state[t * ch + i], acc);
+            out[(u64) j * ch + i] = siluf_ref(acc);
+            for (unsigned int t = 0; t + 2 < k; ++t) state[t * ch + i] = state[(t + 1) * ch + i];
+            state[(k - 2) * ch + i] = xi;
+        }
+    }
+    pdl_launch_dependents();
+}
+
 // `conv_silu_steps` with every (token, channel) an independent thread: the window of token j is the k - 1 inputs before it (the carried state for tokens before this batch's
 // first), taps summed in the same order in double, so the outputs are bit for bit `conv_silu_steps`' (one thread a channel walking all m tokens: 32 blocks of 256 on the
 // whole GPU).  Launch (ceil(ch / 256), m); `conv_state_update` then moves the window on (each channel one thread, so the in-place shift is ordered).
@@ -571,13 +613,14 @@ __device__ __forceinline__ void dkh_cp16(float* smem, const float* gmem) {
 __device__ __forceinline__ void dkh_cp4(float* smem, const float* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 }
-template <unsigned int W>   // warps a block: 8 W columns of the state, 32 W threads
+template <unsigned int W, bool STATE_ONLY = false>   // warps a block: 8 W columns of the state, 32 W threads
 static __device__ __forceinline__ void delta_kh_body(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
                                                      const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
                                                      float* o, unsigned int os, unsigned int kh, unsigned int m) {
     const unsigned int d = 128;
     // q and k rows padded as in f4 (element u at u + 4 * (u / 32)): the four row quarters of a warp read four different bank groups
-    __shared__ __align__(16) float sq[2][8][144], sk[2][8][144];
+    __shared__ __align__(16) float sq[STATE_ONLY ? 1 : 2][STATE_ONLY ? 1 : 8][STATE_ONLY ? 1 : 144];
+    __shared__ __align__(16) float sk[2][8][144];
     __shared__ __align__(16) float sv[2][8][3][8 * W];
     __shared__ float sb[2][8][3], sa[2][8][3], sc[8][3][2];
     const unsigned int tid = threadIdx.x, lane = tid % 32, r = lane % 4, cl = (tid / 32) * 8 + lane / 4, base = lane & ~3u;
@@ -592,10 +635,18 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
     pdl_wait();
     auto stage = [&](unsigned int blk) {   // tokens [8 blk, 8 blk + 8) into buffer blk & 1
         const unsigned int bi = blk & 1, t0 = blk * 8;
-        for (unsigned int p = tid; p < 8 * 2 * 32; p += 32 * W) {
-            const unsigned int i = p / 64, w = p % 64, isk = w / 32, pc = w % 32;
-            if (t0 + i < m)
-                dkh_cp16(isk ? &sk[bi][i][4 * pc + 4 * (pc >> 3)] : &sq[bi][i][4 * pc + 4 * (pc >> 3)], (isk ? k : q) + (u64) (t0 + i) * xs + qh * d + 4 * pc);
+        if constexpr (STATE_ONLY) {
+            for (unsigned int p = tid; p < 8 * 32; p += 32 * W) {
+                const unsigned int i = p / 32, pc = p % 32;
+                if (t0 + i < m)
+                    dkh_cp16(&sk[bi][i][4 * pc + 4 * (pc >> 3)], k + (u64) (t0 + i) * xs + qh * d + 4 * pc);
+            }
+        } else {
+            for (unsigned int p = tid; p < 8 * 2 * 32; p += 32 * W) {
+                const unsigned int i = p / 64, w = p % 64, isk = w / 32, pc = w % 32;
+                if (t0 + i < m)
+                    dkh_cp16(isk ? &sk[bi][i][4 * pc + 4 * (pc >> 3)] : &sq[bi][i][4 * pc + 4 * (pc >> 3)], (isk ? k : q) + (u64) (t0 + i) * xs + qh * d + 4 * pc);
+            }
         }
         for (unsigned int p = tid; p < 8 * 3 * 2 * W; p += 32 * W) {
             const unsigned int i = p / (6 * W), w = p % (6 * W), j = w / (2 * W), pp = w % (2 * W);
@@ -627,7 +678,6 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
         __syncthreads();
         for (unsigned int i = 0; i < n; ++i) {
             const float4* kr = (const float4*) &sk[bi][i][36 * r];
-            const float4* qr = (const float4*) &sq[bi][i][36 * r];
             float beta[3], decay[3], vcur[3], p0[3], p1[3];
 #pragma unroll
             for (unsigned int j = 0; j < 3; ++j) { beta[j] = sc[i][j][0]; decay[j] = sc[i][j][1]; vcur[j] = sv[bi][i][j][cl]; p0[j] = 0.0f; p1[j] = 0.0f; }
@@ -665,41 +715,56 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                 }
                 delta[j] = (vcur[j] - mem) * beta[j];
             }
-            float q0[3], q1[3];
+            if constexpr (STATE_ONLY) {
 #pragma unroll
-            for (unsigned int j = 0; j < 3; ++j) { q0[j] = 0.0f; q1[j] = 0.0f; }
+                for (unsigned int c = 0; c < 8; ++c) {
+                    const float4 kv = kr[c];
 #pragma unroll
-            for (unsigned int c = 0; c < 4; ++c) {
-                const float4 kv = kr[c], qv = qr[c];
+                    for (unsigned int j = 0; j < 3; ++j) {
+                        st[j][4 * c + 0] += kv.x * delta[j];
+                        st[j][4 * c + 1] += kv.y * delta[j];
+                        st[j][4 * c + 2] += kv.z * delta[j];
+                        st[j][4 * c + 3] += kv.w * delta[j];
+                    }
+                }
+            } else {
+                const float4* qr = (const float4*) &sq[bi][i][36 * r];
+                float q0[3], q1[3];
+#pragma unroll
+                for (unsigned int j = 0; j < 3; ++j) { q0[j] = 0.0f; q1[j] = 0.0f; }
+#pragma unroll
+                for (unsigned int c = 0; c < 4; ++c) {
+                    const float4 kv = kr[c], qv = qr[c];
+#pragma unroll
+                    for (unsigned int j = 0; j < 3; ++j) {
+                        st[j][4 * c + 0] += kv.x * delta[j]; q0[j] = fmaf(st[j][4 * c + 0], qv.x, q0[j]);
+                        st[j][4 * c + 1] += kv.y * delta[j]; q0[j] = fmaf(st[j][4 * c + 1], qv.y, q0[j]);
+                        st[j][4 * c + 2] += kv.z * delta[j]; q0[j] = fmaf(st[j][4 * c + 2], qv.z, q0[j]);
+                        st[j][4 * c + 3] += kv.w * delta[j]; q0[j] = fmaf(st[j][4 * c + 3], qv.w, q0[j]);
+                    }
+                }
+#pragma unroll
+                for (unsigned int c = 4; c < 8; ++c) {
+                    const float4 kv = kr[c], qv = qr[c];
+#pragma unroll
+                    for (unsigned int j = 0; j < 3; ++j) {
+                        st[j][4 * c + 0] += kv.x * delta[j]; q1[j] = fmaf(st[j][4 * c + 0], qv.x, q1[j]);
+                        st[j][4 * c + 1] += kv.y * delta[j]; q1[j] = fmaf(st[j][4 * c + 1], qv.y, q1[j]);
+                        st[j][4 * c + 2] += kv.z * delta[j]; q1[j] = fmaf(st[j][4 * c + 2], qv.z, q1[j]);
+                        st[j][4 * c + 3] += kv.w * delta[j]; q1[j] = fmaf(st[j][4 * c + 3], qv.w, q1[j]);
+                    }
+                }
 #pragma unroll
                 for (unsigned int j = 0; j < 3; ++j) {
-                    st[j][4 * c + 0] += kv.x * delta[j]; q0[j] = fmaf(st[j][4 * c + 0], qv.x, q0[j]);
-                    st[j][4 * c + 1] += kv.y * delta[j]; q0[j] = fmaf(st[j][4 * c + 1], qv.y, q0[j]);
-                    st[j][4 * c + 2] += kv.z * delta[j]; q0[j] = fmaf(st[j][4 * c + 2], qv.z, q0[j]);
-                    st[j][4 * c + 3] += kv.w * delta[j]; q0[j] = fmaf(st[j][4 * c + 3], qv.w, q0[j]);
+                    float acc = 0.0f;
+#pragma unroll
+                    for (unsigned int r2 = 0; r2 < 4; ++r2) {
+                        const float x0 = __shfl_sync(0xffffffffu, q0[j], base + r2), x1 = __shfl_sync(0xffffffffu, q1[j], base + r2);
+                        acc += x0;
+                        acc += x1;
+                    }
+                    if (r == 0) o[(u64) (t0 + i) * os + (qh + j * kh) * d + col] = acc;
                 }
-            }
-#pragma unroll
-            for (unsigned int c = 4; c < 8; ++c) {
-                const float4 kv = kr[c], qv = qr[c];
-#pragma unroll
-                for (unsigned int j = 0; j < 3; ++j) {
-                    st[j][4 * c + 0] += kv.x * delta[j]; q1[j] = fmaf(st[j][4 * c + 0], qv.x, q1[j]);
-                    st[j][4 * c + 1] += kv.y * delta[j]; q1[j] = fmaf(st[j][4 * c + 1], qv.y, q1[j]);
-                    st[j][4 * c + 2] += kv.z * delta[j]; q1[j] = fmaf(st[j][4 * c + 2], qv.z, q1[j]);
-                    st[j][4 * c + 3] += kv.w * delta[j]; q1[j] = fmaf(st[j][4 * c + 3], qv.w, q1[j]);
-                }
-            }
-#pragma unroll
-            for (unsigned int j = 0; j < 3; ++j) {
-                float acc = 0.0f;
-#pragma unroll
-                for (unsigned int r2 = 0; r2 < 4; ++r2) {
-                    const float x0 = __shfl_sync(0xffffffffu, q0[j], base + r2), x1 = __shfl_sync(0xffffffffu, q1[j], base + r2);
-                    acc += x0;
-                    acc += x1;
-                }
-                if (r == 0) o[(u64) (t0 + i) * os + (qh + j * kh) * d + col] = acc;
             }
         }
         __syncthreads();   // every thread is done with buffer bi and sc: the next block's copy may overwrite
@@ -727,6 +792,11 @@ extern "C" __global__ void __launch_bounds__(32) delta_steps128_kh1(const float*
                                                                     const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
                                                                     float* o, unsigned int os, unsigned int kh, unsigned int m) {
     delta_kh_body<1>(q, k, v, xs, b, a, bs, A, dtb, S, o, os, kh, m);
+}
+extern "C" __global__ void __launch_bounds__(64) delta_replay128_kh2(const float* k, const float* v, unsigned int xs, const float* b,
+                                                                     const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
+                                                                     unsigned int kh, unsigned int m) {
+    delta_kh_body<2, true>(nullptr, k, v, xs, b, a, bs, A, dtb, S, nullptr, 0, kh, m);
 }
 
 // `delta_steps128_f` with the next token's q, k, v, b, a loaded into registers while the current token computes (the token loop waited on its own global loads).
