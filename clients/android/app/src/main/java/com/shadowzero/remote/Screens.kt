@@ -6,6 +6,7 @@ import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -23,6 +24,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -36,13 +40,15 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ChatScreen(model: ChatModel, mod: Modifier) {
+fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
     val scope = rememberCoroutineScope()
+    val media = remember(api) { MediaHost(api) }
     val msgs by model.msgs.collectAsState()
     val stream by model.stream.collectAsState()
     val thinking by model.thinking.collectAsState()
@@ -68,6 +74,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
     // steps folded into one group (ChatRender, like the desktop page)
     val pages by model.pages.collectAsState()
     val rendered = remember(msgs, pages) { renderWithPages(msgs, pages) }
+    media.chatPictures = remember(rendered) { picturesIn(rendered) }
     val prose = stripToolCalls(stream)
     val calling = streamingCallName(stream)
     // the live row shows the thinking on its own too, so a turn that is only thinking is drawn
@@ -120,6 +127,7 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
         if (stick && last >= 0) listState.scrollToItem(last, 1_000_000)
     }
 
+    CompositionLocalProvider(LocalMediaHost provides media) {
     Column(mod) {
         LazyColumn(
             state = listState,
@@ -134,7 +142,8 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
                     is RenderItem.Text -> Bubble(
                         it.who, it.text,
                         bg = if (it.who == "You") MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        images = it.images
                     )
                     is RenderItem.Thinking -> ThinkingCard(it.text, it.forSecs, false)
                     is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
@@ -224,6 +233,8 @@ fun ChatScreen(model: ChatModel, mod: Modifier) {
             }
         }
     }
+    MediaOverlays(media)
+    }
 }
 
 /** The thinking-effort dropdown: a caption naming the current level, opening the page's five
@@ -261,7 +272,7 @@ fun EffortPicker(model: ChatModel) {
 }
 
 @Composable
-fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color) {
+fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color, images: List<String> = emptyList()) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -270,6 +281,9 @@ fun Bubble(who: String, text: String, bg: androidx.compose.ui.graphics.Color) {
             .padding(10.dp)
     ) {
         Text(who, style = MaterialTheme.typography.labelSmall)
+        if (images.isNotEmpty()) Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) { images.forEach { ChatPicture(it, "attached picture", Modifier.width(170.dp)) } }
         MarkdownText(text, MaterialTheme.colorScheme.onSurface)
     }
 }
@@ -304,6 +318,7 @@ fun MarkdownText(text: String, color: androidx.compose.ui.graphics.Color) {
             is MdBlock.Bullet -> Text(spansToAnnotated(b.spans, "•  "), style = body, color = color)
             is MdBlock.Numbered -> Text(spansToAnnotated(b.spans, "${b.n}.  "), style = body, color = color)
             is MdBlock.Para -> Text(spansToAnnotated(b.spans), style = body, color = color)
+            is MdBlock.Media -> MediaBlock(b.alt, b.path)
         }
     }
 }
@@ -405,6 +420,7 @@ fun ToolResultCard(text: String, error: Boolean) {
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        MediaStrip(remember(text) { mediaPathsIn(text) })
     }
 }
 
@@ -454,6 +470,7 @@ fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int)
                 )
             }
         }
+        MediaStrip(remember(steps) { steps.flatMap { mediaPathsIn(it.result ?: "") }.distinct() })
     }
 }
 
@@ -556,68 +573,177 @@ fun StatusScreen(api: Api, settings: Settings, onUnpair: () -> Unit, mod: Modifi
     }
 }
 
+private val NOTE_COLORS = mapOf(
+    "user" to androidx.compose.ui.graphics.Color(0xFF818CF8), "preference" to androidx.compose.ui.graphics.Color(0xFF34D399),
+    "project" to androidx.compose.ui.graphics.Color(0xFFFBBF24), "reference" to androidx.compose.ui.graphics.Color(0xFF38BDF8)
+)
+
+/** The PC's memory notes as the page shows them: grouped by category, narrowed by chips and a search, edited and forgotten in place. */
 @Composable
 fun MemoryScreen(api: Api, mod: Modifier) {
     val scope = rememberCoroutineScope()
-    var notes by remember { mutableStateOf<JsonArray>(buildJsonArray {}) }
+    var notes by remember { mutableStateOf<List<Note>>(emptyList()) }
     var err by remember { mutableStateOf<String?>(null) }
+    var filter by remember { mutableStateOf("all") }
+    var query by remember { mutableStateOf("") }
     var kind by remember { mutableStateOf("user") }
     var text by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf<Note?>(null) }
+    var forgetting by remember { mutableStateOf<Note?>(null) }
     suspend fun refresh() {
-        try { notes = api.memoryList().jsonArray; err = null } catch (e: Exception) { err = e.message }
+        try { notes = notesOf(api.memoryList().jsonArray); err = null } catch (e: Exception) { err = e.message }
     }
+    fun change(what: suspend () -> Unit) { scope.launch { try { what(); refresh() } catch (e: Exception) { err = e.message } } }
     LaunchedEffect(Unit) { refresh() }
+    val shownFilter = if (filter != "all" && notes.none { it.kind == filter }) "all" else filter
     Column(
         mod
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(16.dp), Arrangement.spacedBy(8.dp)
     ) {
-        Text("Memory on the PC", style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Memory on the PC", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            Text("${notes.size} of 60", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        notes.forEach { n ->
-            val o = n.jsonObject
-            val id = o["id"]?.jsonPrimitive?.longOrNull
-            val k = o["kind"]?.jsonPrimitive?.contentOrNull ?: "user"
-            val t = o["text"]?.jsonPrimitive?.contentOrNull ?: ""
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(10.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("[$k]", style = MaterialTheme.typography.labelSmall)
-                        Text(t)
-                    }
-                    if (id != null) {
-                        IconButton(onClick = {
-                            scope.launch {
-                                try { api.memoryDelete(id); refresh() } catch (e: Exception) { err = e.message }
+        OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+            placeholder = { Text("Search notes") })
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            (listOf("all" to "All") + NOTE_KINDS).forEach { (k, label) ->
+                val n = if (k == "all") notes.size else notes.count { it.kind == k }
+                if (n > 0 || k == "all") FilterChip(selected = shownFilter == k, onClick = { filter = k }, label = { Text("$label  $n") })
+            }
+        }
+        val groups = groupNotes(notes, shownFilter, query)
+        if (groups.isEmpty()) Text(
+            if (notes.isEmpty()) "Nothing remembered yet. Tell Shadow something lasting, or add a note below." else "No note matches.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        groups.forEach { (k, rows) ->
+            val tint = NOTE_COLORS[k] ?: MaterialTheme.colorScheme.primary
+            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(8.dp).background(tint, RoundedCornerShape(4.dp)))
+                Text(NOTE_KINDS.first { it.first == k }.second.uppercase(), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            rows.forEach { note ->
+                key(note.id) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(Modifier.height(IntrinsicSize.Min)) {
+                            Box(Modifier.width(4.dp).fillMaxHeight().background(tint))
+                            Column(Modifier.weight(1f).padding(start = 10.dp, top = 10.dp, end = 4.dp)) {
+                                Text(note.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.clickable { editing = note })
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(noteWhen(note.at), style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { editing = note }) { Text("Edit") }
+                                    TextButton(onClick = { forgetting = note }) { Text("Forget") }
+                                }
                             }
-                        }) { Icon(Icons.Default.Delete, "Forget") }
+                        }
                     }
                 }
             }
         }
-        Text("Add a note", style = MaterialTheme.typography.titleSmall)
-        Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("user", "project", "preference", "reference").forEach { k ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = kind == k, onClick = { kind = k })
-                    Text(k)
+        Text("Add a note", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 10.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            NOTE_KINDS.forEach { (k, label) -> FilterChip(selected = kind == k, onClick = { kind = k }, label = { Text(label) }) }
+        }
+        OutlinedTextField(value = text, onValueChange = { text = it.take(MAX_NOTE_CHARS) },
+            modifier = Modifier.fillMaxWidth(), label = { Text("What to remember") })
+        Button(enabled = text.isNotBlank(), onClick = { change { api.memoryAdd(kind, text); text = "" } }) { Text("Remember") }
+    }
+    editing?.let { note ->
+        var draft by remember(note.id) { mutableStateOf(note.text) }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text("Edit note") },
+            text = { OutlinedTextField(value = draft, onValueChange = { draft = it.take(MAX_NOTE_CHARS) }, modifier = Modifier.fillMaxWidth()) },
+            confirmButton = {
+                TextButton(enabled = draft.isNotBlank(), onClick = {
+                    editing = null
+                    if (draft.trim() != note.text) change { api.memoryUpdate(note.id, draft) }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } }
+        )
+    }
+    forgetting?.let { note ->
+        AlertDialog(
+            onDismissRequest = { forgetting = null },
+            title = { Text("Forget this note?") },
+            text = { Text(note.text) },
+            confirmButton = { TextButton(onClick = { forgetting = null; change { api.memoryDelete(note.id) } }) { Text("Forget") } },
+            dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Keep") } }
+        )
+    }
+}
+
+/** One row of the reorder list. */
+private val REORDER_ROW = 56.dp
+
+/** The projects as a short list to move around: drag a row by its handle, or use the arrows.  The list holds the order while a row is moved
+ *  (the finger can outrun the screen's redraws) and hands it to [onOrder] once the row is let go. */
+@Composable
+private fun ReorderList(names: List<Pair<String, String>>, onOrder: (List<String>) -> Unit) {
+    val rowPx = with(androidx.compose.ui.platform.LocalDensity.current) { REORDER_ROW.toPx() }
+    var rows by remember { mutableStateOf(names) }
+    var dragged by remember { mutableStateOf<String?>(null) }
+    var offset by remember { mutableFloatStateOf(0f) }
+    val order by rememberUpdatedState(onOrder)
+    LaunchedEffect(names) { if (dragged == null) rows = names }
+    fun letGo() { dragged = null; offset = 0f; order(rows.map { it.first }) }
+    fun step(from: Int, to: Int) { rows = moved(rows, from, to); order(rows.map { it.first }) }
+    Column {
+        rows.forEachIndexed { i, (id, name) ->
+            key(id) {
+                val lifted = dragged == id
+                Row(
+                    Modifier.fillMaxWidth().height(REORDER_ROW).zIndex(if (lifted) 1f else 0f)
+                        .graphicsLayer { translationY = if (lifted) offset else 0f }
+                        .padding(vertical = 3.dp)
+                        .background(
+                            if (lifted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            RoundedCornerShape(10.dp)
+                        ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "☰", style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.pointerInput(id) {
+                            detectDragGestures(
+                                onDragStart = { dragged = id; offset = 0f },
+                                onDragEnd = { letGo() },
+                                onDragCancel = { letGo() },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    offset += amount.y
+                                    val from = rows.indexOfFirst { it.first == id }
+                                    val to = dragTarget(from, offset, rowPx, rows.size)
+                                    // the row takes its new place at once; what is left of the finger's movement stays as the offset
+                                    if (from >= 0 && to != from) { offset -= (to - from) * rowPx; rows = moved(rows, from, to) }
+                                }
+                            )
+                        }.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, modifier = Modifier.weight(1f))
+                    TextButton(enabled = i > 0, onClick = { step(i, i - 1) }) { Text("↑") }
+                    TextButton(enabled = i < rows.size - 1, onClick = { step(i, i + 1) }) { Text("↓") }
                 }
             }
         }
-        OutlinedTextField(value = text, onValueChange = { text = it },
-            modifier = Modifier.fillMaxWidth(), label = { Text("What to remember") })
-        Button(onClick = {
-            scope.launch {
-                try { api.memoryAdd(kind, text); text = ""; refresh() } catch (e: Exception) { err = e.message }
-            }
-        }) { Text("Remember") }
     }
 }
 
 @Composable
-fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modifier) {
+fun ProjectsScreen(api: Api, model: ChatModel, settings: Settings, onOpenChat: () -> Unit, mod: Modifier) {
     val scope = rememberCoroutineScope()
+    var order by remember { mutableStateOf<List<String>>(emptyList()) }
+    var reordering by remember { mutableStateOf(false) }
+    // read once: only this screen writes it, and a late echo of an earlier write must not replace a newer order
+    LaunchedEffect(Unit) { order = settings.projectOrder.first() }
+    fun saveOrder(ids: List<String>) { order = ids; scope.launch { settings.setProjectOrder(ids) } }
     var projects by remember { mutableStateOf<JsonArray>(buildJsonArray {}) }
     var sessions by remember { mutableStateOf<JsonArray>(buildJsonArray {}) }
     var err by remember { mutableStateOf<String?>(null) }
@@ -640,6 +766,7 @@ fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modi
     ) {
         Row(Modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
             Text("Projects on the PC", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            if (projects.size > 1) TextButton(onClick = { reordering = !reordering }) { Text(if (reordering) "Done" else "Reorder") }
             IconButton(onClick = { showNew = true }) { Icon(Icons.Default.Add, "New project") }
         }
         err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -664,7 +791,18 @@ fun ProjectsScreen(api: Api, model: ChatModel, onOpenChat: () -> Unit, mod: Modi
         }
         if (projects.isEmpty()) Text("No projects yet. Press + to make one.",
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        projects.forEach { p ->
+        val byId = projects.mapNotNull { p -> p.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.let { it to p } }.toMap()
+        val listed = orderProjectIds(order, byId.map { (id, p) ->
+            val o = p.jsonObject
+            id to (o["updated_ts"]?.jsonPrimitive?.doubleOrNull ?: o["created_ts"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
+        })
+        if (reordering) {
+            Text("Drag a project by ☰, or use the arrows. The order is kept on this phone.",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ReorderList(listed.map { it to (byId[it]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "(unnamed)") }) { saveOrder(it) }
+            if (order.isNotEmpty()) TextButton(onClick = { saveOrder(emptyList()) }) { Text("Sort by recent use") }
+        }
+        if (!reordering) listed.mapNotNull { byId[it] }.forEach { p ->
             val po = p.jsonObject
             val pid = po["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
             val pname = po["name"]?.jsonPrimitive?.contentOrNull ?: "(unnamed)"

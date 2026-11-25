@@ -13,6 +13,7 @@ val KEY_URL = stringPreferencesKey("url")
 val KEY_TOKEN = stringPreferencesKey("token")
 val KEY_THEME = stringPreferencesKey("theme")
 val KEY_EFFORT = stringPreferencesKey("effort")
+val KEY_PROJECT_ORDER = stringPreferencesKey("project_order")
 
 /** Saved server address, pairing token, appearance theme and thinking effort. */
 class Settings(private val ctx: Context) {
@@ -22,6 +23,13 @@ class Settings(private val ctx: Context) {
     val theme: Flow<String> = ctx.dataStore.data.map { it[KEY_THEME] ?: "system" }
     /** "off", "low", "medium", "high" or "xhigh"; the page defaults to medium. */
     val effort: Flow<String> = ctx.dataStore.data.map { it[KEY_EFFORT] ?: "medium" }
+
+    /** The order the user gave the projects (their ids, comma separated); empty until one is moved. */
+    val projectOrder: Flow<List<String>> = ctx.dataStore.data.map { p -> (p[KEY_PROJECT_ORDER] ?: "").split(',').filter { it.isNotEmpty() } }
+
+    suspend fun setProjectOrder(ids: List<String>) {
+        ctx.dataStore.edit { it[KEY_PROJECT_ORDER] = ids.joinToString(",") }
+    }
 
     suspend fun save(url: String, token: String) {
         ctx.dataStore.edit {

@@ -142,8 +142,8 @@ fun MainScreen(api: Api, settings: Settings, onUnpair: () -> Unit) {
         }
     ) { pad ->
         when (tab.value) {
-            0 -> ChatScreen(model, Modifier.padding(pad))
-            1 -> ProjectsScreen(api, model, { tab.value = 0 }, Modifier.padding(pad))
+            0 -> ChatScreen(model, api, Modifier.padding(pad))
+            1 -> ProjectsScreen(api, model, settings, { tab.value = 0 }, Modifier.padding(pad))
             2 -> StatusScreen(api, settings, onUnpair, Modifier.padding(pad))
             else -> MemoryScreen(api, Modifier.padding(pad))
         }

@@ -72,6 +72,7 @@ class Api(var baseUrl: String, var token: String) {
         when (method) {
             "GET" -> rb.get()
             "DELETE" -> rb.delete(if (body != null) body.toRequestBody(MEDIA_TYPE) else null)
+            "PUT" -> rb.put((body ?: "{}").toRequestBody(MEDIA_TYPE))
             else -> rb.post((body ?: "{}").toRequestBody(MEDIA_TYPE))
         }
         return rb.build()
@@ -109,7 +110,24 @@ class Api(var baseUrl: String, var token: String) {
             put("kind", kind); put("text", text)
         }))
 
-    suspend fun memoryDelete(id: Long) = json("DELETE", "/v1/memory?id=$id")
+    /** The server takes the note's id in the path (lib.rs memory_api); `?id=` was refused, so Forget did nothing. */
+    suspend fun memoryDelete(id: Long) = json("DELETE", "/v1/memory/$id")
+
+    suspend fun memoryUpdate(id: Long, text: String) =
+        json("PUT", "/v1/memory/$id", JSON.encodeToString(JsonObject.serializer(), buildJsonObject { put("text", text) }))
+
+    /** The request for a media file of the PC (`/v1/media/<file>`), with the pairing token. */
+    fun mediaRequest(path: String): Request = build("GET", path)
+
+    /** The bytes of a media file, refused above [limit] (a phone cannot hold anything much bigger). */
+    suspend fun mediaBytes(path: String, limit: Long = 64L shl 20): ByteArray = withContext(Dispatchers.IO) {
+        OK.newCall(mediaRequest(path)).execute().use { resp ->
+            if (!resp.isSuccessful) throw ApiException(resp.code, if (resp.code == 404) "the file is not on the PC any more" else "the PC answered ${resp.code}")
+            val body = resp.body!!
+            if (body.contentLength() > limit) throw ApiException(413, "the file is too large for the phone")
+            body.bytes()
+        }
+    }
 
     suspend fun enginePark(): JsonElement = json("POST", "/v1/engine/park")
     suspend fun engineResume(): JsonElement = json("POST", "/v1/engine/resume")

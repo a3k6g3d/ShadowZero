@@ -12,7 +12,8 @@ import kotlinx.serialization.json.*
  * parser and of this app's TOOL_CLOSE), so plain is what is accepted here.
  */
 sealed class RenderItem {
-    data class Text(val who: String, val text: String) : RenderItem()
+    /** [images]: the pictures sent with the message, as data URLs. */
+    data class Text(val who: String, val text: String, val images: List<String> = emptyList()) : RenderItem()
     data class ToolCall(val name: String, val args: String) : RenderItem()
     data class ToolResult(val text: String, val error: Boolean) : RenderItem()
 
@@ -323,7 +324,9 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
         if (prose.isBlank() && calls.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
         out
     }
-    "user" -> if (m.content.isBlank() && m.images.isEmpty()) emptyList() else listOf(RenderItem.Text("You", userShown(m)))
+    // the pictures are drawn in the bubble, so its words do not also count them
+    "user" -> if (m.content.isBlank() && m.images.isEmpty()) emptyList()
+    else listOf(RenderItem.Text("You", userShown(m.copy(images = emptyList())), m.images))
     else -> if (m.content.isBlank()) emptyList() else listOf(RenderItem.Text(m.role, m.content))
 }
 
@@ -422,6 +425,48 @@ sealed class MdBlock {
     data class Bullet(val spans: List<Span>) : MdBlock()
     data class Numbered(val n: Int, val spans: List<Span>) : MdBlock()
     data class Code(val text: String) : MdBlock()
+    /** A picture, video or 3-D model of the PC's outputs folder: [path] is `/v1/media/<file>`. */
+    data class Media(val alt: String, val path: String) : MdBlock()
+}
+
+enum class MediaKind { IMAGE, VIDEO, MODEL }
+
+fun mediaKind(path: String): MediaKind = when (path.substringAfterLast('.').lowercase()) {
+    "mp4", "webm" -> MediaKind.VIDEO
+    "stl", "obj", "step", "stp" -> MediaKind.MODEL
+    else -> MediaKind.IMAGE
+}
+
+private const val MEDIA_HOST = """(?:https?://(?:localhost|127\.0\.0\.1)(?::\d+)?)?"""
+private const val MEDIA_EXT = """(?:png|jpe?g|webp|gif|mp4|webm|stl|obj|step|stp)"""
+
+/** `![name](/v1/media/file)` as the page reads it (ui.rs MD_MEDIA): the PC's own media files only, a localhost prefix allowed (it is dropped:
+ *  on the phone the file is asked from the paired PC), and a separator left between two such links or after the last one goes with it. */
+private val MD_MEDIA = Regex(
+    """(!?)\[([^\]\n]*)\]\($MEDIA_HOST(/v1/media/[A-Za-z0-9_.-]+\.$MEDIA_EXT)\)""" +
+        """(?:[ \t]*[.,;|·•–—]+(?=[ \t]*(?:$|!?\[[^\]\n]*\]\($MEDIA_HOST/v1/media/)))?""",
+    RegexOption.IGNORE_CASE
+)
+private val MEDIA_PATH = Regex("""/v1/media/[A-Za-z0-9_.-]+\.$MEDIA_EXT(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+/** The media files a text (a tool's result) names, each once. */
+fun mediaPathsIn(text: String): List<String> = MEDIA_PATH.findAll(text).map { it.value }.distinct().toList()
+
+/** A line cut at its media links: (words, null) and (alt, path) pieces in order.  A link inside `code` stays words, as does a plain
+ *  `[link](...)` to a picture or video (without the `!`); a model file shows either way. */
+private fun splitMedia(line: String): List<Pair<String, String?>> {
+    val out = ArrayList<Pair<String, String?>>()
+    var pos = 0
+    for (m in MD_MEDIA.findAll(line)) {
+        if (line.substring(0, m.range.first).count { it == '`' } % 2 == 1) continue
+        val path = m.groupValues[3]
+        if (m.groupValues[1].isEmpty() && mediaKind(path) != MediaKind.MODEL) continue
+        out.add(line.substring(pos, m.range.first) to null)
+        out.add(m.groupValues[2] to path)
+        pos = m.range.last + 1
+    }
+    out.add(line.substring(pos) to null)
+    return out
 }
 
 /** A line as styling runs: inline `code` first, then **bold**, then *italic* - the page's order. */
@@ -501,14 +546,22 @@ fun parseMarkdown(raw: String): List<MdBlock> {
     for (line in text.split("\n")) {
         val phm = ph.matchEntire(line)
         if (phm != null) { out.add(MdBlock.Code(fences[phm.groupValues[1].toInt()])); continue }
+        // a line's words become its block; the media it links to follow as blocks of their own, and words after them as paragraphs
+        fun add(words: String, block: (List<Span>) -> MdBlock) {
+            splitMedia(words).forEachIndexed { i, (text, path) ->
+                if (path != null) out.add(MdBlock.Media(text, path))
+                else if (i == 0) { if (text.isNotBlank() || words.isBlank()) out.add(block(inlineSpans(text.trimEnd()))) }
+                else if (text.isNotBlank()) out.add(MdBlock.Para(inlineSpans(text.trim())))
+            }
+        }
         val hm = head.matchEntire(line)
-        if (hm != null) { out.add(MdBlock.Heading(hm.groupValues[1].length, inlineSpans(hm.groupValues[2]))); continue }
+        if (hm != null) { add(hm.groupValues[2]) { MdBlock.Heading(hm.groupValues[1].length, it) }; continue }
         val bm = bullet.matchEntire(line)
-        if (bm != null) { out.add(MdBlock.Bullet(inlineSpans(bm.groupValues[1]))); continue }
+        if (bm != null) { add(bm.groupValues[1]) { MdBlock.Bullet(it) }; continue }
         val nm = number.matchEntire(line)
-        if (nm != null) { out.add(MdBlock.Numbered(nm.groupValues[1].toInt(), inlineSpans(nm.groupValues[2]))); continue }
+        if (nm != null) { add(nm.groupValues[2]) { MdBlock.Numbered(nm.groupValues[1].toInt(), it) }; continue }
         if (line.isBlank()) continue
-        out.add(MdBlock.Para(inlineSpans(line)))
+        add(line) { MdBlock.Para(it) }
     }
     return out
 }
