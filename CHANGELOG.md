@@ -2,6 +2,127 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.87] — 2026-11-28
+### Added / Measured
+- **DFlash 2 Training Pipeline Upgrades ([`tools/dflash2_train.py`](tools/dflash2_train.py)):**
+  - Added `--val-data` (dedicated held-out validation directory), `--eval-every N`, `--domain-weight P` (domain-vs-general sampling balance without drowning smaller domain captures), best-checkpoint LoRA snapshot/restoration before merging, and writable NumPy array copy cleanup in `load_table`.
+- **DFlash 2 Coding/Agent Domain-Adaptation Run (`models/dflash2-code-agent`, `mixD18`):**
+  - Captured fresh coding, tool-use, CUDA, and CAD traces via `SHADOWZERO_DF_DUMP` (`bench/dfdata/code_agent_train`: `33` complete `p0=0` seqs / `16,653` generated tokens / `1,279.88 MiB`; `bench/dfdata/code_agent_val`: `9` held-out `p0=0` seqs / `3,820` generated tokens / `300.91 MiB`).
+  - **Held-out `code_agent_val` greedy-walk acceptance (max `7`):** `models/dflash2` `3.088` -> `models/dflash2-ft3` `3.111` -> `models/dflash2-mix` `3.148` -> fine-tuned `models/dflash2-code-agent` (`1,500` steps, `--domain-weight 0.65`, rank `32`, RTX 5060 Ti) **`4.194`** (**`+35.8%`** over stock `dflash2`).
+  - **General-text sanity eval (`bench/dfdata/nothink`, `40` seqs / `20,017` tokens):** `models/dflash2` `3.022` vs `models/dflash2-code-agent` `2.995` (`slot0` `0.800 -> 0.811`).
+  - **Live Greedy A-B-B-A Benchmark on `mixD18` (`--ctx 65536 --gpus 0,1 --ram-tier-gib 16 --ram-floor-gib 3.5 --placement profiles/routing-code-agent.shrc`, 4 coding prompts × `256` tok, `T=0`):** `A1=80.14`, `B1=78.16` (`-2.47%`), `B2=76.15`, `A2=83.51` (`-8.82%`); **mean `A=81.82` vs `B=77.15 tok/s` (`-5.71%`)**. Live slot-0 hit rate fell (`87.3%` -> `79.1%`) with deeper/split survival depths (`k=5` + early `k=2,3`), failing the live A-B-B-A gate — kept `models/dflash2` as default in [`fastest_defaults`](crates/shadowzero/src/main.rs).
+
+## [0.1.86] — 2026-11-28
+### Added / Fixed
+- **Smarter Agent Harness — Automatic Post-Edit Syntax Verification ([`crates/shadowzero-serve/src/orchestrator.rs`](crates/shadowzero-serve/src/orchestrator.rs)):**
+  - `write_file`, `edit_file`, and `replace_lines` now run a fast post-edit syntax check (`<= 4s` timeout, opt-out via `SHADOWZERO_POST_EDIT_CHECK=0`) on `.json` (in-process `serde_json` parse), `.py` (`python` / `py -3` `ast.parse`), and `.js`/`.mjs`/`.cjs` (`node --check`), appending exact syntax diagnostics directly to the tool output on failure while staying silent on valid files.
+- **CRLF-Safe `edit_file` Fallback ([`crates/shadowzero-serve/src/orchestrator.rs`](crates/shadowzero-serve/src/orchestrator.rs)):** When `oldText` uses `\n` against a Windows `\r\n` file, `edit_file` now retries cleanly against normalized `\r\n` text while preserving existing `\r\n` line endings.
+
+## [0.1.85] — 2026-11-28
+### Changed / Measured
+- **Promoted `profiles/routing-code-agent.shrc` to Default Placement ([`crates/shadowzero/src/main.rs`](crates/shadowzero/src/main.rs), [`profiles/routing-code-agent.shrc`](profiles/routing-code-agent.shrc)):**
+  - Expanded `profiles/routing-code-agent.shrc` from `1,536` to **`5,632` tokens** (`48` layers × `512` experts, `56,320` hits per layer) across Rust, Python, CUDA kernels, UI logic, tool docs, and changelog text (`--batch 1`, `SHADOWZERO_GRAPHS=0`).
+  - **Greedy A-B-B-A Benchmark (`mixD18`, `--ctx 65536 --gpus 0,1 --ram-tier-gib 16 --ram-floor-gib 3.5`, `T=0`, 3 prompts × 256 tokens):**
+    - Pair 1: `varied300` `81.31` vs `code-agent` `82.90 tok/s` (**`+1.96%`**)
+    - Pair 2: `varied300` `80.13` vs `code-agent` `82.51 tok/s` (**`+2.97%`**)
+    - Mean: `80.72` → **`82.70 tok/s`** (**`+2.47%`**, lossless expert placement).
+  - Updated `fastest_defaults` in `main.rs` to prefer `profiles/routing-code-agent.shrc` with automatic fallback to `routing-varied300.shrc` and `routing-6prompts.shrc`.
+
+## [0.1.84] — 2026-11-28
+### Added / Measured
+- **Dual-GPU Trace Merging in [`tools/steer_tool.py`](tools/steer_tool.py):** Added `read_sztr_merged` (`<path>` + `<path>.stage1`) and `--last-n K` tail windowing in `diff`, verified via extended `self-test` (`STEER_TOOL_SELF_TEST_OK`).
+- **End-to-End Behavioral Residual Steering Pilot (`mixD18`, `--gpus 0,1`, `--placement profiles/routing-code-agent.shrc`):**
+  - Captured dual-GPU contrast traces (`SHADOWZERO_TRACE_LAYERS=20,24,28,32,36,40`, `hidden=2560`, residual `mean_norm` `0.97` at L20 -> `6.64` at L40) and built a unit-norm 3-layer contrast vector (`L28, L32, L36`).
+  - **`tools/shannon_gate.py` (`--max-tokens 256 --batch 1`, `<= 0.5%` BPC gate):** `alpha0` (`BPC 0.85030`, `PPL 13.1477`) vs `alpha=0.5` (`+9.997%` BPC -> **FAIL**), `alpha=1.0` (`+263.590%` BPC -> **FAIL**), `alpha=2.0` (`+407.901%` BPC -> **FAIL**) because injecting `alpha >= 0.5` across all 4 hyper-connection streams is `30–128%` of layer residual norms.
+  - **4-Case Behavioral Probe (`serve`, `T=0`, `max_tokens=96`):** Baseline emitted `4/4` valid tool calls (`read_file` / `cmd`), while rejected `alpha=0.5` fell to `2/4`; `SHADOWZERO_STEER` remains strictly opt-in, confirming both gates block harmful interventions as designed.
+
+## [0.1.83] — 2026-11-28
+### Added
+- **Dual-GPU Merged Routing Profiles ([`crates/shadowzero-cuda/src/session.rs`](crates/shadowzero-cuda/src/session.rs), [`crates/shadowzero/src/main.rs`](crates/shadowzero/src/main.rs)):** Added `GpuSession::routing_merged()` to aggregate expert routing counts across split-GPU stages and wired `--record-routing PATH` into `shadowzero ppl`.
+
+## [0.1.82] — 2026-11-28
+### Fixed / Measured
+- **Strict `tools/shannon_gate.py` Verdict & Wrapper Exit Parsing ([`tools/shannon_gate.py`](tools/shannon_gate.py)):** Fixed a bug where `run_capped.ps1` exited `0` after printing a non-zero child `exit N` line; `shannon_gate.py` now parses the wrapped child exit code from `run_capped.ps1` stdout AND explicitly enforces `delta_pct <= max_bpc_delta_pct` before printing `PASS`.
+- **`SHADOWZERO_ROUTER_BIAS` Bits-per-Char Gate Sweep on `mixD18` (`--max-tokens 512 --batch 1`, `--gpus 0,1 --tensor-prompt --ram-tier-gib 16`):**
+  - `bias=0` (baseline): `PPL = 5.9716`, `BPC = 0.65444`, `Top-1 = 59.77%`
+  - `bias=0.25`: `PPL = 6.0995`, `BPC = 0.66220` (`+1.186%`, `Top-1 = 60.74%`, child `exit 1` -> **FAIL** at `0.5%` gate)
+  - `bias=0.50`: `PPL = 6.1493`, `BPC = 0.66517` (`+1.640%`, `Top-1 = 60.55%`, child `exit 1` -> **FAIL** at `0.5%` gate)
+  - `bias=0.75`: `PPL = 6.1178`, `BPC = 0.66330` (`+1.353%`, `Top-1 = 60.35%`, child `exit 1` -> **FAIL** at `0.5%` gate)
+  - Kept `SHADOWZERO_ROUTER_BIAS` opt-in (`0` by default) because all tested biases exceed the `<= 0.5%` bits/char regression ceiling.
+
+## [0.1.81] — 2026-11-28
+### Added / Researched
+- **Opt-In Residual Trace & Additive Steering Hook ([`kernels/forward.cu`](kernels/forward.cu#L2776), [`crates/shadowzero-cuda/src/steer.rs`](crates/shadowzero-cuda/src/steer.rs), [`crates/shadowzero-cuda/src/session.rs`](crates/shadowzero-cuda/src/session.rs#L5148)):**
+  - Added CUDA kernel `steer_residual` (`r[row][s * h + i] += scale * vec[i]` across all hyper-connection streams) plus `SZST` / `SZTR` binary parsers/writers and [`ResidualHook`](crates/shadowzero-cuda/src/steer.rs#L171).
+  - Controlled via `SHADOWZERO_STEER`, `SHADOWZERO_STEER_ALPHA`, `SHADOWZERO_TRACE_RES`, and `SHADOWZERO_TRACE_LAYERS` (`0` overhead / `0` VRAM when unset); bypasses CUDA graphs/pipelining only when active and invalidates `rn_ready` whenever a layer is steered so downstream RMS norms recompute cleanly.
+  - Added [`tools/steer_tool.py`](tools/steer_tool.py) (`inspect`, `diff`, `self-test`) to derive `.szst` contrast vectors from captured `.sztr` residual traces.
+- **Shannon-Style Bits-per-Char Quality Gate ([`crates/shadowzero/src/main.rs`](crates/shadowzero/src/main.rs), [`tools/shannon_gate.py`](tools/shannon_gate.py)):**
+  - Upgraded `shadowzero ppl` with multi-GPU `--gpus A[,B]`, `--batch B`, `--max-tokens N`, `--json`, `--save-ref PATH`, `--check-ref PATH`, and `--max-bpc-delta-pct X` (default `0.5%`), computing exact `bpb` (bits/byte), `bpc` (bits/char), `ppl`, and `top1_acc`.
+  - Added [`tools/shannon_gate.py`](tools/shannon_gate.py) to run A/B quality gates under `tools/run_capped.ps1`.
+- **Direct Weight Editing Research ([`docs/RESEARCH_WEIGHT_EDITING.md`](docs/RESEARCH_WEIGHT_EDITING.md)):** Synthesized `vendor/larql-cert` certification audits (`0/15` Gemma 4 ROME, `0/5` GPT-2 XL collateral-drift ROME, `1/3` contextual patches), `vendor/wsp-kit` (`2/7` small-dense loop dampening), 2025–2026 editing limits, and why runtime residual steering + `shadowzero ppl` gating (and eventual DFlash 2 adaptation) are preferred over mutating EXL3 512-expert MoE weights.
+
+## [0.1.80] — 2026-11-28
+### Changed / Optimized
+- **DFlash 2 Hot-Path Optimizations ([`crates/shadowzero-cuda/src/dflash.rs`](crates/shadowzero-cuda/src/dflash.rs), [`crates/shadowzero-cuda/src/session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs)):**
+  - **Single-transfer D2H readback (`draft_pack`):** Packed `out`, `cand`, and `walk_q` into one contiguous `PACK_TOTAL_BYTES` (1,088-byte) device buffer so sampled draft rounds execute **1 synchronous `cuMemcpyDtoH` transfer** instead of 3, decoding directly into stack buffers with zero intermediate `Vec` allocations.
+  - **Pre-resolved observe cache (`DfObserveCache`):** Resolved `fc`, `hidden_norm`, and all 5 layers' `k_proj`/`v_proj`/`k_norm` device pointers/dims once at `DflashModel::load()`, eliminating 20 `format!()` allocations and 15 `HashMap` lookups per `dflash_observe` pass.
+  - **Stack embedding & cached DFlash env flags:** Added `df_embed_into` using a stack `[f32; HIDDEN]` buffer, cached `SHADOWZERO_DF_DUMP`, `SHADOWZERO_DF_DUMP_DRAFTS`, `SHADOWZERO_DF_FULL_SLOTS`, and `SHADOWZERO_DF_GRAPH` in `OnceLock`, avoided per-element `Vec` allocations when uploading `draft_vocab.bin`, and replaced the 9-argument `dflash_draft_sampled` signature with `DraftSampleOpts` (and `DraftWalkMode` internally).
+- **Session Per-Layer Env Syscall Caching ([`crates/shadowzero-cuda/src/session.rs`](crates/shadowzero-cuda/src/session.rs#L1004)):** Cached `SHADOWZERO_ROPE_F32`, `SHADOWZERO_ATT_F32`, `SHADOWZERO_ATT_TCD`, `SHADOWZERO_ATT_HB`, `SHADOWZERO_SEL_TIME`, `SHADOWZERO_SEL_CPU`, `SHADOWZERO_IDX_F32`, `SHADOWZERO_IDX_V2`, `SHADOWZERO_ATT_V2`, `SHADOWZERO_ATT_V3`, `SHADOWZERO_ATT_TC`, `SHADOWZERO_STAGE_TIME`, `SHADOWZERO_ROUTE_UNIFORM`, `SHADOWZERO_ROUTE_1T`, `SHADOWZERO_DEVPLAN_CHECK`, and `SHADOWZERO_MOE_STATS` in `OnceLock` helpers, eliminating hundreds of per-layer `GetEnvironmentVariableW` calls per forward pass.
+- **Zero-Allocation Speculative Verification & Rejection Sampling ([`crates/shadowzero-serve/src/sampler.rs`](crates/shadowzero-serve/src/sampler.rs), [`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L3030)):** Added reusable `cand_buf`, `prob_buf`, `target_buf`, and `res_buf` buffers on `Sampler` alongside `verify_draft_top` / `verify_draft_full` so candidate filtering, softmax normalization, and residual resampling perform zero heap allocations per drafted token.
+- **Streaming Web UI Frame Coalescing ([`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs#L4976)):** Coalesced SSE token updates (`thinkContent`, full Markdown re-render of `msgContent`, and `scrollToBottom(false)`) through a `requestAnimationFrame` scheduler (`scheduleStreamRender` / `flushStreamRender`) with synchronous flush on thinking collapse, stream completion, and `finally` cleanup.
+- **Code & Clippy Cleanup:** Resolved all 23 `cargo clippy -p shadowzero-serve --lib` warnings (zero-warning clean with `-D warnings`) and all `clippy` warnings in `dflash.rs` and `session_dflash.rs` (including replacing `chunks_exact` with `as_chunks`, `.is_multiple_of()`, type aliases, `EventHub::default()`, and redundant closures).
+
+## [0.1.79] — 2026-11-28
+### Fixed
+- **Mid-task gerund narration auto-nudge ([`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs#L4610)):** Updated `unfinishedTurnNudge` so short mid-task progress narrations that drop their `<tool_call>` (e.g., `"Context is at 85% — collapsing ..., then continuing ..."`) automatically nudge the model to emit the tool call instead of silently ending the turn (`midTaskGerund` + expanded action verbs, while sparing explicit user handoffs and questions).
+- **Stale `SurvivalCalibrator` cost aging & spike clamping ([`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L1596)):** Added round freshness exponential decay (`SURV_STALE_ROUNDS = 250`) and EMA outlier clamping (`[0.5x, 1.8x]`) to `SurvivalCalibrator`, preventing old unused `cost[t]` entries or transient stalls from pinning PAVA weights high and locking out intermediate draft lengths (`k = 2, 3, 4`).
+- **Verified:** `node --check` / `new Function(...)` on `ui.rs`, `node bench/selfctx-2026-11-27/test_selfctx.js`, and `cargo test -p shadowzero-serve --lib --target-dir target-dev` all passed with `0` warnings.
+
+## [0.1.78] — 2026-11-27
+### Added / Measured
+- **Probabilistic DFlash 2 Draft + Lossless Speculative Rejection Sampling (`SHADOWZERO_SPEC_SAMPLE=0` off, default ON for `T > 0` decode):**
+  - **CUDA-graphed sampled walk (`df_walk_sample_p`, [`kernels/forward.cu`](kernels/forward.cu#L3038), [`crates/shadowzero-cuda/src/session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs#L406)):** Added `df_walk_sample_p` + `dflash_draft_sampled` (`SampledDraft`), applying temperature, top-k (`<=16`), min-p, and top-p filtering inside the draft walk kernel and drawing candidates via stateless SplitMix (`[0, 1)`) using dynamic device `meta` inside the captured CUDA graph (`0.00 ms` draft overhead).
+  - **Lossless target verification + residual resampling ([`crates/shadowzero-serve/src/sampler.rs`](crates/shadowzero-serve/src/sampler.rs#L172), [`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L2988)):** Added `target_probs` / `target_probs_top` / `verify_draft` (`min(1, p(d)/q(d))` accept + `max(0, p - q)` residual draw, verified across `100,000` trials in `speculative_rejection_sampling_is_lossless`), wired via `forced_next` in `engine.rs` (`SHADOWZERO_SPEC_SAMPLE=0` reverts to exact-match sampling).
+  - **DSpine-style `SurvivalCalibrator` refinements ([`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L1591)):** Split `SURV_CAL_GREEDY` and `SURV_CAL_SAMPLED`, expanded to 12 logit-spaced probability bins (`0.15..0.99`), and added weighted Pool-Adjacent-Violators (`monotone_costs`) to eliminate noisy non-monotone `cost_ms` inversions.
+  - **Verified (`mixD18`, `--gpus 0,1 --ctx 65536 --ram-tier-gib 16`, `T=1.0, top_k=20, top_p=0.95`, [STATUS 236](docs/STATUS.md)):** `samp_new` vs `samp_old` lifted aggregate decode **`+10.3%`** (`59.11 -> 65.22 tok/s`, `20.30 s -> 18.40 s`), short decode **`+12.0%`** (`65.70 -> 73.60 tok/s`), long ~20.2k decode **`+7.8%`** (`53.90 -> 58.10 tok/s`), acceptance **`43.8% -> 51.2%`** (`p0: 61% -> 72%`), and `2.07 -> 2.36 tok/pass` (`580 -> 509` passes).
+
+## [0.1.77] — 2026-11-27
+### Changed
+- **Calibrated Survival-Probability Chain Gate (`SHADOWZERO_DF_SURVIVAL=cost`, `CAP=5`) Promoted to Default ([`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L1606)):**
+  - Enabled `SurvivalMode::Cost` (`CAP=5`) by default for DFlash 2 after the `v0.1.76` 4-arm A/B (`+4.6%` aggregate decode, `+6.2%` short-ctx, `+1.2%` long-ctx, `2.29 -> 2.49 tok/pass`). Set `SHADOWZERO_DF_SURVIVAL=0` to revert to the flat `--spec 3 --dflash-min-p 0.5` cutoff.
+  - Rebuilt release binaries (`target/release/shadowzero.exe`, `target/release/shadowzero-ui.exe`), also bringing `v0.1.75` (post-snapshot `collapse` rollover/tag fix) into the installed release build.
+
+## [0.1.76] — 2026-11-27
+### Added / Measured
+- **Experimental DSpine-Inspired Survival-Probability Chain Gate (`SHADOWZERO_DF_SURVIVAL`, off by default):**
+  - **Scored DFlash 2 output ([`crates/shadowzero-cuda/src/session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs#L397), [`crates/shadowzero-serve/src/slotsess.rs`](crates/shadowzero-serve/src/slotsess.rs#L337)):** Added `dflash_draft_scored` returning `(tokens, probs)` already emitted by `df_walk` / `df_walk_p` with zero extra GPU work (`dflash_draft` wraps it identically).
+  - **Online conditional survival calibration ([`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs#L1622)):** Added `SurvivalCalibrator` (`SURV_CAL` persisted across requests) with per-`(slot, prob_bin)` empirical acceptance tracking (`ok`/`cnt`), monotonic cumulative survival products, and dynamic length selection via `SHADOWZERO_DF_SURVIVAL=cost` or cumulative survival cutoff (`0.35`, etc.) up to `SHADOWZERO_DF_SURVIVAL_CAP` (`default 5`), also feeding exact tail survival into `DraftPolicy::chain`.
+  - **4-Arm `mixD18` Decode A/B Benchmark (`tools/spec_decode_ab.py`, `target-dev/release/shadowzero.exe`, `--gpus 0,1 --ctx 65536 --ram-tier-gib 16`):**
+    - **`base`** (`--spec 3 --dflash-min-p 0.5`): **`65.57 tok/s`** aggregate (`18.30 s`, long `61.6 / 62.5`, short `70.0 / 69.5`, `524` passes, `2.29` tok/pass, `52.6%` acc).
+    - **`surv_cost5`** (`SHADOWZERO_DF_SURVIVAL=cost`, `CAP=5`): **`68.57 tok/s`** aggregate (`17.50 s`, **`+4.6%`**), long `60.9 / 64.7` (`62.80` avg), short **`74.2 / 74.0`** (`74.10` avg, **`+6.2%`**), **`481` passes (`-8.2%`), `2.49` tok/pass**, `52.5%` acc (`p3: 74%`, `p4: 79%`).
+    - **`surv_t35`** (`SHADOWZERO_DF_SURVIVAL=0.35`, `CAP=7`): **`66.67 tok/s`** aggregate (`18.00 s`, `+1.7%`), long `57.8 / 61.7`, short **`75.5 / 75.9`** (`75.70` avg, **`+8.5%`**), `59.8%` acc across `p0..p6` (`522` passes).
+    - **`surv_cost7`** (`SHADOWZERO_DF_SURVIVAL=cost`, `CAP=7`): `63.16 tok/s` aggregate (`19.00 s`, `-3.7%` due to wider `k=6/7` verify stalls at `55–58 ms`).
+    - Kept `off` by default pending promotion decision (`v0.1.76`, see [STATUS 235](docs/STATUS.md)).
+
+## [0.1.75] — 2026-11-27
+### Fixed
+- **Post-Snapshot Self-Context Race & Stale Tag Trap ([`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs)):**
+  - **Give the model a turn after its first warning (`lastSentSelfCtxWarned` / `selfCtxWarned`):** Added a guard in [`shouldAutoRollover`](crates/shadowzero-serve/src/ui.rs#L4627) so enabling self-managed context mid-chat when prompt usage is already `>= 95%` lets the model see the `>= 75%` warning tag and run `collapse` once instead of immediately triggering a page break before the model ever saw a warning.
+  - **Neutralize stale pre-snapshot collapse tags (`neutralizePreSnapshotSelfCtxTag`):** Recorded `tailEnd` on snapshots created by `takeSnapshot` and `contextFull`, and rewrote any kept-tail or `< snap.upto`-spanning `[mN · prompt X% ... — ...]` tag in [`buildContextMessagesH`](crates/shadowzero-serve/src/ui.rs#L7224) to `[mN · m0-m{upto-1} already condensed into the state snapshot above]` (without mutating `history`), preventing post-snapshot `URGENT: call collapse` echo errors (`prompt is only at 34% of budget`) while keeping KV prefix caching intact.
+  - **Verified:** `node --check` on extracted `ui.rs` script, `node bench/selfctx-2026-11-27/test_selfctx.js`, and `cargo test -p shadowzero-serve --lib --target-dir target-dev` all passed with `0` warnings.
+
+## [0.1.74] — 2026-11-27
+### Fixed / Measured
+- **Model-Driven Context Management (`arXiv:2611.34147v1`, opt-in in Settings -> Task status (`shadow_self_ctx`), `crates/shadowzero-serve/src/{engine.rs, ui.rs}`):**
+  - **Pause competing mid-window compaction ([`buildContextMessagesH`](crates/shadowzero-serve/src/ui.rs#L7188)):** Bypassed silent Stage 1 / Stage 2 / Stage 2b client shortening up to `hardRoom = floor(selfCtxPromptBudget() * 3.4)` when `selfCtxActive()` is on, preventing the page from capping usage below the collapse threshold.
+  - **Align prompt budget, live delta gauge, & rollover timing (`ui.rs`):** Added [`effortThinkBudget`](crates/shadowzero-serve/src/ui.rs#L2410) + [`selfCtxPromptBudget`](crates/shadowzero-serve/src/ui.rs#L2414) matching `engine.rs::fit_context` (`cap - min_reply - 8`), tracked `lastPromptTokens = prompt_n + cache_n` + post-step delta / post-collapse recomputation (`selfCtxEstTokens`, excluding discarded thinking tokens), set `SELF_CTX_AT = 0.75` (`0.85` urgent, `0.40` sanity floor), guarded `shouldAutoRollover` with `prevUsedTokens >= 95% && est >= 97%` so large `read_file` steps cannot preempt `collapse` with a page break, and added a snapshot range notice in `snapshotHead`.
+  - **Step-aligned auto-snapping & `(spans: ...)` discovery (`ui.rs`):** Emitted uncollapsed `[mA-mB Nk, ...]` step spans at `>= 75%` inside `selfCtxTag`, and updated `runCollapseTool` via `collapsibleSteps` to automatically snap `start`/`end` to atomic `[assistant, tool...]` boundaries (eliminating off-by-one tool-result rejections), auto-absorb overlapping collapses, keep `m0`/latest user/tail intact, and require verbatim constant/path preservation.
+  - **Server `fit_context` collapsed-summary handling ([`engine.rs`](crates/shadowzero-serve/src/engine.rs#L1756-L1993)):** Added `is_collapsed_summary` so Stage 2 and Stage 2c never treat `[mS-mE, collapsed by you: ...]` as a new user turn or fold `m0` when emergency fallback compaction runs (`fit_context_preserves_collapsed_summary_and_task`).
+- **Verified (`v0.1.74`):**
+  - `node bench/selfctx-2026-11-27/test_selfctx.js` passed (`budget parity`, `live delta est`, `hardRoom bypass`, `spans tag`, `auto-snap`, `overlap absorb`, `m0/tail protection`, `recall`); `cargo test -p shadowzero-serve --lib` passed **`110/110`** (`5` ignored).
+  - Controlled 8-run A-B-B-A benchmark on `mixD18` (`--gpus 0,1 --ctx 16384`, `bench/selfctx-2026-11-27/results_v2.jsonl`, `on` vs `off` across Tasks A & B, `40/40` files read in both arms):
+    - **`on` vs `off`:** Tied **`18/24`** accuracy (`3/4` runs `6/6`, `1/4` run `0/6` from calling `finish` without values in both arms), while **`on` executed `34/34` `collapse` calls (`0` page breaks vs `31` in `off`, `0` recalls vs `3` in `off`)**, cutting mean wall time **`-22.4%`** (`432.2 s -> 335.2 s`), newly prefilled `prompt_read` tokens **`-37.1%`** (`283,589 -> 178,396`), generated tokens **`-31.5%`** (`11,262 -> 7,718`), and requests **`-22.6%`** (`45.5 -> 35.2`). Setting remains opt-in (`off` by default).
+
 ## [0.1.73] — 2026-11-24
 ### Changed / Measured
 - **Batched Graphed State-Only Rollback Replay (`kernels/forward.cu`, `crates/shadowzero-cuda/src/{kernels.rs, session.rs}`):**

@@ -12,6 +12,8 @@ fn lock(m: &Mutex<()>) -> MutexGuard<'_, ()> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+type VerifyBatchOut = (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>);
+
 /// A pair taken apart for the requests that share it: the two stage locks and what `answer` asks the session that does not change.
 pub struct SlotPair<'c, 'm> {
     parts: PairParts<'c, 'm>,
@@ -164,7 +166,7 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
         b
     }
 
-    fn verify(&mut self, tokens: &[u32], top: bool) -> (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>) {
+    fn verify(&mut self, tokens: &[u32], top: bool) -> VerifyBatchOut {
         // another request may use the second stage while this one's first half runs
         self.drop_lease();
         self.rounds += 1;
@@ -333,6 +335,12 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     }
     pub fn dflash_draft(&mut self, next: u32, k: usize, min_p: f32) -> Vec<u32> {
         both!(self, s => s.dflash_draft(next, k, min_p), h => h.lease_b().dflash_draft(next, k, min_p))
+    }
+    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>) {
+        both!(self, s => s.dflash_draft_scored(next, k), h => h.lease_b().dflash_draft_scored(next, k))
+    }
+    pub fn dflash_draft_sampled(&mut self, next: u32, k: usize, opts: shadowzero_cuda::dflash::DraftSampleOpts) -> shadowzero_cuda::dflash::SampledDraft {
+        both!(self, s => s.dflash_draft_sampled(next, k, opts), h => h.lease_b().dflash_draft_sampled(next, k, opts))
     }
     /// The first stage's half of the last rollback, if it is still to do: `snap` is the snapshot the round's rollbacks go back to.  `answer` calls it where the rounds end and before a
     /// step that is not a round (a no-op for a whole session).

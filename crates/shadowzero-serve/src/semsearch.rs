@@ -924,7 +924,8 @@ impl Index {
                 }
             }
         }
-        let mut v: Vec<(usize, (f32, Option<f32>, Option<f32>))> = fused.into_iter().collect();
+        type FusedHit = (usize, (f32, Option<f32>, Option<f32>));
+        let mut v: Vec<FusedHit> = fused.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         if rank.one_per_source {
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1268,6 +1269,7 @@ pub fn build(
 }
 
 /// `build` over a list of files already found (`scan_files`, or the notes vault's own scan).
+#[allow(clippy::too_many_arguments)]
 pub fn build_files(
     index: &Mutex<Index>,
     progress: &Progress,
@@ -1450,13 +1452,15 @@ pub fn embedder() -> (&'static dyn Embedder, Option<&'static Llama>) {
 }
 
 /// The files of one folder to search, how they are found (`scan`), their index (on disk under the tool cache, refreshed on a thread at most every `every`).
+type ScanFn = fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>;
+
 pub struct Corpus {
     pub index: Mutex<Index>,
     pub progress: Progress,
     pub root: PathBuf,
     cache: PathBuf,
     last_scan: Mutex<Option<Instant>>,
-    scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>,
+    scan: ScanFn,
     chunker: Chunker,
     every: Duration,
     /// Writes of the index to disk wait for this (the refresh thread and the embedding worker both save).
@@ -1486,7 +1490,7 @@ fn cache_path(root: &Path, model_id: &str) -> PathBuf {
 
 impl Corpus {
     /// The corpus of `root` (one per folder for the life of the process; the first call loads its index from disk).
-    pub fn of(root: &Path, scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>, chunker: Chunker, every: Duration) -> &'static Corpus {
+    pub fn of(root: &Path, scan: ScanFn, chunker: Chunker, every: Duration) -> &'static Corpus {
         static ALL: Mutex<Vec<&'static Corpus>> = Mutex::new(Vec::new());
         let mut all = ALL.lock().unwrap();
         if let Some(c) = all.iter().find(|c| c.root == root) {
@@ -1500,7 +1504,7 @@ impl Corpus {
     }
 
     /// A corpus with its index file at `cache` (loaded when it is there).
-    pub fn new(root: PathBuf, cache: PathBuf, scan: fn(&Path) -> Vec<(String, PathBuf, (u64, u64))>, chunker: Chunker, every: Duration) -> Corpus {
+    pub fn new(root: PathBuf, cache: PathBuf, scan: ScanFn, chunker: Chunker, every: Duration) -> Corpus {
         Corpus {
             index: Mutex::new(Index::load(&cache).unwrap_or_default()),
             progress: Progress::default(),

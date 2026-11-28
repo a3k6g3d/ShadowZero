@@ -19,10 +19,51 @@ fn drafter_int8() -> bool {
     *ON.get_or_init(|| !std::env::var("SHADOWZERO_INT8_DRAFTER").is_ok_and(|v| v == "0"))
 }
 
+fn df_dump_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var("SHADOWZERO_DF_DUMP").ok()).as_deref()
+}
+
+fn df_dump_drafts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| df_dump_dir().is_some() && std::env::var("SHADOWZERO_DF_DUMP_DRAFTS").is_ok_and(|v| v == "1"))
+}
+
+fn df_full_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_DF_FULL_SLOTS").is_ok_and(|v| v == "1"))
+}
+
+fn df_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_DF_GRAPH").is_ok_and(|v| v == "0"))
+}
+
+#[derive(Clone, Copy)]
+enum DraftWalkMode {
+    Greedy,
+    GreedyPos(u64),
+    Sampled(u64),
+}
+
+impl DraftWalkMode {
+    fn pos_ptr(self) -> Option<u64> {
+        match self {
+            Self::Greedy => None,
+            Self::GreedyPos(p) | Self::Sampled(p) => Some(p),
+        }
+    }
+
+    fn is_sampled(self) -> bool {
+        matches!(self, Self::Sampled(_))
+    }
+}
+
 impl<'c, 'm> GpuSession<'c, 'm> {
-    /// y_j = W x_j (a BF16 matrix of `rows` x `cols` at `w`) for j < m, x_j at x + j * xs floats, y_j at y + j * ys.
-    fn df_mv_ptr(&self, w: u64, q8: bool, rows: usize, cols: usize, x: u64, xs: usize, y: u64, ys: usize, m: usize) {
-        if q8 && self.df_mv_int8(w, rows, cols, x, xs, y, ys, m) {
+    /// y_j = W x_j (a BF16/Q8_0 matrix `mat` of `rows` x `cols`) for j < m, x_j at x + j * xs floats, y_j at y + j * ys.
+    fn df_mv_ptr(&self, mat: DfMatPtr, x: u64, xs: usize, y: u64, ys: usize, m: usize) {
+        let (w, q8, rows, cols) = (mat.ptr, mat.q8, mat.rows, mat.cols);
+        if q8 && self.df_mv_int8(mat, x, xs, y, ys, m) {
             return;
         }
         let entry = if q8 { "matvec_cols_q8_0" } else { "matvec_cols_bf16" };
@@ -43,10 +84,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// The drafter's Q8_0 matrices on llama.cpp's `mul_mat_vec_q` (STATUS 116): the inputs are quantized to int8 once per call (the drafter's buffers are rewritten between calls, so no reuse of
     /// the quantized copy), up to 8 inputs a launch.  The drafts only propose: the main model verifies every token, so the int8 activations can only change how many drafts are accepted.
     /// Fast mode only (`tensor_prompt`, like `int8_decode`); false when the native library lacks `mmvq` or the buffers do not qualify (the float kernel runs).
-    #[allow(clippy::too_many_arguments)]
-    fn df_mv_int8(&self, w: u64, rows: usize, cols: usize, x: u64, xs: usize, y: u64, ys: usize, m: usize) -> bool {
+    fn df_mv_int8(&self, mat: DfMatPtr, x: u64, xs: usize, y: u64, ys: usize, m: usize) -> bool {
+        let (w, rows, cols) = (mat.ptr, mat.rows, mat.cols);
         let Some(mq) = self.mmq.as_ref() else { return false };
-        if !self.tensor_prompt || !super::int8_decode() || !drafter_int8() || !mq.has_mmvq() || xs % 4 != 0 || x % 16 != 0 || cols % 32 != 0 || ys < rows || mq.mmvq_y_bytes(cols, 8) > self.mmq_y.bytes {
+        if !self.tensor_prompt || !super::int8_decode() || !drafter_int8() || !mq.has_mmvq() || !xs.is_multiple_of(4) || !x.is_multiple_of(16) || !cols.is_multiple_of(32) || ys < rows || mq.mmvq_y_bytes(cols, 8) > self.mmq_y.bytes {
             return false;
         }
         let stream = self.ls().map_or(0, |s| s.raw() as u64);
@@ -66,8 +107,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     fn df_mv(&self, name: &str, x: u64, xs: usize, y: u64, ys: usize, m: usize) {
         let df = self.dflash.as_ref().unwrap();
-        let (rows, cols) = df.dims(name);
-        self.df_mv_ptr(df.ptr(name), df.tensors[name].q8, rows, cols, x, xs, y, ys, m);
+        let t = &df.tensors[name];
+        let mat = DfMatPtr { ptr: df.weights.ptr + t.offset as u64, q8: t.q8, rows: t.rows, cols: t.cols };
+        self.df_mv_ptr(mat, x, xs, y, ys, m);
     }
 
     /// Where this stage writes the taps' features: the drafter's feature rows, or (a first stage feeding the drafter on the next one) its own copy of them.
@@ -106,7 +148,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let Some(df) = self.dflash.as_ref() else { return };
         // the first stage's width is every tap below this stage's first layer
         let w = Self::taps_below(self.layers.0) * HIDDEN;
-        let rows = if w == 0 { 0 } else { feats.len() / w };
+        let rows = feats.len().checked_div(w).unwrap_or(0);
         if rows != own_rows {
             self.df_feat_ok = false;
             return;
@@ -138,9 +180,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     fn df_kv(&self, i: usize, src: u64, pos0: usize, m: usize) {
         let df = self.dflash.as_ref().unwrap();
         let b = &df.bufs;
-        let p = format!("layers.{i}.self_attn");
-        self.df_mv(&format!("{p}.k_proj.weight"), src, HIDDEN, b.kp.ptr, KV_WIDTH, m);
-        self.df_mv(&format!("{p}.v_proj.weight"), src, HIDDEN, b.vp.ptr, KV_WIDTH, m);
+        let lay = df.observe.layers[i];
+        self.df_mv_ptr(lay.k_proj, src, HIDDEN, b.kp.ptr, KV_WIDTH, m);
+        self.df_mv_ptr(lay.v_proj, src, HIDDEN, b.vp.ptr, KV_WIDTH, m);
         self.df_kv_finish(i, pos0, m, None);
     }
 
@@ -149,9 +191,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     fn df_kv_finish(&self, i: usize, pos0: usize, m: usize, pos_ptr: Option<u64>) {
         let df = self.dflash.as_ref().unwrap();
         let b = &df.bufs;
-        let p = format!("layers.{i}.self_attn");
         self.k("df_rmsnorm", (m * N_HEAD_KV) as u32, 256,
-               &[Arg::Ptr(b.kp.ptr), Arg::Ptr(df.ptr(&format!("{p}.k_norm.weight"))), Arg::Ptr(b.kp.ptr), Arg::U32(HEAD_DIM as u32),
+               &[Arg::Ptr(b.kp.ptr), Arg::Ptr(df.observe.layers[i].k_norm), Arg::Ptr(b.kp.ptr), Arg::U32(HEAD_DIM as u32),
                  Arg::F32(EPS)]);
         if let Some(pp) = pos_ptr {
             self.k2("df_rope_p", N_HEAD_KV as u32, m as u32, 64,
@@ -176,17 +217,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // only the last DF_ROWS rows of a long pass have features (`df_capture`)
         let (valid, skip) = (p0 + m, m.saturating_sub(DF_ROWS));
         let (m, p0) = (m - skip, p0 + skip);
-        let (feat, ctxh) = {
+        let (feat, ctxh, obs) = {
             let df = self.dflash.as_ref().unwrap();
-            (df.bufs.feat.ptr, df.bufs.ctxh.ptr)
+            (df.bufs.feat.ptr, df.bufs.ctxh.ptr, df.observe)
         };
-        self.df_mv("fc.weight", feat, NFEAT, ctxh, HIDDEN, m);
-        let hn = self.dflash.as_ref().unwrap().ptr("hidden_norm.weight");
-        self.k("df_rmsnorm", m as u32, 256, &[Arg::Ptr(ctxh), Arg::Ptr(hn), Arg::Ptr(ctxh), Arg::U32(HIDDEN as u32), Arg::F32(EPS)]);
+        self.df_mv_ptr(obs.fc, feat, NFEAT, ctxh, HIDDEN, m);
+        self.k("df_rmsnorm", m as u32, 256, &[Arg::Ptr(ctxh), Arg::Ptr(obs.hidden_norm), Arg::Ptr(ctxh), Arg::U32(HIDDEN as u32), Arg::F32(EPS)]);
         for i in 0..LAYERS {
             self.df_kv(i, ctxh, p0, m);
         }
-        if let Ok(dir) = std::env::var("SHADOWZERO_DF_DUMP") {
+        if let Some(dir) = df_dump_dir() {
             // the features of the rows just read, appended: (p0, m) as u32s then m x NFEAT floats
             let mut bytes = vec![0u8; m * NFEAT * 4];
             self.download(feat, &mut bytes);
@@ -248,18 +288,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         df.valid = n_s;
     }
 
-    fn df_embed(&self, tok: u32) -> Vec<f32> {
+    fn df_embed_into(&self, tok: u32, dst: &mut [f32; HIDDEN]) {
         let (t, bytes) = self.m.dense("token_embd.weight");
         let (qk, qb) = t.ty.block().unwrap();
         let rb = (t.dims[0] / qk * qb) as usize;
-        let mut x = vec![0f32; HIDDEN];
-        dequantize(t.ty, &bytes[tok as usize * rb..(tok as usize + 1) * rb], &mut x).unwrap();
-        x
+        dequantize(t.ty, &bytes[tok as usize * rb..(tok as usize + 1) * rb], dst).unwrap();
     }
 
-    fn df_draft_kernels(&self, n: usize, lo: usize, next: u32, slots: usize, pos_ptr: Option<u64>, mut lap: impl FnMut(&'static str)) {
+    fn df_draft_kernels(&self, n: usize, lo: usize, next: u32, slots: usize, mode: DraftWalkMode, mut lap: impl FnMut(&'static str)) {
         let df = self.dflash.as_ref().unwrap();
         let b = &df.bufs;
+        let pos_ptr = mode.pos_ptr();
+        let sampled = mode.is_sampled();
+        let (out_ptr, cand_ptr, walk_q_ptr) = (b.out_ptr(), b.cand_ptr(), b.walk_q_ptr());
         let (h, nb) = (HIDDEN as u32, BLOCK as u32);
         let w = |name: &str| Arg::Ptr(df.ptr(name));
         let f = |x: u64| Arg::Ptr(x);
@@ -346,31 +387,36 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 .unwrap_or_else(|err| panic!("dflash head: {err}"));
                 lap("head (draft vocabulary)");
                 self.k("df_top16", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(*nv as u32), Arg::U32(*nv as u32), f(ids.ptr),
-                                                        f(b.cand.ptr), f(b.unary.ptr)]);
+                                                        f(cand_ptr), f(b.unary.ptr)]);
             }
             None => {
                 if let Some((_max_sel, sparse_ls, sel_ptr)) = self.mv_head_proxy_sparse(hid1, HIDDEN, self.bb.logits.ptr, slots, 16) {
                     lap("head (q2p sparse x slots)");
                     self.k("df_top16_blks", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(sparse_ls as u32), Arg::Ptr(sel_ptr),
-                                                                 f(b.cand.ptr), f(b.unary.ptr)]);
+                                                                 f(cand_ptr), f(b.unary.ptr)]);
                 } else {
                     self.mv_cols("output.weight", hid1, HIDDEN, self.bb.logits.ptr, vocab, slots);
                     lap("head (output.weight x slots)");
                     self.k("df_top16", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(vocab as u32), Arg::U32(vocab as u32), Arg::Ptr(0),
-                                                            f(b.cand.ptr), f(b.unary.ptr)]);
+                                                            f(cand_ptr), f(b.unary.ptr)]);
                 }
             }
         }
         lap("top16");
         self.df_mv("candidate_selector.hidden_projection.weight", hid1, HIDDEN, b.hp.ptr, RANK, slots);
-        if let Some(pp) = pos_ptr {
-            self.k("df_walk_p", 1, 512, &[f(b.cand.ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
+        if sampled {
+            let pp = pos_ptr.expect("sampled walk requires pos_ptr");
+            self.k("df_walk_sample_p", 1, 512, &[f(cand_ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
+                                                 w("candidate_selector.successor_codebook"), Arg::Ptr(pp), Arg::U32(slots as u32),
+                                                 Arg::U32(RANK as u32), f(out_ptr), f(walk_q_ptr)]);
+        } else if let Some(pp) = pos_ptr {
+            self.k("df_walk_p", 1, 512, &[f(cand_ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
                                           w("candidate_selector.successor_codebook"), Arg::Ptr(pp), Arg::U32(slots as u32),
-                                          Arg::U32(RANK as u32), f(b.out.ptr)]);
+                                          Arg::U32(RANK as u32), f(out_ptr)]);
         } else {
-            self.k("df_walk", 1, 512, &[f(b.cand.ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
+            self.k("df_walk", 1, 512, &[f(cand_ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
                                         w("candidate_selector.successor_codebook"), Arg::U32(next), Arg::U32(slots as u32),
-                                        Arg::U32(RANK as u32), f(b.out.ptr)]);
+                                        Arg::U32(RANK as u32), f(out_ptr)]);
         }
         lap("hidden_projection + walk");
     }
@@ -380,18 +426,51 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// everything before it, 16 candidates a slot from the main model's head, and the selector's best path.  Empty
     /// without features for every position so far.
     pub fn dflash_draft(&mut self, next: u32, k: usize, min_p: f32) -> Vec<u32> {
-        // a pair: the drafter is on the second stage, which holds the same tokens
-        if let Some(p) = self.peer.as_mut() {
-            return p.dflash_draft(next, k, min_p);
+        let (toks, probs) = self.dflash_draft_scored(next, k);
+        // the chain stops after a draft the selector is less sure of than min_p (that draft is kept)
+        let mut out = Vec::with_capacity(toks.len());
+        for (tok, p) in toks.into_iter().zip(probs) {
+            out.push(tok);
+            if p < min_p {
+                break;
+            }
         }
+        out
+    }
+
+    /// Up to `k` (at most `BLOCK - 1`) `(tokens, selector_probs)` without `min_p` truncation (for survival-based truncation).
+    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>) {
+        if let Some(p) = self.peer.as_mut() {
+            return p.dflash_draft_scored(next, k);
+        }
+        let sd = self.dflash_draft_inner(next, k, None);
+        (sd.tokens, sd.max_probs)
+    }
+
+    /// Probabilistic temperature-scaled block draft + per-slot top-16 candidate distribution (for lossless rejection sampling).
+    pub fn dflash_draft_sampled(&mut self, next: u32, k: usize, opts: DraftSampleOpts) -> SampledDraft {
+        if let Some(p) = self.peer.as_mut() {
+            return p.dflash_draft_sampled(next, k, opts);
+        }
+        self.dflash_draft_inner(next, k, Some(opts))
+    }
+
+    fn dflash_draft_inner(
+        &mut self,
+        next: u32,
+        k: usize,
+        sample: Option<DraftSampleOpts>,
+    ) -> SampledDraft {
+        let empty = || SampledDraft { tokens: vec![], max_probs: vec![], cands: vec![], q: vec![] };
         let n = self.tokens.len();
-        let Some(df) = self.dflash.as_ref() else { return vec![] };
+        let Some(df) = self.dflash.as_ref() else { return empty() };
         let k = k.min(BLOCK - 1).min(self.cap.saturating_sub(n + 1));
         if k == 0 || n == 0 || df.valid < n || df.broken {
-            return vec![];
+            return empty();
         }
         if self.dflash.as_ref().unwrap().mask_emb.is_none() {
-            let e = self.df_embed(MASK_TOKEN);
+            let mut e = vec![0f32; HIDDEN];
+            self.df_embed_into(MASK_TOKEN, e.as_mut_slice().try_into().unwrap());
             self.dflash.as_mut().unwrap().mask_emb = Some(e);
         }
         if !self.dflash.as_ref().unwrap().mask_uploaded {
@@ -407,28 +486,55 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.upload_to(emb_ptr + (HIDDEN * 4) as u64, &super::f32s(&rest));
             self.dflash.as_mut().unwrap().mask_uploaded = true;
         }
-        let emb0 = self.df_embed(next);
+        let mut emb0 = [0f32; HIDDEN];
+        self.df_embed_into(next, &mut emb0);
+        let sampled = sample.is_some();
         let prof = self.dflash.as_ref().unwrap().prof.is_some();
-        let dump_drafts = std::env::var("SHADOWZERO_DF_DUMP").is_ok() && std::env::var("SHADOWZERO_DF_DUMP_DRAFTS").is_ok_and(|v| v == "1");
-        let full_slots = prof || dump_drafts || std::env::var("SHADOWZERO_DF_FULL_SLOTS").is_ok_and(|v| v == "1");
+        let dump_drafts = df_dump_drafts();
+        let full_slots = prof || dump_drafts || df_full_slots();
         let slots = if full_slots { BLOCK - 1 } else { k };
-        let use_graph = !prof && !dump_drafts && !std::env::var("SHADOWZERO_DF_GRAPH").is_ok_and(|v| v == "0");
+        let use_graph = !prof && !dump_drafts && df_graph_on();
         let mut laps: Vec<(&'static str, f64)> = vec![];
         let mut t0 = std::time::Instant::now();
-        let (emb_ptr, pos_ptr, out_ptr, lo) = {
+        let (emb_ptr, pos_ptr, pack_ptr, out_ptr, lo) = {
             let df = self.dflash.as_ref().unwrap();
-            (df.bufs.emb.ptr, df.bufs.pos.ptr, df.bufs.out.ptr, df.lo.min(n))
+            (df.bufs.emb.ptr, df.bufs.pos.ptr, df.bufs.draft_pack.ptr, df.bufs.out_ptr(), df.lo.min(n))
         };
         self.upload_to(emb_ptr, &super::f32s(&emb0));
-        if use_graph {
-            let meta = [n as u32, lo as u32, next, 0u32];
-            let meta_bytes: [u8; 16] = unsafe { std::mem::transmute(meta) };
+        if use_graph || sampled {
+            let (inv_t, top_k, top_p, min_p, seed, gen_pos) = sample.map_or((0.0f32, 0usize, 1.0f32, 0.0f32, 0u64, 0usize), |o| {
+                (if o.temp > 0.0 { 1.0 / o.temp } else { 0.0 }, o.top_k, o.top_p, o.min_p, o.seed, o.gen_pos)
+            });
+            let meta = [
+                n as u32,
+                lo as u32,
+                next,
+                inv_t.to_bits(),
+                seed as u32,
+                (seed >> 32) as u32,
+                gen_pos as u32,
+                top_k.min(TOP_K) as u32,
+                top_p.to_bits(),
+                min_p.to_bits(),
+                0u32,
+                0u32,
+            ];
+            let meta_bytes: [u8; 48] = unsafe { std::mem::transmute(meta) };
             self.upload_to(pos_ptr, &meta_bytes);
-            let key = (slots, self.bb.logits.ptr);
+        }
+        let walk_mode = if sampled {
+            DraftWalkMode::Sampled(pos_ptr)
+        } else if use_graph {
+            DraftWalkMode::GreedyPos(pos_ptr)
+        } else {
+            DraftWalkMode::Greedy
+        };
+        if use_graph {
+            let key = (slots, self.bb.logits.ptr, sampled);
             if !self.dflash.as_ref().unwrap().graphs.contains_key(&key) {
                 self.gstream.begin_capture().unwrap();
                 self.capturing.set(true);
-                self.df_draft_kernels(n, lo, next, slots, Some(pos_ptr), |_| {});
+                self.df_draft_kernels(n, lo, next, slots, walk_mode, |_| {});
                 self.capturing.set(false);
                 let g = self.gstream.end_capture().unwrap_or_else(|e| panic!("dflash graph capture ({slots}): {e}"));
                 self.dflash.as_mut().unwrap().graphs.insert(key, g);
@@ -443,23 +549,50 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     t0 = std::time::Instant::now();
                 }
             };
-            self.df_draft_kernels(n, lo, next, slots, None, &mut lap);
+            self.df_draft_kernels(n, lo, next, slots, walk_mode, &mut lap);
         }
-        let mut out = vec![0u8; 2 * slots * 4];
-        self.download(out_ptr, &mut out);
+        let mut toks = Vec::with_capacity(k);
+        let mut probs = Vec::with_capacity(k);
+        let (mut cands, mut q_rows) = (Vec::new(), Vec::new());
+        let word_at = |buf: &[u8], idx: usize| -> u32 {
+            let off = idx * 4;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        if sampled {
+            // Single synchronous D2H transfer for [out | cand | walk_q].
+            let mut pack = [0u8; PACK_TOTAL_BYTES];
+            let dl_len = PACK_WALK_Q_OFF + k * TOP_K * 4;
+            self.download(pack_ptr, &mut pack[..dl_len]);
+            for e in 0..k {
+                toks.push(word_at(&pack[PACK_OUT_OFF..], e));
+                probs.push(f32::from_bits(word_at(&pack[PACK_OUT_OFF..], slots + e)).clamp(0.0, 1.0));
+            }
+            cands.reserve(k);
+            q_rows.reserve(k);
+            for e in 0..k {
+                let mut crow = [0u32; TOP_K];
+                let mut qrow = [0.0f32; TOP_K];
+                let base = e * TOP_K;
+                for c in 0..TOP_K {
+                    crow[c] = word_at(&pack[PACK_CAND_OFF..], base + c);
+                    qrow[c] = f32::from_bits(word_at(&pack[PACK_WALK_Q_OFF..], base + c));
+                }
+                cands.push(crow);
+                q_rows.push(qrow);
+            }
+        } else {
+            let mut out = [0u8; 2 * BLOCK * 4];
+            self.download(out_ptr, &mut out[..2 * slots * 4]);
+            for e in 0..k {
+                toks.push(word_at(&out, e));
+                probs.push(f32::from_bits(word_at(&out, slots + e)).clamp(0.0, 1.0));
+            }
+        }
         if prof {
             laps.push(("download", t0.elapsed().as_secs_f64()));
         }
-        let words: Vec<u32> = out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        // the chain stops after a draft the selector is less sure of than min_p (that draft is kept)
-        let mut toks = Vec::with_capacity(k);
-        for e in 0..k {
-            toks.push(words[e]);
-            if f32::from_bits(words[slots + e]) < min_p {
-                break;
-            }
-        }
-        if let (Ok(dir), true) = (std::env::var("SHADOWZERO_DF_DUMP"), std::env::var("SHADOWZERO_DF_DUMP_DRAFTS").is_ok_and(|v| v == "1")) {
+        if dump_drafts {
+            let dir = df_dump_dir().unwrap();
             // one draft: n, next, then the block's input rows, its final hidden, the candidates (ids, logits), hp, picks
             let rd = |ptr: u64, nf: usize| {
                 let mut b = vec![0u8; nf * 4];
@@ -471,8 +604,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/drafts.bin")).unwrap();
             f.write_all(&(n as u32).to_le_bytes()).unwrap();
             f.write_all(&next.to_le_bytes()).unwrap();
-            for (ptr, nf) in [(d.bufs.emb.ptr, BLOCK * HIDDEN), (d.bufs.hid.ptr, BLOCK * HIDDEN), (d.bufs.cand.ptr, slots * TOP_K),
-                              (d.bufs.unary.ptr, slots * TOP_K), (d.bufs.hp.ptr, slots * RANK), (d.bufs.out.ptr, slots)] {
+            for (ptr, nf) in [(d.bufs.emb.ptr, BLOCK * HIDDEN), (d.bufs.hid.ptr, BLOCK * HIDDEN), (d.bufs.cand_ptr(), slots * TOP_K),
+                              (d.bufs.unary.ptr, slots * TOP_K), (d.bufs.hp.ptr, slots * RANK), (d.bufs.out_ptr(), slots)] {
                 f.write_all(&rd(ptr, nf)).unwrap();
             }
         }
@@ -484,12 +617,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 e.0 += s;
                 e.1 += 1;
             }
-            if df.stats.0 % 40 == 0 {
+            if df.stats.0.is_multiple_of(40) {
                 let rounds = df.stats.0 as f64;
                 let line: Vec<String> = p.iter().map(|(n, (s, _))| format!("{n}: {:.2} ms", 1e3 * s / rounds)).collect();
                 eprintln!("dflash: per draft round after {rounds} rounds: {}", line.join("; "));
             }
         }
-        toks
+        SampledDraft { tokens: toks, max_probs: probs, cands, q: q_rows }
     }
 }

@@ -18,5 +18,6 @@ pub mod probe;
 pub mod rambox;
 pub mod session;
 pub mod sha256;
+pub mod steer;
 
 pub use driver::{Context, CudaError, DeviceBuffer};

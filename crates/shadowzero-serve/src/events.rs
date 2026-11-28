@@ -44,6 +44,12 @@ impl EventHub {
     }
 }
 
+impl Default for EventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---- live chat sync: every window showing a saved chat sees the others' turns as they happen
 //
 // Two kinds of event let the PC page and the phone show one chat at the same time:

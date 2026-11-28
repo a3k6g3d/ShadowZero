@@ -2773,6 +2773,16 @@ extern "C" __global__ void df_capture(const float* r, float* feat, unsigned int 
     feat[(u64) j * nfeat + slot * h + i] = s / (float) cs;
 }
 
+// r[row][s * h + i] += scale * vec[i] across all cs hyper-connection streams; grid = (ceil(h / 256), rows), block = 256
+extern "C" __global__ void steer_residual(float* r, const float* vec, float scale,
+                                          unsigned int h, unsigned int cs) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y;
+    if (i >= h) return;
+    float d = scale * vec[i];
+    float* rj = r + (u64) j * h * cs;
+    for (unsigned int k = 0; k < cs; ++k) rj[(u64) k * h + i] += d;
+}
+
 // y[row] = rmsnorm(x[row]) * w (BF16, shared by the rows); grid = rows, block 256.  In place is fine.
 extern "C" __global__ void df_rmsnorm(const float* x, const unsigned short* w, float* y, unsigned int n, float eps) {
     const float* xr = x + (u64) blockIdx.x * n;
@@ -3019,6 +3029,109 @@ extern "C" __global__ void df_walk_p(const unsigned int* cand, const float* unar
                                      const unsigned short* succ, const unsigned int* meta, unsigned int slots, unsigned int rank,
                                      unsigned int* out) {
     df_walk_impl(cand, unary, hp, pred, succ, meta[2], slots, rank, out);
+}
+
+static __device__ __forceinline__ float df_splitmix_u01(u64 seed, u64 pos) {
+    u64 z = seed + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    u64 x = (z ^ (pos * 0xD6E8FEB86659FD93ULL)) + 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x = x ^ (x >> 31);
+    return (float)((double)(x >> 11) / (double)(1ULL << 53));
+}
+
+// Probabilistic walk over the 16 candidates per slot for temperature-scaled speculative rejection sampling (`SHADOWZERO_SPEC_SAMPLE`).
+// meta layout (u32 words): [0]=n, [1]=lo, [2]=anchor, [3]=inv_t bits, [4]=seed lo, [5]=seed hi, [6]=gen_pos, [7]=top_k, [8]=top_p bits, [9]=min_p bits.
+extern "C" __global__ void df_walk_sample_p(const unsigned int* cand, const float* unary, const float* hp, const unsigned short* pred,
+                                            const unsigned short* succ, const unsigned int* meta, unsigned int slots, unsigned int rank,
+                                            unsigned int* out, float* out_q) {
+    __shared__ float score[16];
+    __shared__ float pv[256];
+    __shared__ unsigned int ptok;
+    unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (threadIdx.x == 0) ptok = meta[2];
+    __syncthreads();
+    float inv_t = __uint_as_float(meta[3]);
+    float inv = inv_t > 0.0f ? inv_t : 1.0f;
+    u64 seed = ((u64) meta[5] << 32) | (u64) meta[4];
+    u64 gen_pos = (u64) meta[6];
+    unsigned int top_k = meta[7];
+    float top_p = __uint_as_float(meta[8]);
+    float min_p = __uint_as_float(meta[9]);
+    for (unsigned int e = 0; e < slots; ++e) {
+        for (unsigned int i = threadIdx.x; i < rank; i += 512) pv[i] = bf16f(pred, (u64) ptok * rank + i) * hp[e * rank + i];
+        __syncthreads();
+        unsigned int tok = cand[e * 16 + warp];
+        float s = 0.0f;
+        for (unsigned int i = lane; i < rank; i += 32) s += pv[i] * bf16f(succ, (u64) tok * rank + i);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) score[warp] = unary[e * 16 + warp] + s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int best = 0;
+            for (unsigned int c = 1; c < 16; ++c) if (score[c] > score[best]) best = c;
+            float q[16];
+            float z = 0.0f;
+            for (unsigned int c = 0; c < 16; ++c) {
+                q[c] = expf((score[c] - score[best]) * inv);
+                z += q[c];
+            }
+            float inv_z = z > 0.0f ? (1.0f / z) : 1.0f;
+            for (unsigned int c = 0; c < 16; ++c) q[c] *= inv_z;
+            float max_q_raw = q[best];
+
+            unsigned int ord[16];
+            for (unsigned int c = 0; c < 16; ++c) ord[c] = c;
+            for (unsigned int i = 1; i < 16; ++i) {
+                unsigned int key = ord[i];
+                float kq = q[key];
+                int j = (int) i - 1;
+                while (j >= 0 && q[ord[j]] < kq) {
+                    ord[j + 1] = ord[j];
+                    j--;
+                }
+                ord[j + 1] = key;
+            }
+
+            unsigned int k_lim = (top_k == 0 || top_k > 16) ? 16 : top_k;
+            float floor_q = min_p * q[ord[0]];
+            unsigned int keep = 0;
+            float acc = 0.0f;
+            for (unsigned int j = 0; j < k_lim; ++j) {
+                float pj = q[ord[j]];
+                if (j > 0 && pj < floor_q) break;
+                keep++;
+                acc += pj;
+                if (top_p > 0.0f && top_p < 1.0f && acc >= top_p) break;
+            }
+            if (keep == 0) { keep = 1; acc = q[ord[0]]; }
+            float kept_inv = acc > 0.0f ? (1.0f / acc) : 1.0f;
+            for (unsigned int j = 0; j < keep; ++j) q[ord[j]] *= kept_inv;
+            for (unsigned int j = keep; j < 16; ++j) q[ord[j]] = 0.0f;
+            for (unsigned int c = 0; c < 16; ++c) out_q[e * 16 + c] = q[c];
+
+            unsigned int chosen = ord[0];
+            if (inv_t > 0.0f) {
+                float u = df_splitmix_u01(seed, gen_pos + (u64) e);
+                float csum = 0.0f;
+                chosen = ord[keep - 1];
+                for (unsigned int j = 0; j < keep; ++j) {
+                    csum += q[ord[j]];
+                    if (u < csum) {
+                        chosen = ord[j];
+                        break;
+                    }
+                }
+            }
+            ptok = cand[e * 16 + chosen];
+            out[e] = ptok;
+            out[slots + e] = __float_as_uint(max_q_raw);
+        }
+        __syncthreads();
+    }
 }
 
 // The top `keep` blocks of each row's index scores, as the token lists `attention_*_sel_rows` read: what the host did after a download of the

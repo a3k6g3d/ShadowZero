@@ -478,7 +478,7 @@ pub fn execute_tool_with_cancel(inv: &ToolInvocation, cancel: &AtomicBool) -> To
 /// `replace_lines`: lines `start`..=`end` (1-indexed, the numbers `read_file` shows) of a file become `newText` (empty: they are deleted; `start` one past the last line: it is
 /// appended).  `expect`, when given, must occur in the old lines: a line number that went stale (an earlier edit moved the lines) is refused instead of overwriting the wrong
 /// code.  The file's line endings are kept.  The answer shows the lines around the edit with their new numbers.
-fn replace_lines(name: &str, args: &Value) -> ToolResult {
+fn replace_lines(name: &str, args: &Value, cancel: &AtomicBool) -> ToolResult {
     let err = |m: String| ToolResult {
         name: name.to_string(),
         output: format!("error: {m}"),
@@ -549,7 +549,7 @@ fn replace_lines(name: &str, args: &Value) -> ToolResult {
     if trailing_newline && !out.is_empty() {
         updated.push_str(nl);
     }
-    if let Err(e) = std::fs::write(p, updated) {
+    if let Err(e) = std::fs::write(p, &updated) {
         return err(format!("writing {path_str}: {e}"));
     }
     let delta = new_lines.len() as i64 - old.len() as i64;
@@ -566,11 +566,16 @@ fn replace_lines(name: &str, args: &Value) -> ToolResult {
     };
     ToolResult {
         name: name.to_string(),
-        output: format!(
-            "replaced lines {start}-{end} ({} -> {} lines) in {path_str}{moved}\n{}",
-            old.len(),
-            new_lines.len(),
-            shown.join("\n")
+        output: append_post_edit_check(
+            format!(
+                "replaced lines {start}-{end} ({} -> {} lines) in {path_str}{moved}\n{}",
+                old.len(),
+                new_lines.len(),
+                shown.join("\n")
+            ),
+            p,
+            &updated,
+            cancel,
         ),
         is_error: false,
         images: vec![],
@@ -1075,30 +1080,64 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
             match std::fs::read_to_string(p) {
                 Ok(content) => {
                     let count = content.matches(old_text).count();
-                    if count == 0 {
-                        ToolResult {
+                    let replacement = if count == 1 {
+                        Some(content.replace(old_text, new_text))
+                    } else if count > 1 {
+                        return ToolResult {
+                            name: inv.name.clone(),
+                            output: format!("error: 'oldText' matches {count} times in {path_str}; provide more surrounding context to disambiguate"),
+                            is_error: true,
+                            images: vec![],
+                        };
+                    } else if content.contains("\r\n")
+                        && !old_text.contains("\r\n")
+                        && old_text.contains('\n')
+                    {
+                        let old_crlf = old_text.replace('\n', "\r\n");
+                        let crlf_count = content.matches(&old_crlf).count();
+                        if crlf_count == 1 {
+                            let new_crlf = new_text.replace("\r\n", "\n").replace('\n', "\r\n");
+                            Some(content.replace(&old_crlf, &new_crlf))
+                        } else if crlf_count > 1 {
+                            return ToolResult {
+                                name: inv.name.clone(),
+                                output: format!("error: 'oldText' matches {crlf_count} times in {path_str}; provide more surrounding context to disambiguate"),
+                                is_error: true,
+                                images: vec![],
+                            };
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match replacement {
+                        None => ToolResult {
                             name: inv.name.clone(),
                             output: format!("error: 'oldText' was not found in {path_str}"),
                             is_error: true,
                             images: vec![],
-                        }
-                    } else if count > 1 {
-                        ToolResult { name: inv.name.clone(), output: format!("error: 'oldText' matches {count} times in {path_str}; provide more surrounding context to disambiguate"), is_error: true, images: vec![] }
-                    } else {
-                        let updated = content.replace(old_text, new_text);
-                        if let Err(e) = std::fs::write(p, updated) {
-                            ToolResult {
-                                name: inv.name.clone(),
-                                output: format!("error writing edits to {path_str}: {e}"),
-                                is_error: true,
-                                images: vec![],
-                            }
-                        } else {
-                            ToolResult {
-                                name: inv.name.clone(),
-                                output: format!("successfully edited {path_str}"),
-                                is_error: false,
-                                images: vec![],
+                        },
+                        Some(updated) => {
+                            if let Err(e) = std::fs::write(p, &updated) {
+                                ToolResult {
+                                    name: inv.name.clone(),
+                                    output: format!("error writing edits to {path_str}: {e}"),
+                                    is_error: true,
+                                    images: vec![],
+                                }
+                            } else {
+                                ToolResult {
+                                    name: inv.name.clone(),
+                                    output: append_post_edit_check(
+                                        format!("successfully edited {path_str}"),
+                                        p,
+                                        &updated,
+                                        cancel,
+                                    ),
+                                    is_error: false,
+                                    images: vec![],
+                                }
                             }
                         }
                     }
@@ -1112,7 +1151,7 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
             }
         }
 
-        "replace_lines" => replace_lines(&inv.name, &inv.arguments),
+        "replace_lines" => replace_lines(&inv.name, &inv.arguments, cancel),
 
         "write_file" => {
             let path_str = inv
@@ -1141,7 +1180,12 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
             match std::fs::write(p, content) {
                 Ok(_) => ToolResult {
                     name: inv.name.clone(),
-                    output: format!("successfully wrote {} bytes to {path_str}", content.len()),
+                    output: append_post_edit_check(
+                        format!("successfully wrote {} bytes to {path_str}", content.len()),
+                        p,
+                        content,
+                        cancel,
+                    ),
                     is_error: false,
                     images: vec![],
                 },
@@ -1191,6 +1235,132 @@ pub fn finish_tool_enabled() -> bool {
 
 fn finish_enabled_from(v: Option<&str>) -> bool {
     !matches!(v.map(str::trim), Some("0") | Some("off") | Some("false"))
+}
+
+const POST_EDIT_CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_SYNTAX_DIAG_CHARS: usize = 1_500;
+
+fn post_edit_check_enabled_from(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Whether automatic post-edit syntax verification runs on `write_file`, `edit_file`, and
+/// `replace_lines` for `.json`, `.py`, and `.js`/`.mjs`/`.cjs` files: enabled unless
+/// `SHADOWZERO_POST_EDIT_CHECK=0`.
+pub fn post_edit_check_enabled() -> bool {
+    post_edit_check_enabled_from(std::env::var("SHADOWZERO_POST_EDIT_CHECK").ok().as_deref())
+}
+
+fn run_quick_checker(program: &str, args: &[&str], cancel: &AtomicBool) -> Option<Result<(), String>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let job = CmdJob::attach(&child);
+    let mut out_cap = PipeCapture::spawn(child.stdout.take());
+    let mut err_cap = PipeCapture::spawn(child.stderr.take());
+    let deadline = Instant::now() + POST_EDIT_CHECK_TIMEOUT;
+
+    let exit_status = loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if let Some(ref j) = job {
+                j.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                if let Some(ref j) = job {
+                    j.terminate();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let never = AtomicBool::new(false);
+    let _ = wait_for_pipes(&out_cap, &err_cap, Duration::from_millis(250), &never);
+    let combined = combine_cmd_streams(&out_cap.finish_and_take(), &err_cap.finish_and_take());
+    drop(job);
+
+    if exit_status.success() {
+        Some(Ok(()))
+    } else if combined.is_empty() {
+        Some(Err(format!("{program} exited with {exit_status}")))
+    } else {
+        Some(Err(clip_to(combined, MAX_SYNTAX_DIAG_CHARS)))
+    }
+}
+
+fn post_edit_syntax_check(path: &Path, content: &str, cancel: &AtomicBool) -> Option<String> {
+    if !post_edit_check_enabled() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let path_str = path.to_str()?;
+    match ext.as_deref() {
+        Some("json") => serde_json::from_str::<Value>(content)
+            .err()
+            .map(|e| format!("JSON syntax error: {e}")),
+        Some("py") => {
+            const PY_AST_CHECK: &str =
+                "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8-sig').read(), filename=sys.argv[1])";
+            let res = run_quick_checker("python", &["-c", PY_AST_CHECK, path_str], cancel)
+                .or_else(|| {
+                    if cancel.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        run_quick_checker("py", &["-3", "-c", PY_AST_CHECK, path_str], cancel)
+                    }
+                });
+            match res {
+                Some(Err(err)) => Some(err),
+                _ => None,
+            }
+        }
+        Some("js" | "mjs" | "cjs") => {
+            match run_quick_checker("node", &["--check", path_str], cancel) {
+                Some(Err(err)) => Some(err),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn append_post_edit_check(
+    mut output: String,
+    path: &Path,
+    content: &str,
+    cancel: &AtomicBool,
+) -> String {
+    if let Some(diag) = post_edit_syntax_check(path, content, cancel) {
+        output.push_str(&format!(
+            "\n\n[post-edit syntax check failed — fix before continuing]\n{diag}"
+        ));
+    }
+    output
 }
 
 /// ShadowZero's own tools and those of the MCP servers that are up (`mcp.rs`).
@@ -2325,5 +2495,144 @@ five
             "pipe grace hang exceeded expected duration: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn post_edit_check_enabled_parses_opt_out_values() {
+        assert!(post_edit_check_enabled_from(None));
+        assert!(post_edit_check_enabled_from(Some("1")));
+        assert!(post_edit_check_enabled_from(Some("on")));
+        assert!(!post_edit_check_enabled_from(Some("0")));
+        assert!(!post_edit_check_enabled_from(Some("off")));
+        assert!(!post_edit_check_enabled_from(Some(" FALSE ")));
+    }
+
+    #[test]
+    fn post_edit_check_reports_invalid_json_and_stays_quiet_on_valid_json() {
+        let dir = std::env::temp_dir().join(format!("shadow_post_edit_json_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.json");
+        let path = f.to_str().unwrap();
+
+        let bad = execute_tool(&ToolInvocation {
+            name: "write_file".into(),
+            arguments: json!({"path": path, "content": "{\n  \"a\": 1,\n}\n"}),
+        });
+        assert!(!bad.is_error, "write itself should succeed: {}", bad.output);
+        assert!(
+            bad.output.contains("[post-edit syntax check failed")
+                && bad.output.contains("JSON syntax error"),
+            "expected JSON diagnostic, got: {}",
+            bad.output
+        );
+
+        let fixed = execute_tool(&ToolInvocation {
+            name: "edit_file".into(),
+            arguments: json!({"path": path, "oldText": "\"a\": 1,", "newText": "\"a\": 1"}),
+        });
+        assert!(!fixed.is_error, "edit failed: {}", fixed.output);
+        assert!(
+            !fixed.output.contains("post-edit syntax check failed"),
+            "valid JSON should stay quiet, got: {}",
+            fixed.output
+        );
+
+        let broken_replace = execute_tool(&ToolInvocation {
+            name: "replace_lines".into(),
+            arguments: json!({"path": path, "start": 2, "end": 2, "newText": "  \"a\": [1,"}),
+        });
+        assert!(!broken_replace.is_error);
+        assert!(
+            broken_replace.output.contains("JSON syntax error"),
+            "replace_lines should trigger JSON diagnostic: {}",
+            broken_replace.output
+        );
+
+        let fixed_replace = execute_tool(&ToolInvocation {
+            name: "replace_lines".into(),
+            arguments: json!({"path": path, "start": 2, "end": 2, "newText": "  \"a\": [1]"}),
+        });
+        assert!(!fixed_replace.is_error);
+        assert!(
+            !fixed_replace.output.contains("post-edit syntax check failed"),
+            "valid replace_lines JSON should stay quiet: {}",
+            fixed_replace.output
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_edit_check_reports_invalid_python_and_js_syntax() {
+        let dir = std::env::temp_dir().join(format!("shadow_post_edit_lang_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let py_file = dir.join("script.py");
+        let py_path = py_file.to_str().unwrap();
+        let bad_py = execute_tool(&ToolInvocation {
+            name: "write_file".into(),
+            arguments: json!({"path": py_path, "content": "def broken(:\n    pass\n"}),
+        });
+        assert!(!bad_py.is_error);
+        assert!(
+            bad_py.output.contains("[post-edit syntax check failed")
+                && bad_py.output.contains("SyntaxError"),
+            "expected Python SyntaxError diagnostic, got: {}",
+            bad_py.output
+        );
+        let good_py = execute_tool(&ToolInvocation {
+            name: "write_file".into(),
+            arguments: json!({"path": py_path, "content": "def ok(x: int) -> int:\n    return x + 1\n"}),
+        });
+        assert!(!good_py.is_error);
+        assert!(
+            !good_py.output.contains("post-edit syntax check failed"),
+            "valid Python should stay quiet: {}",
+            good_py.output
+        );
+
+        let js_file = dir.join("app.mjs");
+        let js_path = js_file.to_str().unwrap();
+        let bad_js = execute_tool(&ToolInvocation {
+            name: "write_file".into(),
+            arguments: json!({"path": js_path, "content": "export function f( { return 1; }\n"}),
+        });
+        assert!(!bad_js.is_error);
+        assert!(
+            bad_js.output.contains("[post-edit syntax check failed")
+                && bad_js.output.contains("SyntaxError"),
+            "expected JS SyntaxError diagnostic, got: {}",
+            bad_js.output
+        );
+        let good_js = execute_tool(&ToolInvocation {
+            name: "write_file".into(),
+            arguments: json!({"path": js_path, "content": "export function f(x) { return x + 1; }\n"}),
+        });
+        assert!(!good_js.is_error);
+        assert!(
+            !good_js.output.contains("post-edit syntax check failed"),
+            "valid JS should stay quiet: {}",
+            good_js.output
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_handles_lf_old_text_against_crlf_file() {
+        let dir = std::env::temp_dir().join(format!("shadow_edit_crlf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("win.txt");
+        let path = f.to_str().unwrap();
+        std::fs::write(&f, "a\r\nb\r\nc\r\n").unwrap();
+
+        let res = execute_tool(&ToolInvocation {
+            name: "edit_file".into(),
+            arguments: json!({"path": path, "oldText": "a\nb", "newText": "A\nB"}),
+        });
+        assert!(!res.is_error, "expected CRLF fallback edit to succeed: {}", res.output);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "A\r\nB\r\nc\r\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

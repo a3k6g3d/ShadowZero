@@ -31,7 +31,8 @@ own kernels for the same work):
   native/mmq              shadowzero_mmq.dll: llama.cpp's int8 tensor-core matrix kernels (MMQ,
                           mul_mat_vec_q and quantize from ggml-cuda, MIT, Copyright (c) 2023-2026
                           The ggml authors), compiled from a llama.cpp checkout's ggml folder
-                          (GGML_DIR) behind a small C interface of ours (shadowzero_mmq.cu,
+                          (GGML_DIR; default native/ggml, a local copy of commit 3cf0325, not in
+                          git) behind a small C interface of ours (shadowzero_mmq.cu,
                           moe_part.inc); the licence is native/mmq/LICENSE.ggml.txt. Loaded by
                           crates/shadowzero-cuda/src/mmq.rs. Runs only for GGUF weights of the
                           K-quant, Q8_0, IQ4 and IQ2/IQ3 expert formats, in the default fast mode

@@ -1,7 +1,7 @@
 @echo off
 rem Builds shadowzero_mmq.dll (llama.cpp's MMQ kernels behind a C interface; see shadowzero_mmq.cu).  Needs nvcc and MSVC (VS 18 Community here).
-rem GGML_DIR: a llama.cpp checkout's ggml folder (MIT).  Default: the copy Strata fetched on this PC.
-if "%GGML_DIR%"=="" set GGML_DIR=J:/Strata-work/build-0145/_deps/strata_llamacpp-src/ggml
+rem GGML_DIR: a llama.cpp checkout's ggml folder (MIT).  Default: native/ggml, the copy kept beside this script (see its SOURCE.txt).
+if "%GGML_DIR%"=="" set GGML_DIR=%~dp0../ggml
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 cd /d %~dp0
 set G=%GGML_DIR%

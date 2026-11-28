@@ -160,13 +160,96 @@ fn mode(args: &[String]) -> Mode {
     }
 }
 
-/// The positions a GPU session is made for: the prompt plus what is generated, rounded up, at least 4,096.
-/// `shadowzero ppl MODEL TEXT|@FILE [tier flags]`: the text's perplexity on the GPU session, one token at a time
-/// (teacher forced: each step's logits scored against the next token), with how often the argmax is that token.
-/// What --tail-skip and the like cost in quality.
+/// Shannon/perplexity quality metrics computed over teacher-forced target tokens.
+#[derive(Debug, Clone, PartialEq)]
+struct PplMetrics {
+    tokens: usize,
+    bytes: usize,
+    chars: usize,
+    total_nll: f64,
+    mean_nll: f64,
+    ppl: f64,
+    bpb: f64,
+    bpc: f64,
+    top1_acc: f64,
+}
+
+impl PplMetrics {
+    fn from_totals(tokens: usize, bytes: usize, chars: usize, total_nll: f64, top1_hits: usize) -> Self {
+        let n = tokens.max(1) as f64;
+        let mean_nll = total_nll / n;
+        let ln2 = std::f64::consts::LN_2;
+        Self {
+            tokens,
+            bytes,
+            chars,
+            total_nll,
+            mean_nll,
+            ppl: mean_nll.exp(),
+            bpb: total_nll / (ln2 * bytes.max(1) as f64),
+            bpc: total_nll / (ln2 * chars.max(1) as f64),
+            top1_acc: top1_hits as f64 / n,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"tokens\":{},\"bytes\":{},\"chars\":{},\"total_nll\":{:.8},\"mean_nll\":{:.8},\"ppl\":{:.6},\"bpb\":{:.8},\"bpc\":{:.8},\"top1_acc\":{:.8}}}",
+            self.tokens, self.bytes, self.chars, self.total_nll, self.mean_nll, self.ppl, self.bpb, self.bpc, self.top1_acc
+        )
+    }
+
+    fn from_json(s: &str) -> Result<Self, String> {
+        let inner = s.trim().strip_prefix('{').and_then(|x| x.strip_suffix('}')).ok_or("bad PplMetrics JSON object")?;
+        let get_str = |key: &str| -> Result<&str, String> {
+            let needle = format!("\"{key}\":");
+            let at = inner.find(&needle).ok_or_else(|| format!("missing field {key}"))? + needle.len();
+            let rest = inner[at..].trim_start();
+            let end = rest.find([',', '}']).unwrap_or(rest.len());
+            Ok(rest[..end].trim())
+        };
+        let u = |k: &str| get_str(k)?.parse::<usize>().map_err(|_| format!("bad integer field {k}"));
+        let f = |k: &str| get_str(k)?.parse::<f64>().map_err(|_| format!("bad float field {k}"));
+        Ok(Self {
+            tokens: u("tokens")?,
+            bytes: u("bytes")?,
+            chars: u("chars")?,
+            total_nll: f("total_nll")?,
+            mean_nll: f("mean_nll")?,
+            ppl: f("ppl")?,
+            bpb: f("bpb")?,
+            bpc: f("bpc")?,
+            top1_acc: f("top1_acc")?,
+        })
+    }
+}
+
+fn check_bpc_gate(cur: &PplMetrics, reference: &PplMetrics, max_bpc_delta_pct: f64) -> (f64, f64, f64, bool) {
+    let bpc_delta_pct = if reference.bpc > 0.0 { 100.0 * (cur.bpc - reference.bpc) / reference.bpc } else { 0.0 };
+    let ppl_delta_pct = if reference.ppl > 0.0 { 100.0 * (cur.ppl - reference.ppl) / reference.ppl } else { 0.0 };
+    let top1_delta_pp = 100.0 * (cur.top1_acc - reference.top1_acc);
+    let pass = bpc_delta_pct.is_finite() && bpc_delta_pct <= max_bpc_delta_pct;
+    (bpc_delta_pct, ppl_delta_pct, top1_delta_pp, pass)
+}
+
+fn score_logits(logits: &[f32], target: u32, total_nll: &mut f64, top1: &mut usize) {
+    let mx = logits.iter().copied().fold(f32::MIN, f32::max) as f64;
+    let z: f64 = logits.iter().map(|&v| (v as f64 - mx).exp()).sum();
+    *total_nll += z.ln() + mx - logits[target as usize] as f64;
+    let am = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+    *top1 += (am == target) as usize;
+}
+
+/// `shadowzero ppl MODEL TEXT|@FILE [tier flags] [--gpus A,B] [--batch B] [--max-tokens N] [--json] [--save-ref PATH] [--check-ref PATH] [--max-bpc-delta-pct X]`:
+/// teacher-forced perplexity + bits/byte + bits/char quality gate across decode (`--batch 1`) or prefill (`--batch B`).
 fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
     use shadowzero_model::forward::{check_layout, Model};
     use shadowzero_model::tokenizer::Tokenizer;
+    if rest.iter().any(|a| a == "--direct-io") {
+        std::env::set_var("SHADOWZERO_DIRECT_IO", "1");
+    } else if rest.iter().any(|a| a == "--no-direct-io") {
+        std::env::set_var("SHADOWZERO_DIRECT_IO", "0");
+    }
     let text = match text.strip_prefix('@').map(std::fs::read_to_string) {
         Some(Ok(t)) => t,
         Some(Err(e)) => {
@@ -175,12 +258,33 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
         }
         None => text.to_string(),
     };
-    // a GGUF file, or an EXL3 checkpoint directory
-    let model = if path.is_dir() { Model::load_exl3(path, false).expect("model") } else { Model::load(Gguf::open(path).expect("model")).expect("model") };
+    let flag = |f: &str| rest.iter().position(|a| a == f).and_then(|i| rest.get(i + 1));
+    let json_out = rest.iter().any(|a| a == "--json");
+    let batch_sz: usize = flag("--batch").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let max_toks: usize = flag("--max-tokens").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let save_ref = flag("--save-ref").cloned();
+    let check_ref = flag("--check-ref").cloned();
+    let max_bpc_delta_pct: f64 = flag("--max-bpc-delta-pct").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+
+    let model = if path.is_dir() {
+        Model::load_exl3(path, false).expect("model")
+    } else {
+        Model::load(Gguf::open(path).expect("model")).expect("model")
+    };
     let tok = Tokenizer::from_gguf(&model.g).expect("tokenizer");
     check_layout(&model.g, &model.cfg).expect("layout");
     let ids = tok.encode(&text, true);
-    let ctx = shadowzero_cuda::Context::new(0).expect("GPU");
+    if ids.len() < 2 {
+        eprintln!("shadowzero ppl: corpus tokenized to fewer than 2 tokens");
+        return ExitCode::FAILURE;
+    }
+    let n = (ids.len() - 1).min(max_toks.max(1));
+    let score_ids = &ids[..=n];
+    let decoded = tok.decode_bytes(&score_ids[1..]);
+    let scored_bytes = decoded.len();
+    let scored_chars = String::from_utf8_lossy(&decoded).chars().count();
+
+    let (gpu, pair) = gpu_plan(rest);
     let tiers = match shadowzero_cuda::session::Tiers::from_args(rest) {
         Ok(t) => t,
         Err(e) => {
@@ -188,25 +292,150 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut s = shadowzero_cuda::session::GpuSession::with_tiers(&ctx, &model, gpu_capacity(ids.len()), tiers).expect("session");
-    let (mut nll, mut top1, mut n) = (0f64, 0usize, 0usize);
+    let cap = gpu_capacity(score_ids.len());
+    let ctx = shadowzero_cuda::Context::new(gpu).expect("GPU");
+    let peer_ctx = pair.as_ref().map(|p| shadowzero_cuda::Context::new(p.ordinal).expect("peer GPU"));
+    let mut s = if let (Some(ref p), Some(ref c1)) = (&pair, &peer_ctx) {
+        let nl = model.cfg.n_layer;
+        let swap = p.split.is_none_or(|s| s <= nl / 2)
+            && ctx.sms > c1.sms
+            && ctx.total_mem < c1.total_mem
+            && !std::env::var("SHADOWZERO_KEEP_GPU_ORDER").is_ok_and(|v| v == "1");
+        let (c_a, c_b) = if swap { (c1, &ctx) } else { (&ctx, c1) };
+        let first_resident = c_a.sms < c_b.sms || p.split.is_some_and(|s| s <= nl / 2);
+        let kv_q8 = shadowzero_cuda::session::kv_q8_enabled(model.cfg.head_dim, tiers.tensor_prompt);
+        let split = p.split.unwrap_or_else(|| {
+            if first_resident {
+                shadowzero_serve::engine::auto_split_first(&model, c_a.total_mem, cap, kv_q8, tiers.slots)
+            } else {
+                shadowzero_serve::engine::auto_split(&model, c_b.total_mem, cap, if tiers.dflash_dir.is_some() { 1.5 } else { 0.0 }, kv_q8)
+            }
+        }).clamp(1, nl - 1);
+        let mut t0 = tiers.clone();
+        t0.layers = Some((0, split));
+        t0.mtp_dir = None;
+        t0.df_taps = t0.dflash_dir.is_some();
+        t0.dflash_dir = None;
+        let mut t1 = t0.clone();
+        t1.df_taps = false;
+        t1.dflash_dir = tiers.dflash_dir.clone();
+        t1.layers = Some((split, nl));
+        if split <= nl / 2 {
+            t0.ram_bytes = 0;
+            t0.ram_auto = false;
+            t0.vram_cache = p.peer_cache;
+        } else {
+            t1.ram_bytes = 0;
+            t1.ram_auto = false;
+            t1.vram_cache = p.peer_cache;
+        }
+        let mut a = shadowzero_cuda::session::GpuSession::with_tiers(c_a, &model, cap, t0).expect("stage 0 session");
+        let b = shadowzero_cuda::session::GpuSession::with_tiers(c_b, &model, cap, t1).expect("stage 1 session");
+        a.attach_peer(b).expect("attach peer");
+        a
+    } else {
+        shadowzero_cuda::session::GpuSession::with_tiers(&ctx, &model, cap, tiers).expect("session")
+    };
+
+    let (mut nll, mut top1) = (0f64, 0usize);
     let t0 = std::time::Instant::now();
-    for w in ids.windows(2) {
-        let l = s.step(w[0]);
-        let mx = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
-        let z: f64 = l.iter().map(|&v| (v as f64 - mx).exp()).sum();
-        nll += z.ln() + mx - l[w[1] as usize] as f64;
-        let am = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
-        top1 += (am == w[1]) as usize;
-        n += 1;
+    if batch_sz <= 1 {
+        for w in score_ids.windows(2) {
+            let l = s.step(w[0]);
+            score_logits(&l, w[1], &mut nll, &mut top1);
+        }
+    } else {
+        let mut at = 0usize;
+        while at < n {
+            let end = (at + batch_sz).min(n);
+            let outs = s.step_batch(&score_ids[at..end]);
+            for (j, l) in outs.iter().enumerate() {
+                score_logits(l, score_ids[at + j + 1], &mut nll, &mut top1);
+            }
+            at = end;
+        }
     }
-    println!("{n} tokens: perplexity {:.4}, mean NLL {:.5}, argmax = next token {:.2}% ({:.1} s)", (nll / n as f64).exp(),
-             nll / n as f64, 100.0 * top1 as f64 / n as f64, t0.elapsed().as_secs_f64());
+    let secs = t0.elapsed().as_secs_f64();
+    let metrics = PplMetrics::from_totals(n, scored_bytes, scored_chars, nll, top1);
+
+    if let Some(ref sp) = save_ref {
+        if let Err(e) = std::fs::write(sp, format!("{}\n", metrics.to_json())) {
+            eprintln!("shadowzero ppl: --save-ref {sp}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut exit = ExitCode::SUCCESS;
+    if let Some(ref cp) = check_ref {
+        let raw = match std::fs::read_to_string(cp) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("shadowzero ppl: --check-ref {cp}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let reference = match PplMetrics::from_json(&raw) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("shadowzero ppl: --check-ref {cp}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (bpc_dp, ppl_dp, top1_pp, pass) = check_bpc_gate(&metrics, &reference, max_bpc_delta_pct);
+        eprintln!(
+            "gate: bpc {:.5} -> {:.5} ({:+.3}%, max {:+.3}%), ppl {:+.3}%, top1 {:+.2} pp => {}",
+            reference.bpc,
+            metrics.bpc,
+            bpc_dp,
+            max_bpc_delta_pct,
+            ppl_dp,
+            top1_pp,
+            if pass { "GATE PASS" } else { "GATE FAIL" }
+        );
+        if !pass {
+            exit = ExitCode::FAILURE;
+        }
+    }
+
+    if json_out {
+        println!("{}", metrics.to_json());
+    } else {
+        println!(
+            "{} tokens ({} bytes, {} chars): perplexity {:.4}, mean NLL {:.5}, bpb {:.5}, bpc {:.5}, argmax = next token {:.2}% ({:.1} s)",
+            metrics.tokens,
+            metrics.bytes,
+            metrics.chars,
+            metrics.ppl,
+            metrics.mean_nll,
+            metrics.bpb,
+            metrics.bpc,
+            100.0 * metrics.top1_acc,
+            secs
+        );
+    }
     {
         use shadowzero_model::forward::Stepper;
         eprintln!("{}", s.report());
     }
-    ExitCode::SUCCESS
+    if let Some(p) = flag("--record-routing") {
+        let out_path = std::path::Path::new(p);
+        let mut all = s.routing_merged();
+        if out_path.is_file() {
+            match shadowzero_model::placement::RoutingCounts::load(out_path).and_then(|old| all.merge(&old).map(|_| ())) {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("shadowzero ppl: --record-routing: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Err(e) = all.save(out_path) {
+            eprintln!("shadowzero ppl: --record-routing: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("routing: {} tokens added to {p} ({} in all)", s.routing.tokens, all.tokens);
+    }
+    exit
 }
 
 fn gpu_capacity(n: usize) -> usize {
@@ -321,8 +550,11 @@ fn fastest_defaults(rest: &[String]) -> Vec<String> {
         set.extend(["--ram-floor-gib".into(), format!("{floor_gib}")]);
     }
     if !has("--placement") {
-        // the profile of 300 varied prompts (docs/STATUS.md, 2026-10-30), else the six hash-table prompts' one
-        if let Some(p) = found("profiles/routing-varied300.shrc").or_else(|| found("profiles/routing-6prompts.shrc")) {
+        // Coding/agent mixD18 profile (5,632 tokens, +2.47% A-B-B-A decode vs varied300), falling back to varied300 / 6prompts.
+        if let Some(p) = found("profiles/routing-code-agent.shrc")
+            .or_else(|| found("profiles/routing-varied300.shrc"))
+            .or_else(|| found("profiles/routing-6prompts.shrc"))
+        {
             set.extend(["--placement".into(), p.display().to_string()]);
         }
     }
@@ -813,5 +1045,36 @@ fn inspect(g: &Gguf, all_tensors: bool, all_kv: bool) {
             println!("  {:<44} {:<7} {:<24} shard {} @ {:>12}  {} bytes", t.name, t.ty.name(), format!("{:?}", t.dims),
                      t.shard, t.offset, t.nbytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod ppl_tests {
+    use super::*;
+
+    #[test]
+    fn ppl_metrics_and_json_roundtrip() {
+        let nll = 2.0 * std::f64::consts::LN_2 * 100.0; // 2 bits/char on 100 chars, 120 bytes, 50 tokens
+        let m = PplMetrics::from_totals(50, 120, 100, nll, 35);
+        assert!((m.bpc - 2.0).abs() < 1e-9);
+        assert!((m.bpb - (200.0 / 120.0)).abs() < 1e-9);
+        assert!((m.top1_acc - 0.7).abs() < 1e-9);
+        let parsed = PplMetrics::from_json(&m.to_json()).unwrap();
+        assert_eq!(parsed.tokens, m.tokens);
+        assert_eq!(parsed.bytes, m.bytes);
+        assert_eq!(parsed.chars, m.chars);
+        assert!((parsed.bpc - m.bpc).abs() < 1e-6);
+        assert!((parsed.ppl - m.ppl).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bpc_gate_pass_and_fail() {
+        let base = PplMetrics::from_totals(100, 400, 400, 400.0 * std::f64::consts::LN_2, 70);
+        let ok = PplMetrics::from_totals(100, 400, 400, 401.5 * std::f64::consts::LN_2, 70);
+        let bad = PplMetrics::from_totals(100, 400, 400, 403.0 * std::f64::consts::LN_2, 68);
+        let (d_ok, _, _, pass_ok) = check_bpc_gate(&ok, &base, 0.5);
+        let (d_bad, _, _, pass_bad) = check_bpc_gate(&bad, &base, 0.5);
+        assert!((d_ok - 0.375).abs() < 1e-6 && pass_ok);
+        assert!((d_bad - 0.75).abs() < 1e-6 && !pass_bad);
     }
 }

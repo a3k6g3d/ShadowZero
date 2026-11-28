@@ -37,6 +37,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             && self.prof.is_none()
             && self.trace.is_none()
             && self.stop_after.is_none()
+            && self.hook.is_none()
             && self.prefetch.is_none()
             && self.pregate.is_none()
             && self.cache.slots > 0

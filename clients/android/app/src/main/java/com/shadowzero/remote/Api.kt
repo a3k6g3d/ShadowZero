@@ -1,6 +1,9 @@
 package com.shadowzero.remote
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.*
@@ -54,6 +57,21 @@ suspend fun probeServer(base: String): Probe = withContext(Dispatchers.IO) {
  *  `: ping` comment every 15 s on a filtered stream (lib.rs sse_events), so 45 s of silence means
  *  the connection died (Tailscale or a NAT dropped it) and the watcher reconnects. */
 private val EVENTS = OK.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+
+/** Run a streaming call and read its response with [read] so that cancelling the coroutine closes the connection at once.  A blocking
+ *  read never sees the cancellation, and `Job.invokeOnCompletion` only runs once the job has finished - which it cannot while the read
+ *  blocks - so before 0.2.3 a stopped events watcher kept reading (the server pings every 15 s) and kept handing events on: each time
+ *  the app came back to the screen one more watcher appended every live delta, and the PC's thinking showed as "make make make".  Here
+ *  a sibling coroutine waits for the cancellation and cancels the call, which makes the read throw. */
+internal suspend fun <T> Call.readCancellable(read: (Response) -> T): T = coroutineScope {
+    val call = this@readCancellable
+    val closer = launch { try { awaitCancellation() } finally { call.cancel() } }
+    try {
+        withContext(Dispatchers.IO) { call.execute().use(read) }
+    } finally {
+        closer.cancel()
+    }
+}
 
 class Api(var baseUrl: String, var token: String) {
 
@@ -204,10 +222,11 @@ class Api(var baseUrl: String, var token: String) {
         messages: JsonArray, tools: JsonElement, effort: String = "medium",
         onText: (String) -> Unit, onReasoning: (String) -> Unit = {}, session: String? = null
     ): ChatStep =
-        withContext(Dispatchers.IO) {
+        run {
             val payload = chatStepBody(messages, tools, effort)
             val req = build("POST", "/v1/chat/completions", JSON.encodeToString(JsonObject.serializer(), payload), session)
-            OK.newCall(req).execute().use { resp ->
+            // Stop cancels the coroutine: the connection closes then, and the server stops generating
+            OK.newCall(req).readCancellable { resp ->
                 if (!resp.isSuccessful) throw ApiException(resp.code, resp.body!!.string())
                 val content = StringBuilder()
                 val reasoning = StringBuilder()
@@ -249,29 +268,24 @@ class Api(var baseUrl: String, var token: String) {
 
     /** Follow `/v1/events?kinds=session,live` until the stream ends, fails or the coroutine is
      *  cancelled, handing each event to [onEvent]; the caller reconnects. */
-    suspend fun watchEvents(onEvent: (JsonObject) -> Unit) = withContext(Dispatchers.IO) {
-        val call = EVENTS.newCall(build("GET", "/v1/events?kinds=session,live,run,host"))
-        val done = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { call.cancel() }
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) throw ApiException(resp.code, resp.body?.string() ?: "")
-                val src = resp.body!!.source()
-                while (true) {
-                    val line = src.readUtf8Line() ?: break
-                    val ev = parseEventLine(line) ?: continue
-                    if (ev === DONE_EVENT) break
-                    onEvent(ev)
-                }
-            }
-        } finally {
-            done?.dispose()
-        }
-    }
+    suspend fun watchEvents(onEvent: (JsonObject) -> Unit) = watchEventsOf(EVENTS.newCall(build("GET", "/v1/events?kinds=session,live,run,host")), onEvent)
 
     class ArrayBuilder { var id: String = "call_" + System.nanoTime(); var name: String = ""; var args: String = "" }
 }
 
 private val DONE_EVENT = JsonObject(emptyMap())
+
+/** Read an events stream until it ends, fails or the coroutine is cancelled (the connection closes then: [readCancellable]). */
+internal suspend fun watchEventsOf(call: Call, onEvent: (JsonObject) -> Unit) = call.readCancellable { resp ->
+    if (!resp.isSuccessful) throw ApiException(resp.code, resp.body?.string() ?: "")
+    val src = resp.body!!.source()
+    while (true) {
+        val line = src.readUtf8Line() ?: break
+        val ev = parseEventLine(line) ?: continue
+        if (ev === DONE_EVENT) break
+        onEvent(ev)
+    }
+}
 
 /** One line of the events stream as an event: null for a comment (`: ping`), a blank line or
  *  junk; [DONE_EVENT] for the end marker. */

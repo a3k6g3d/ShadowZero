@@ -50,6 +50,13 @@ ARMS = {
     "v0173":    ([], {}),
     "admit1":   (["--admit-after", "1"], {}),
     "vrank1":   (["--verify-rank", "1"], {}),
+    "surv_cost5": ([], {"SHADOWZERO_DF_SURVIVAL": "cost", "SHADOWZERO_DF_SURVIVAL_CAP": "5"}),
+    "surv_cost7": ([], {"SHADOWZERO_DF_SURVIVAL": "cost", "SHADOWZERO_DF_SURVIVAL_CAP": "7"}),
+    "surv_t35":   ([], {"SHADOWZERO_DF_SURVIVAL": "0.35", "SHADOWZERO_DF_SURVIVAL_CAP": "7"}),
+    "surv_off":   ([], {"SHADOWZERO_DF_SURVIVAL": "0"}),
+    "samp_old":   ([], {"SHADOWZERO_SPEC_SAMPLE": "0", "SHADOWZERO_AB_TEMP": "1.0"}),
+    "samp_new":   ([], {"SHADOWZERO_SPEC_SAMPLE": "1", "SHADOWZERO_AB_TEMP": "1.0"}),
+    "greedy_new": ([], {"SHADOWZERO_AB_TEMP": "0"}),
 }
 OUT = "J:/ShadowZero/target/bench/spec-2026-11-23"
 
@@ -170,7 +177,7 @@ def run_arm(name, extra_flags, extra_env):
                                 stdout=fo, stderr=fe, env=env)
         try:
             print(f"[{name}] ready in {wait_ready(proc, name):.0f} s  gpu_used_mib={gpu_free()}  env={extra_env or '-'}  flags={' '.join(extra_flags) or '-'}", flush=True)
-            run_client("kv_ram_client.py", 60000, 2)
+            run_client("kv_ram_client.py", 60000, 2, extra_env.get("SHADOWZERO_AB_TEMP", "0"))
             time.sleep(2)
         finally:
             stop_bench(proc)

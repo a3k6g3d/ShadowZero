@@ -366,6 +366,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     // ---- live sync: the chat as the PC runs and saves it (events.rs, remote.rs)
 
     private var syncJob: Job? = null
+    @Volatile private var syncGen = 0
     private val reloadLock = Mutex()
     /** Counts the live replies that started, so a reload that was already on its way does not wipe
      *  the beginning of a reply that began streaming meanwhile. */
@@ -375,12 +376,15 @@ class ChatModel(private val api: Api, private val app: Application, private val 
      *  with the app's lifecycle); reconnects after a dropped stream and catches up on connecting. */
     fun startSync() {
         if (syncJob?.isActive == true) return
+        // only the newest watcher's events count, even if an older one were still reading (each one appended the live
+        // deltas again: the thinking showed every word two or three times)
+        val gen = ++syncGen
         syncJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
                 try {
                     refreshState()
                     reloadOpen() // what happened while the app was away or the stream was down
-                    api.watchEvents { onEvent(it) }
+                    api.watchEvents { if (gen == syncGen) onEvent(it) }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -391,6 +395,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     }
 
     fun stopSync() {
+        syncGen++
         syncJob?.cancel()
         syncJob = null
     }

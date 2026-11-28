@@ -880,6 +880,18 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .copy-btn:hover { opacity: 1; color: var(--text); }
     .bubble { position: relative; }
     .bubble > .copy-btn.bubble-copy { opacity: 0; }
+    /* under your messages: Copy and Resend (on hover, or on the newest one always) */
+    .msg-row.user { padding-bottom: 1.45rem; }
+    .msg-row.user .bubble > .msg-actions { position: absolute; right: 0.15rem; bottom: -1.6rem; display: flex; gap: 0.2rem; opacity: 0; transition: opacity 0.12s ease; }
+    .msg-row.user:hover .bubble > .msg-actions, .msg-row.user .bubble > .msg-actions:focus-within, .msg-row.user.newest .bubble > .msg-actions { opacity: 1; }
+    .msg-act { background: none; border: 1px solid transparent; border-radius: 0.4rem; color: var(--text-dim); font: inherit; font-size: 0.74rem; line-height: 1.2; padding: 0.12rem 0.45rem; cursor: pointer; }
+    .msg-act:hover, .msg-act:focus-visible { color: var(--text); border-color: var(--border); background: var(--surface-hover); outline: none; }
+    .msg-act.confirm { color: var(--warning); border-color: var(--warning); }
+    .msg-act[disabled] { opacity: 0.4; cursor: default; }
+    /* after a run that was stopped: carry on from where it is */
+    .run-actions { display: flex; align-items: center; gap: 0.6rem; margin: 0.1rem 0 0.9rem 36px; font-size: 0.82rem; color: var(--text-muted); }
+    .run-actions button { background: var(--accent-light); border: 1px solid var(--accent); border-radius: 0.5rem; color: var(--text); font: inherit; font-size: 0.82rem; padding: 0.3rem 0.85rem; cursor: pointer; }
+    .run-actions button:hover { background: var(--accent); }
     .msg-row:hover .bubble > .copy-btn.bubble-copy { opacity: 0.8; }
     .msg-row .bubble > .copy-btn.bubble-copy:hover { opacity: 1; color: var(--text); }
 
@@ -1542,6 +1554,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <p class="set-help">On: ShadowZero summarizes the chat so far, a divider marks the new page and the task goes on in the same chat, which keeps every message. Off: the old behaviour, a new chat with your notes and a short handoff (the auto-rollover switch above still turns both off).</p>
           <label class="set-toggle"><input type="checkbox" id="set-ctx-snapshot" onchange="setCtxSnapshotOn(this.checked)"> Condense older messages into a state snapshot when the context passes 65%</label>
           <p class="set-help">ShadowZero writes a structured summary of the older part of the chat (goal, rules, decisions, what is done, facts, next steps) and from then on reads that, your first message word for word and the recent messages, instead of every older message cut to a line. The chat keeps every message; it can read any of them again. Off: older messages are only shortened, as before.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-self-ctx" onchange="setSelfCtxOn(this.checked)"> Let ShadowZero manage its own context (experimental)</label>
+          <p class="set-help">Each tool result tells ShadowZero its message number and how full the prompt budget is; silent mid-window shortening is paused so usage reaches 75%, when it can call collapse(start, end, summary) on finished earlier steps (snapped to step bounds automatically). The chat keeps every message. While this is on, the 65% snapshot above is not used and a new page starts at 97% of the prompt budget instead of 90%.</p>
           <label class="set-toggle"><input type="checkbox" id="set-extract-on" onchange="setExtractOn(this.checked)"> Let ShadowZero read big files in parts (the extract tool)</label>
           <p class="set-help">For a question about a long log or a big file, each part is read by a separate request that sees only that part, and only what answers the question comes back into the chat. About 20 seconds per 30,000 characters.</p>
         </div>
@@ -1969,7 +1983,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         document.body.appendChild(copyProbe);
       }
       const clone = bubble.cloneNode(true);
-      clone.querySelectorAll('.copy-btn').forEach(b => b.remove());
+      clone.querySelectorAll('.copy-btn, .msg-actions').forEach(b => b.remove());
       clone.style.width = bubble.offsetWidth + 'px';
       copyProbe.appendChild(clone);
       const text = clone.innerText || clone.textContent || '';
@@ -1994,7 +2008,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     messagesEl.addEventListener('mouseover', (e) => {
       const row = e.target.closest ? e.target.closest('.msg-row') : null;
-      if (!row) return;
+      if (!row || row.classList.contains('user')) return;
       const bubble = row.querySelector(':scope > .bubble');
       if (!bubble) return;
       if (!bubble.querySelector(':scope > .copy-btn')) {
@@ -2004,6 +2018,82 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         btn.onclick = () => copyBubble(btn);
         bubble.appendChild(btn);
       }
+    });
+
+    // ---- under your messages: Copy (the words as typed) and Resend (ask it again from there); after a stopped run: Continue
+    const USER_ACTIONS = '<div class="msg-actions"><button type="button" class="msg-act" data-act="copy" title="Copy this message">Copy</button>' +
+      '<button type="button" class="msg-act" data-act="resend" title="Send this message again; what came after it is dropped">Resend</button></div>';
+    // the words of a message of yours as you typed them (attached files' contents and pictures left out)
+    function typedText(m) {
+      const txt = messageText(m);
+      return /^File: .+$/m.test(txt) ? txt.slice(txt.lastIndexOf('```') + 3).trim() : txt;
+    }
+    function markNewestUser() {
+      const rows = messagesEl.querySelectorAll('.msg-row.user');
+      rows.forEach((r, k) => r.classList.toggle('newest', k === rows.length - 1));
+    }
+    function copyText(text, btn) {
+      const done = () => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => { fallbackCopyText(text); done(); });
+      else { fallbackCopyText(text); done(); }
+    }
+    // send the message at history[i] again: the messages after it go (from this window and from the saved chat), and the reply is asked for anew.
+    // With messages after it the first click asks, the second within 4 s does it.
+    function resendFrom(row, btn) {
+      if (isGenerating || stepBusy) return;
+      if (modelState === 'loading') { timingInfo.textContent = 'The model is still loading: nothing was changed.'; return; }
+      const i = Number(row.dataset.h);
+      if (!Number.isInteger(i) || !history[i] || history[i].role !== 'user') return;
+      const after = history.length - i - 1;
+      if (after > 0 && !btn.classList.contains('confirm')) {
+        btn.classList.add('confirm');
+        btn.textContent = `Drop ${after} after it?`;
+        setTimeout(() => { if (btn.isConnected) { btn.classList.remove('confirm'); btn.textContent = 'Resend'; } }, 4000);
+        return;
+      }
+      btn.classList.remove('confirm');
+      btn.textContent = 'Resend';
+      history.length = i + 1;
+      if (ctxSnapshot) {
+        // a snapshot of messages that are dropped is stale; one of messages before them stands
+        if (ctxSnapshot.upto > i) ctxSnapshot = null;
+        else ctxSnapshot.pages = (ctxSnapshot.pages || []).filter(x => x <= i);
+      }
+      ctxCollapses = validCollapses(ctxCollapses, history.length);
+      let n = row.nextElementSibling;
+      while (n) { const next = n.nextElementSibling; n.remove(); n = next; }
+      replaceOnSave = true;   // the saved chat loses those messages too, instead of keeping them by merging
+      resumeOnly = true;
+      sendMessage();
+    }
+    // carry on after a stop: from a tool result or an unanswered message the run just goes on; after a reply cut short, it is asked to continue it
+    function continueRun() {
+      if (isGenerating || stepBusy || !history.length) return;
+      if (modelState === 'loading') { timingInfo.textContent = 'The model is still loading.'; return; }
+      document.querySelectorAll('.run-actions').forEach(e => e.remove());
+      const last = history[history.length - 1];
+      if (last.role === 'assistant') { inputEl.value = 'Continue from where you stopped.'; sendMessage(); }
+      else { resumeOnly = true; sendMessage(); }
+    }
+    function showContinue(why) {
+      document.querySelectorAll('.run-actions').forEach(e => e.remove());
+      const bar = document.createElement('div');
+      bar.className = 'run-actions';
+      bar.innerHTML = `<button type="button" onclick="continueRun()" title="Carry on from where it stopped">Continue</button><span>${escapeHtml(why)}</span>`;
+      messagesEl.appendChild(bar);
+    }
+    // a chat opened with its last step unanswered (a tool result or a message of yours with no reply after it) was stopped there
+    function offerContinueIfStopped() {
+      const last = history[history.length - 1];
+      if (!isGenerating && last && (last.role === 'tool' || last.role === 'user')) showContinue('This chat stopped before it was answered.');
+    }
+    messagesEl.addEventListener('click', e => {
+      const btn = e.target.closest && e.target.closest('.msg-act');
+      if (!btn) return;
+      const row = btn.closest('.msg-row');
+      const m = row && history[Number(row.dataset.h)];
+      if (btn.dataset.act === 'copy') copyText(m && m.role === 'user' ? typedText(m) : visibleBubbleText(row.querySelector('.bubble')), btn);
+      else if (btn.dataset.act === 'resend') resendFrom(row, btn);
     });
 
     // Global keyboard shortcuts: Escape closes dialogs/dropdowns or stops generation; Ctrl+K searches chats; Ctrl+Shift+O starts a new chat; Ctrl+Shift+P opens the command palette
@@ -2176,15 +2266,68 @@ canvas.spark { width: 100%; height: 64px; display: block; }
 
     // ---- Pinned notes (a scratchpad that survives the shortening of a long run): kept with the chat, shown to the model at the END of every request (the start of the prompt
     // stays the same, so the server's cached prompt is reused), changed by the model with the `notes` tool or by the user in the box above the input.
-    const NOTES_MAX = 6000;
+    // 12,000 since STATUS 228 (6,000 before: in the saved chats 23 saves were refused as too long, and Shadow then rewrote the notes shorter)
+    const NOTES_MAX = 12000;
     let scratchpad = '';
+    let notesPrev = '';   // the notes before the last change, for restore
     const NOTES_TOOL = {
       name: 'notes',
-      description: 'Your pinned notes for this task: they are shown to you at the end of every request and are never shortened, unlike earlier tool outputs. Keep the plan, the decisions and the facts you will need (file, line numbers, exact text to change). With text they are replaced, with append a line is added, with neither they are returned. At most ' + NOTES_MAX + ' characters: keep them short (the plan, the decisions, [[links]] to vault notes) and put anything longer in the notes vault with note_write.',
+      description: 'Your pinned notes for this task: they are shown to you at the end of every request and are never shortened, unlike earlier tool outputs. ' +
+        'Keep the plan, the decisions and the facts you will need (file, line numbers, exact text to change). Change them in place: append adds a line, ' +
+        'replace with with changes one piece of text, remove deletes one piece of text; text replaces all of them (a rewrite that would drop much of them is ' +
+        'refused unless force is true); restore brings back the notes as they were before the last change; with nothing they are returned. At most ' + NOTES_MAX +
+        ' characters: keep them short (the plan, the decisions, [[links]] to vault notes) and put anything longer in the notes vault with note_write.',
       input_schema: { type: 'object', properties: {
+        append: { type: 'string', description: 'Text to add at the end of the notes' },
+        replace: { type: 'string', description: 'Exact text in the notes to change (it must appear once); give the new text in with' },
+        with: { type: 'string', description: 'The text that takes the place of replace (empty removes it)' },
+        remove: { type: 'string', description: 'Exact text in the notes to delete (it must appear once), e.g. a finished step' },
         text: { type: 'string', description: 'The new notes in full (replaces the old ones)' },
-        append: { type: 'string', description: 'Text to add at the end of the notes' } } }
+        force: { type: 'boolean', description: 'With text: replace the notes even when that drops much of them' },
+        restore: { type: 'boolean', description: 'Bring back the notes as they were before the last change' } } }
     };
+    // a change to the notes as text in, text out (no page state, so it can be tested on its own): {next, output, error}
+    function notesChange(old, a, prev, max) {
+      // the model's calls arrive as text (<parameter=force>true</parameter>), so a yes is true or "true"
+      const yes = v => v === true || String(v).trim().toLowerCase() === 'true';
+      const quote = s => { const t = String(s).replace(/\s+/g, ' ').trim(); return '"' + (t.length > 120 ? t.slice(0, 117) + '...' : t) + '"'; };
+      const once = (find, what) => {
+        if (!find) return `error: nothing was saved: ${what} is empty.`;
+        const n = old.split(find).length - 1;
+        return n === 1 ? '' : `error: nothing was saved: ${quote(find)} appears ${n} times in the notes; ${what} needs text that appears exactly once ` +
+          (n ? '(add more of the line around it).' : '(read them with notes and copy the text exactly).');
+      };
+      let next;
+      if (yes(a.restore)) {
+        if (!prev) return { error: 'error: there is no earlier version of the notes to restore.' };
+        next = prev;
+      } else if (typeof a.replace === 'string') {
+        const bad = once(a.replace, 'replace');
+        if (bad) return { error: bad };
+        next = old.replace(a.replace, () => typeof a.with === 'string' ? a.with : '');
+      } else if (typeof a.remove === 'string') {
+        const bad = once(a.remove, 'remove');
+        if (bad) return { error: bad };
+        next = old.replace(a.remove, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+      } else if (typeof a.text === 'string') {
+        next = a.text;
+        // a rewrite that loses much of the notes is the way they were lost (STATUS 228): it goes through only when the model says so
+        const kept = new Set(next.split('\n').map(l => l.trim()).filter(Boolean));
+        const lost = old.split('\n').map(l => l.trim()).filter(l => l && !kept.has(l) && !next.includes(l));
+        const lostChars = lost.reduce((n, l) => n + l.length, 0);
+        if (!yes(a.force) && old.length >= 200 && lostChars > old.length / 3) {
+          return { error: `error: nothing was saved: this rewrite would drop ${lost.length} line(s) of the notes (${lostChars} of ${old.length} characters), including: ` +
+            lost.slice(0, 8).map(quote).join('; ') + (lost.length > 8 ? '; ...' : '') + '. To change a part, use replace / remove; to add, use append. ' +
+            'If dropping them is what you mean, send the same text again with force: true.' };
+        }
+      } else if (typeof a.append === 'string' && a.append.trim()) {
+        next = old ? old.replace(/\s+$/, '') + '\n' + a.append : a.append;
+      } else {
+        return { output: old ? `Your notes (${old.length} characters):\n${old}` : 'Your notes are empty.' };
+      }
+      if (next.length > max) return { overflow: next.length };
+      return { next, output: `Notes saved (${next.length} of ${max} characters).` + (yes(a.restore) ? ' The notes before the last change are back.' : '') };
+    }
     // ---- Project memory (STATUS 203): rules, decisions and facts that hold for every chat of a project, kept with the project (projects.json `memory`), put in the
     // system prompt of each of its chats and changed by the model with project_memory or by the user in the project's Edit dialog.  A chat keeps the copy it started
     // with (like frozenMemory), so a change mid-chat does not change the start of the prompt and make the server read the whole conversation again.
@@ -2237,6 +2380,221 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         return { name: 'project_memory', output: 'error: could not reach the server', is_error: true };
       }
       return { name: 'project_memory', output: `Project memory saved (${next.length} of ${PROJECT_MEMORY_MAX} characters). New chats of "${p.name}" start with it; this chat keeps the copy it started with.`, is_error: false };
+    }
+    // ---- the model manages its own context (STATUS 232/234, after arXiv 2611.34147 "Letting Models Manage Their Own Context"; Settings switch, off by default).
+    // Each tool result ends with its message number and live estimated prompt usage ("[m41 · prompt 62% of 14,352-token budget]"), written once so the history
+    // stays append-only; from SELF_CTX_AT (75%) it also lists collapsible step spans so the model can call collapse(start, end, summary).  Silent mid-window
+    // client shortening in buildContextMessagesH is paused up to the prompt budget ceiling so usage reaches 75% and lets the model collapse before fit_context or page break runs.
+    const SELF_CTX_AT = 0.75;              // soft threshold in prompt/warning (~25% runway before fit_context)
+    const SELF_CTX_MIN_FRAC = 0.40;        // hard floor against trivial premature collapses; 40-84% still succeeds with a note
+    const SELF_CTX_MIN_CHARS = 2000;
+    const SELF_CTX_KEEP_TAIL = 1;          // keeps the active call message intact before auto-snapping
+    const SELF_CTX_GAP = 2;                // minimum messages since last collapse
+    const SELF_CTX_SUMMARY_MIN = 20, SELF_CTX_SUMMARY_MAX = 4000;
+    let selfCtxOn = localStorage.getItem('shadow_self_ctx') === 'true';
+    function setSelfCtxOn(on) { selfCtxOn = !!on; localStorage.setItem('shadow_self_ctx', selfCtxOn); }
+    function selfCtxActive() { return selfCtxOn && toolsEnabled && serverCtx > 0; }
+    let ctxCollapses = [];                 // [{start, end, summary, made}], by start, not overlapping; made = history.length when made
+    let lastPromptTokens = 0;              // actual prompt_n + cache_n from last server timings (excludes discarded thinking tokens)
+    let lastSentHistLen = 0;               // history.length when last request was built
+    let lastSentCollapseKey = '';          // collapse signature when last request was built
+    let lastSentSelfCtxWarned = false;   // whether the last request's trailing tool message already showed a >=75% collapse warning
+    function collapseSig() {
+      return ctxCollapses.map(c => `${c.start}-${c.end}:${c.summary.length}`).join(',');
+    }
+    function resetPromptGauge() {
+      lastPromptUsed = 0;
+      lastPromptTokens = 0;
+      lastSentHistLen = 0;
+      lastSentCollapseKey = '';
+      lastSentSelfCtxWarned = false;
+    }
+    function effortThinkBudget(effort) {
+      return ({ off: 0, low: 1000, medium: 4000, high: 8000, xhigh: 12000 })[effort] ?? 4000;
+    }
+    // Matches engine.rs::fit_context target_prompt = cap - min_reply - 8
+    function selfCtxPromptBudget() {
+      if (!serverCtx) return 0;
+      const minReply = Math.max(128, Math.min(Math.floor(serverCtx / 3), 2048 + effortThinkBudget(currentEffort)));
+      return Math.max(1024, serverCtx - minReply - 8);
+    }
+    function msgCharSize(m) {
+      if (!m) return 0;
+      return Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
+    }
+    function postCollapseChars(extraChars) {
+      const snap = snapshotsUsed() ? validSnapshot(ctxSnapshot, history.length) : null;
+      const cols = validCollapses(ctxCollapses, history.length).filter(c => c.start >= (snap ? snap.upto : 1));
+      let chars = systemPrompt().length + (scratchpad.trim() ? scratchpad.length + 90 : 0) + (extraChars || 0);
+      if (toolsEnabled && availableTools.length > 0) {
+        try { chars += JSON.stringify(requestTools()).length; } catch (_) {}
+      }
+      if (snap) chars += snapshotHead(history, snap).length;
+      let i = snap ? snap.upto : 0;
+      for (const c of cols) {
+        while (i < c.start) { chars += msgCharSize(history[i]); i++; }
+        chars += c.summary.length + 120;
+        i = c.end + 1;
+      }
+      while (i < history.length) { chars += msgCharSize(history[i]); i++; }
+      return chars;
+    }
+    function selfCtxEstTokens(extraChars) {
+      const extra = extraChars || 0;
+      if (lastPromptTokens > 0 && lastSentCollapseKey === collapseSig() && history.length >= lastSentHistLen) {
+        let deltaChars = extra;
+        for (let i = lastSentHistLen; i < history.length; i++) deltaChars += msgCharSize(history[i]);
+        return lastPromptTokens + Math.ceil(deltaChars / 3.3);
+      }
+      return Math.ceil(postCollapseChars(extra) / 3.3);
+    }
+    // the collapses that still fit a history of n messages (a span never reaches the last message)
+    function validCollapses(list, n) {
+      const out = [];
+      const ok = c => c && Number.isInteger(c.start) && Number.isInteger(c.end) && typeof c.summary === 'string' && c.summary.trim() && c.start >= 1 && c.end >= c.start && c.end <= n - 2;
+      for (const c of (Array.isArray(list) ? list.filter(ok) : []).sort((x, y) => x.start - y.start)) {
+        if (out.length && c.start <= out[out.length - 1].end) continue;
+        out.push({ start: c.start, end: c.end, summary: c.summary, made: Number.isInteger(c.made) ? c.made : c.end + 1 });
+      }
+      return out;
+    }
+    // Partition collapsible messages into atomic [assistant, tool...] steps or standalone messages strictly before tailLimit.
+    function collapsibleSteps(hist, tailLimit) {
+      const n = hist.length;
+      if (n < 3) return [];
+      const snap = snapshotsUsed() ? validSnapshot(ctxSnapshot, n) : null;
+      const floor = snap ? snap.upto : 1;
+      let limit = Number.isInteger(tailLimit) ? Math.min(n, Math.max(floor, tailLimit)) : Math.max(floor, n - SELF_CTX_KEEP_TAIL);
+      while (limit > floor && hist[limit] && hist[limit].role === 'tool') limit--;
+      const cols = validCollapses(ctxCollapses, n).filter(c => c.start >= floor);
+      const userIdx = [];
+      hist.forEach((m, i) => { if (m && m.role === 'user') userIdx.push(i); });
+      const latestUser = userIdx.length ? userIdx[userIdx.length - 1] : -1;
+      const steps = [];
+      let i = floor;
+      while (i < limit) {
+        let end = i;
+        if (hist[i] && hist[i].role === 'assistant') {
+          while (end + 1 < n && hist[end + 1] && hist[end + 1].role === 'tool') end++;
+        }
+        if (end >= limit) break;
+        if (i === 0 || (latestUser > 0 && latestUser >= i && latestUser <= end)) {
+          i = end + 1;
+          continue;
+        }
+        let chars = 0;
+        for (let k = i; k <= end; k++) chars += msgCharSize(hist[k]);
+        const col = cols.find(c => i >= c.start && end <= c.end);
+        steps.push({ start: i, end, chars, collapsed: !!col });
+        i = end + 1;
+      }
+      return steps;
+    }
+    function selfCtxTag(idx, extraChars) {
+      const budget = selfCtxPromptBudget() || serverCtx;
+      const est = selfCtxEstTokens((extraChars || 0) + 48);
+      const f = budget ? est / budget : 0;
+      const pct = Math.min(100, Math.round(f * 100));
+      if (f < SELF_CTX_AT) {
+        return `[m${idx} · prompt ${pct}% of ${budget.toLocaleString('en-US')}-token budget]`;
+      }
+      let activeStep = history.length;
+      while (activeStep > 0 && history[activeStep - 1] && history[activeStep - 1].role === 'tool') activeStep--;
+      if (activeStep > 0 && history[activeStep - 1] && history[activeStep - 1].role === 'assistant') activeStep--;
+      const avail = collapsibleSteps(history, activeStep).filter(s => !s.collapsed);
+      const map = avail.slice(0, 16).map(s => {
+        const k = s.chars >= 1000 ? (s.chars / 1000).toFixed(1) + 'k' : s.chars + 'c';
+        return `${s.start === s.end ? 'm' + s.start : 'm' + s.start + '-m' + s.end} ${k}`;
+      }).join(', ') + (avail.length > 16 ? ', ...' : '');
+      const action = f >= 0.85
+        ? 'URGENT: call collapse(start, end, summary) NOW before reading more or older outputs will be truncated'
+        : 'consider calling collapse(start, end, summary) on finished earlier work';
+      return `[m${idx} · prompt ${pct}% of ${budget.toLocaleString('en-US')}-token budget — ${action}${map ? ' (spans: ' + map + ')' : ''}]`;
+    }
+    const SELF_CTX_TAG_RE = /\[m(\d+) · prompt \d+% of [0-9,]+-token budget(?: — [^\]]*)?\]/g;
+    function neutralizePreSnapshotSelfCtxTag(msg, snap) {
+      if (!snap || !msg || msg.role !== 'tool') return;
+      const inTail = snap.tailEnd !== undefined && msg._h <= snap.tailEnd;
+      const rewrite = s => {
+        if (typeof s !== 'string' || !s.includes('token budget')) return s;
+        return s.replace(SELF_CTX_TAG_RE, (full, num) => {
+          if (inTail) return `[m${num} · m0-m${snap.upto - 1} already condensed into the state snapshot above]`;
+          const sp = /\(spans:\s*m(\d+)/.exec(full);
+          if (sp && Number(sp[1]) < snap.upto) return `[m${num} · m0-m${snap.upto - 1} already condensed into the state snapshot above]`;
+          return full;
+        });
+      };
+      if (typeof msg.content === 'string') msg.content = rewrite(msg.content);
+      else if (Array.isArray(msg.content)) {
+        msg.content = msg.content.map(p => (p && typeof p.text === 'string') ? { ...p, text: rewrite(p.text) } : p);
+      }
+    }
+    const SELF_CTX_RULES = 'Your context: each tool result ends with `[mN · prompt X% of Y-token budget]`. ' +
+      'Below 75%, ignore context limits and focus on the task. ' +
+      'From 75% onward, a `(spans: mA-mB Nk, ...)` list appears in the tag: call `collapse(start, end, summary)` on finished earlier steps you no longer need verbatim, keeping all paths, line numbers, exact constants/values, decisions, and pending items in your summary. ' +
+      'Copy exact paths, constants, numbers, and line numbers verbatim from the visible messages into summary (never guess values from shortened outputs — call recall first if needed). ' +
+      'Collapsed messages stay archived (`recall message=N` reads any message again); at ~97% the page summarizes the oldest part for you.';
+    const COLLAPSE_TOOL = {
+      name: 'collapse',
+      description: 'Shorten your own context by replacing messages m<start>..m<end> (inclusive) with your concise summary. ' +
+        'Consider calling this once prompt usage reaches ~75% (using the `spans:` list shown in the tag) on finished earlier work, and before exceeding 85% so server truncation does not drop old outputs. ' +
+        'Copy exact paths, constants, numbers, and line numbers verbatim from the visible messages into summary (never guess values from shortened outputs — call recall first if needed); originals stay archived (`recall message=N`). ' +
+        'Any mN numbers inside a finished stretch work: `start` and `end` snap to full steps automatically while keeping m0, your latest user message, and the current tail untouched.',
+      input_schema: { type: 'object', properties: {
+        start: { type: 'integer', description: 'First message number in the span to collapse (mN)' },
+        end: { type: 'integer', description: 'Last message number in the span to collapse (mN), inclusive' },
+        summary: { type: 'string', description: 'Concise summary preserving everything still needed from those messages (' + SELF_CTX_SUMMARY_MIN + '-' + SELF_CTX_SUMMARY_MAX + ' chars)' } },
+        required: ['start', 'end', 'summary'] }
+    };
+    function runCollapseTool(args) {
+      const err = m => ({ name: 'collapse', output: 'error: ' + m, is_error: true });
+      if (!selfCtxActive()) return err('collapse is switched off in Settings');
+      const a = args || {};
+      const rawStart = Number(a.start), rawEnd = Number(a.end), summary = String(a.summary || '').trim();
+      if (!Number.isInteger(rawStart) || !Number.isInteger(rawEnd)) return err('give start and end as integer message numbers (mN)');
+      if (rawEnd < rawStart) return err(`start (m${rawStart}) must be <= end (m${rawEnd})`);
+      const budget = selfCtxPromptBudget() || serverCtx;
+      const f = budget ? selfCtxEstTokens(0) / budget : 0;
+      if (f < SELF_CTX_MIN_FRAC) return err(`prompt is only at ${Math.round(f * 100)}% of budget: carry on with the task and collapse once usage approaches 75%.`);
+      const n = history.length;
+      const steps = collapsibleSteps(history, n - SELF_CTX_KEEP_TAIL);
+      if (!steps.length) return err('no earlier completed steps are eligible to collapse yet; continue the task');
+      const made = ctxCollapses.reduce((x, c) => Math.max(x, c.made || 0), 0);
+      if (made && n - made < SELF_CTX_GAP) return err(`you collapsed ${n - made} messages ago: do more task work before collapsing again`);
+      const picked = steps.filter(s => s.end >= rawStart && s.start <= rawEnd);
+      if (!picked.length) {
+        return err(`m${rawStart}-m${rawEnd} contains no collapsible steps (valid range: m${steps[0].start}-m${steps[steps.length - 1].end}; m0, the latest user message, and the newest tail stay uncollapsed)`);
+      }
+      let start = picked[0].start, end = picked[picked.length - 1].end;
+      const absorbed = [];
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const c of ctxCollapses) {
+          if (absorbed.includes(c) || c.end < start || c.start > end) continue;
+          absorbed.push(c);
+          if (c.start < start) { start = c.start; grew = true; }
+          if (c.end > end) { end = c.end; grew = true; }
+        }
+      }
+      let chars = 0;
+      for (let i = start; i <= end; i++) chars += msgCharSize(history[i]);
+      if (chars < SELF_CTX_MIN_CHARS) {
+        return err(`m${start}-m${end} holds only ${chars} characters (minimum ${SELF_CTX_MIN_CHARS}): include more finished steps (valid range: m${steps[0].start}-m${steps[steps.length - 1].end})`);
+      }
+      if (summary.length < SELF_CTX_SUMMARY_MIN) return err(`write a fuller summary (${summary.length} chars < ${SELF_CTX_SUMMARY_MIN}): keep paths, line numbers, exact values, decisions`);
+      if (summary.length > SELF_CTX_SUMMARY_MAX) return err(`the summary is ${summary.length} characters: at most ${SELF_CTX_SUMMARY_MAX}`);
+      ctxCollapses = validCollapses(ctxCollapses.filter(c => !absorbed.includes(c)).concat([{ start, end, summary, made: n }]), n + 1);
+      lastSentCollapseKey = '';
+      const snappedNote = (start !== rawStart || end !== rawEnd) ? ` (snapped from m${rawStart}-m${rawEnd} to step boundaries)` : '';
+      const earlyNote = f < SELF_CTX_AT ? ` (Note: prompt was at ${Math.round(f * 100)}%; consider waiting until ~75% to minimize prompt re-reads.)` : '';
+      return {
+        name: 'collapse',
+        output: `Collapsed m${start}-m${end}${snappedNote}: ${chars} chars (~${Math.round(chars / 3.3)} tokens) replaced by your ${summary.length}-char summary from your next step on` +
+          (absorbed.length ? ` (absorbed ${absorbed.length} earlier collapse${absorbed.length > 1 ? 's' : ''})` : '') +
+          `. Originals stay archived (recall message=N reads any message).${earlyNote}`,
+        is_error: false
+      };
     }
     // ---- extract (STATUS 203): a question about a file or an earlier tool output too big to read whole.  The page reads it whole (POST /v1/tools/source), cuts it
     // into parts of EXTRACT_PART_CHARS on line boundaries with line numbers, and asks the model about each part in a request of its own (no chat, no tools, no
@@ -2345,15 +2703,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     document.getElementById('notes-text').addEventListener('input', e => { scratchpad = e.target.value.slice(0, NOTES_MAX); renderNotes(); saveCurrent(); });
     function runNotesTool(args) {
       const a = args || {};
-      let next = scratchpad;
-      if (typeof a.text === 'string') next = a.text;
-      else if (typeof a.append === 'string' && a.append.trim()) next = scratchpad ? scratchpad.replace(/\s+$/, '') + '\n' + a.append : a.append;
-      else return { name: 'notes', output: scratchpad ? `Your notes (${scratchpad.length} characters):\n${scratchpad}` : 'Your notes are empty.', is_error: false };
-      if (next.length > NOTES_MAX) return { name: 'notes', output: notesOverflow(next.length, scratchpad.length, typeof a.append === 'string' && typeof a.text !== 'string', hasVault()), is_error: true };
-      scratchpad = next;
+      const r = notesChange(scratchpad, a, notesPrev, NOTES_MAX);
+      if (r.error) return { name: 'notes', output: r.error, is_error: true };
+      if (r.overflow) return { name: 'notes', output: notesOverflow(r.overflow, scratchpad.length, typeof a.append === 'string' && typeof a.text !== 'string', hasVault()), is_error: true };
+      if (r.next === undefined) return { name: 'notes', output: r.output, is_error: false };
+      if (r.next !== scratchpad) { notesPrev = scratchpad; scratchpad = r.next; }
       renderNotes();
       saveCurrent();
-      return { name: 'notes', output: `Notes saved (${scratchpad.length} of ${NOTES_MAX} characters).`, is_error: false };
+      return { name: 'notes', output: r.output, is_error: false };
     }
     // the vault's tools are offered (the server has them on)
     function hasVault() { return Array.isArray(availableTools) && availableTools.some(t => t && t.name === 'note_write'); }
@@ -2481,7 +2838,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     })();
     function requestTools() {
       return filterRequestTools(availableTools, finishOn, !!pcControlState.enabled)
-        .filter(t => (t.name !== 'project_memory' || !!currentProject()) && (t.name !== 'extract' || extractOn));
+        .filter(t => (t.name !== 'project_memory' || !!currentProject()) && (t.name !== 'extract' || extractOn) && (t.name !== 'collapse' || selfCtxActive()));
     }
     const FINISH_HINT = 'End a task that used your tools with one call to finish (alone, after you have seen the results of your other calls), not with a closing message. ' +
       'done: what you actually did, a short item a line. pending: what is NOT done, NOT tested or NOT verified, an item a line (say so if you did not run the code; never claim what you did not run). ' +
@@ -2578,7 +2935,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         try {
           const res = await fetch('/v1/tools');
           if (res.ok) {
-            availableTools = (await res.json()).concat([NOTES_TOOL, PROJECT_MEMORY_TOOL, EXTRACT_TOOL]);
+            availableTools = (await res.json()).concat([NOTES_TOOL, PROJECT_MEMORY_TOOL, EXTRACT_TOOL, COLLAPSE_TOOL]);
           }
         } catch (_) {}
         finally { toolsLoading = null; }
@@ -3447,7 +3804,7 @@ void main() {
     const baseName = p => String(p === undefined || p === null ? '' : p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p);
     const clipText = (s, n) => { s = String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
     function toolKind(name) {
-      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', notes: 'notes', project_memory: 'notes', extract: 'read', note_write: 'vault', note_read: 'vault', note_search: 'vault' }[name] || 'other';
+      return { cmd: 'cmd', read_file: 'read', edit_file: 'edit', replace_lines: 'edit', write_file: 'write', grep: 'search', glob: 'search', search: 'search', web_search: 'web', web_fetch: 'fetch', recall: 'recall', collapse: 'collapse', notes: 'notes', project_memory: 'notes', extract: 'read', note_write: 'vault', note_read: 'vault', note_search: 'vault' }[name] || 'other';
     }
     // [verb, target, target is code]
     function toolStep(tc) {
@@ -3463,6 +3820,7 @@ void main() {
       if (k === 'fetch') return ['Fetched', clipText(a.url, 90), true];
       if (k === 'recall') return ['Recalled', clipText(a.query || (a.message !== undefined ? 'message ' + a.message : a.id !== undefined ? 'output #' + a.id : ''), 70), false];
       if (k === 'notes') return ['Updated the notes', '', false];
+      if (k === 'collapse') return ['Collapsed messages', `m${a.start}-m${a.end}`, false];
       if (tc.name === 'note_write') return [/^(delete|remove|trash)$/i.test(String(a.mode || '').trim()) ? 'Deleted note' : a.find ? 'Changed note' : /^(append|add)$/i.test(String(a.mode || '').trim()) ? 'Added to note' : 'Wrote note', clipText(a.path || a.name || a.title, 80), false];
       if (tc.name === 'note_read') return a.path || a.name || a.title ? ['Read note', clipText(a.path || a.name || a.title, 80), false] : ['Listed the notes', '', false];
       if (tc.name === 'note_search') return ['Searched the notes for', clipText(a.query || a.q, 70), false];
@@ -3542,7 +3900,7 @@ void main() {
       const pl = (c, one, many) => c + ' ' + (c === 1 ? one : many);
       const phrase = { cmd: c => 'ran ' + pl(c, 'command', 'commands'), read: c => 'read ' + pl(c, 'file', 'files'), edit: c => 'edited ' + pl(c, 'file', 'files'), write: c => 'wrote ' + pl(c, 'file', 'files'),
         search: c => 'searched ' + pl(c, 'time', 'times'), web: c => c === 1 ? 'searched the web' : 'searched the web ' + c + ' times', fetch: c => 'fetched ' + pl(c, 'page', 'pages'),
-        recall: () => 'recalled earlier output', notes: () => 'updated the notes', vault: c => c === 1 ? 'used the notes vault' : 'used the notes vault ' + c + ' times', other: c => 'used ' + pl(c, 'tool', 'tools') };
+        recall: () => 'recalled earlier output', collapse: () => 'collapsed earlier messages', notes: () => 'updated the notes', vault: c => c === 1 ? 'used the notes vault' : 'used the notes vault ' + c + ' times', other: c => 'used ' + pl(c, 'tool', 'tools') };
       // a kind without a phrase reads as 'used N tools' (a missing one threw, and the page called the whole step failed: STATUS 188)
       let t = Array.from(n.entries()).map(([k, c]) => (phrase[k] || phrase.other)(c)).join(', ');
       t = t.charAt(0).toUpperCase() + t.slice(1);
@@ -3658,6 +4016,7 @@ void main() {
       if (name === 'notes') return runNotesTool(args);
       if (name === 'project_memory') return runProjectMemoryTool(args);
       if (name === 'extract') return runExtractTool(args, signal);
+      if (name === 'collapse') return runCollapseTool(args);
       if (name === 'recall' && args && typeof args === 'object') {
         const noId = args.id === undefined || args.id === null || args.id === '';
         if (args.message !== undefined && args.message !== null && args.message !== '') return recallMessages(args);
@@ -4138,8 +4497,10 @@ void main() {
       renderProjectsList();
       history.length = 0;
       scratchpad = '';
+      notesPrev = '';
       ctxSnapshot = null;
-      lastPromptUsed = 0;
+      ctxCollapses = [];
+      resetPromptGauge();
       renderNotes();
       attachments.length = 0;
       renderTray();
@@ -4250,7 +4611,10 @@ void main() {
         const rawTail = String(cleanFinal || '').trim();
         const hasFakeToolHeading = /(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i.test(rawTail);
         const tail = rawTail.replace(/(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i, '').trim();
-        if (hasFakeToolHeading || /:[\s`"'*]*$/.test(tail) || /\b(?:let me|let's|now\s+(?:read|check|inspect|edit|write|run|search|grep|find|update|verify|test|compile|open|look|see|add|fix|remove|delete|create)|i(?:'ll| will) (?:now )?(?:read|check|inspect|edit|write|run|search|grep|find|update|verify|test|compile|open|look|see|add|fix|remove|delete|create))\b(?:(?![.!?]\s)[^\n]){0,140}$/i.test(tail)) {
+        const endsWithHandoff = /(?:let me know|say the word|waiting for your|shall i|would you like|want me to|ready for your|over to you|your call)[^\n]{0,160}$/i.test(tail);
+        const midTaskGerund = (o.loopTurns || 1) > 1 && tail.length <= 320 && !/\?\s*$/.test(tail) &&
+          /\b(?:collapsing|recalling|reading|checking|inspecting|editing|writing|running|searching|grepping|updating|verifying|testing|compiling|building|rebuilding|comparing|fixing|removing|creating|continuing|switching to|moving on to|going to\s+(?:read|check|inspect|edit|write|run|search|grep|update|verify|test|compile|build|collapse|recall|fix|compare|continue))\b/i.test(tail);
+        if (!endsWithHandoff && (hasFakeToolHeading || midTaskGerund || /:[\s`"'*]*$/.test(tail) || /\b(?:let me|let's|now\s+(?:read|check|inspect|edit|write|run|search|grep|find|update|verify|test|compile|build|rebuild|stage|render|rework|patch|open|look|see|add|fix|remove|delete|create|collapse|recall|continue|compare)|i(?:'ll| will) (?:now )?(?:read|check|inspect|edit|write|run|search|grep|find|update|verify|test|compile|build|rebuild|stage|render|rework|patch|open|look|see|add|fix|remove|delete|create|collapse|recall|continue|compare))\b(?:(?![.!?]\s)[^\n]){0,140}$/i.test(tail))) {
           return {
             kind: 'dropped_tool_call',
             nudge: o.finishActive
@@ -4273,11 +4637,14 @@ void main() {
       if (o.contextError) {
         return { trigger: true, reason: 'prompt exceeded the context window' };
       }
-      if (o.hasToolCalls && o.lastTimings && (o.serverCtx || 0) > 0) {
+      const limit = o.ctxLimit || o.serverCtx || 0;
+      if (o.hasToolCalls && limit > 0 && (o.usedTokens !== undefined || o.lastTimings)) {
         const t = o.lastTimings;
-        const used = (Number(t.prompt_n) || 0) + (Number(t.cache_n) || 0) + (Number(t.predicted_n) || 0);
-        if (used >= o.serverCtx * 0.90) {
-          return { trigger: true, reason: `context usage reached ${Math.round((used / o.serverCtx) * 100)}% of the ${o.serverCtx}-token window` };
+        const used = o.usedTokens !== undefined ? o.usedTokens : ((Number(t.prompt_n) || 0) + (Number(t.cache_n) || 0) + (Number(t.predicted_n) || 0));
+        const prevOk = o.prevUsedTokens === undefined || o.prevUsedTokens >= limit * 0.95;
+        const warnedOk = o.selfCtxWarned === undefined || !!o.selfCtxWarned;
+        if (prevOk && warnedOk && used >= limit * (o.fullAt || 0.90)) {
+          return { trigger: true, reason: `context usage reached ${Math.round((used / limit) * 100)}% of the ${limit}-token window` };
         }
       }
       return { trigger: false, reason: '' };
@@ -4339,6 +4706,7 @@ void main() {
         return;
       }
       const runEpoch = chatEpoch;
+      document.querySelectorAll('.run-actions').forEach(e => e.remove());
       const welcome = document.getElementById('welcome');
       if (welcome) welcome.closest('.msg-row').remove();
       liveClear(); // a reply another window was streaming here stops being drawn (liveSync)
@@ -4365,8 +4733,10 @@ void main() {
       // User Bubble
       const userRow = document.createElement('div');
       userRow.className = 'msg-row user';
-      userRow.innerHTML = `<div class="avatar">U</div><div class="bubble">${escapeHtml(text).replace(/\n/g, '<br>')}${sentFiles.length ? `<div class="att-note">${sentFiles.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : ''}</div>`;
+      userRow.innerHTML = `<div class="avatar">U</div><div class="bubble">${escapeHtml(text).replace(/\n/g, '<br>')}${sentFiles.length ? `<div class="att-note">${sentFiles.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : ''}${USER_ACTIONS}</div>`;
+      userRow.dataset.h = String(history.length - 1);
       messagesEl.appendChild(userRow);
+      markNewestUser();
       scrollToBottom(true);
       }
       // save the question before asking, so a new chat has its id (the reply's live events carry
@@ -4415,8 +4785,9 @@ void main() {
         if (!line) {
           const text = buildRolloverPrompt(history.slice(0, cut), scratchpad, chatTitle(history), currentChatId, reason)
             .replace(/^\[Continued automatically from [^\n]*\n*/, '');
-          ctxSnapshot = { upto: cut, text: text.slice(0, SNAPSHOT_MAX_CHARS), at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
-          lastPromptUsed = 0;
+          ctxSnapshot = { upto: cut, tailEnd: history.length - 1, text: text.slice(0, SNAPSHOT_MAX_CHARS), at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
+          ctxCollapses = ctxCollapses.filter(c => c.start >= cut);
+          resetPromptGauge();
           line = `New context page from the page's own summary (${((performance.now() - t0) / 1000).toFixed(1)} s): the model did not write one.`;
         }
         bubbleEl.appendChild(pageDivider(cut));
@@ -4447,7 +4818,8 @@ void main() {
         history.push({ role: 'user', content: handoffPrompt });
         scratchpad = carriedNotes;
         ctxSnapshot = null;
-        lastPromptUsed = 0;
+        ctxCollapses = [];
+        resetPromptGauge();
         renderNotes();
         attachments.length = 0;
         renderTray();
@@ -4544,7 +4916,12 @@ void main() {
         const payloadMessages = [];
         const sys = systemPrompt();
         if (sys) payloadMessages.push({ role: 'system', content: sys });
-        payloadMessages.push(...withNotes(buildContextMessages(history)), ...nudgeMsgs);
+        const sentCtx = buildContextMessages(history);
+        payloadMessages.push(...withNotes(sentCtx), ...nudgeMsgs);
+        lastSentHistLen = history.length;
+        lastSentCollapseKey = collapseSig();
+        const lastSentTool = [...sentCtx].reverse().find(m => m && m.role === 'tool');
+        lastSentSelfCtxWarned = selfCtxActive() && !!lastSentTool && /\[m\d+ · prompt \d+% of [0-9,]+-token budget — /.test(messageText(lastSentTool));
 
         const requestBody = {
           messages: payloadMessages,
@@ -4596,91 +4973,131 @@ void main() {
           const decoder = new TextDecoder();
           let buffer = '';
           const streamedToolCalls = [];
+          let dirtyThink = false, dirtyContent = false, dirtyScroll = false;
+          let pendingStreamToolName = '';
+          let rafId = 0;
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (value) buffer += decoder.decode(value, { stream: !done });
-            else if (done) buffer += decoder.decode();
-            const lines = buffer.split('\n');
-            buffer = done ? '' : lines.pop();
+          const flushStreamRender = () => {
+            if (rafId) {
+              cancelAnimationFrame(rafId);
+              rafId = 0;
+            }
+            if (dirtyThink) {
+              thinkContent.textContent = rawThinking;
+              const elapsed = ((performance.now() - thinkStart) / 1000).toFixed(1);
+              const timerEl = thinkBlock.querySelector('.think-timer');
+              if (timerEl) timerEl.textContent = `(${elapsed}s)`;
+              dirtyThink = false;
+            }
+            if (dirtyContent) {
+              const cleanStream = stripToolCalls(rawContent);
+              const tcName = pendingStreamToolName || (hasPendingToolCall(rawContent) ? pendingToolCallName(rawContent) : '');
+              const pendingBadge = (pendingStreamToolName || hasPendingToolCall(rawContent))
+                ? `<div style="margin-top:0.35rem; font-size:0.8rem; color:var(--tool-text); opacity:0.88;">⚡ Preparing tool call${tcName ? ` (<strong>${escapeHtml(tcName)}</strong>)` : ''}...</div>`
+                : '';
+              msgContent.innerHTML = (cleanStream ? renderMarkdown(cleanStream) : '') + pendingBadge + '<span class="cursor-blink"></span>';
+              dirtyContent = false;
+            }
+            if (dirtyScroll) {
+              scrollToBottom(false);
+              dirtyScroll = false;
+            }
+          };
 
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-              if (trimmed === 'data: [DONE]') { streamFinished = true; continue; }
-              if (trimmed.startsWith('data: ')) {
-                try {
-                  const parsed = JSON.parse(trimmed.slice(6));
-                  if (parsed.timings) lastTimings = parsed.timings;
-                  if (parsed.choices && parsed.choices[0] && parsed.choices[0].finish_reason) {
-                    finishReason = parsed.choices[0].finish_reason;
-                    if (finishReason === 'length') cutOff = true;
-                  }
-                  if (parsed.error) { streamError = parsed.error.message || 'The server reported an error.'; continue; }
-                  const delta = parsed.choices?.[0]?.delta;
-                  if (!delta) continue;
+          const scheduleStreamRender = () => {
+            if (!rafId) {
+              rafId = requestAnimationFrame(() => {
+                rafId = 0;
+                flushStreamRender();
+              });
+            }
+          };
 
-                  if (delta.reasoning_content) {
-                    if (!isThinking) {
-                      isThinking = true;
-                      thinkStart = performance.now();
-                      thinkBlock.style.display = 'block';
-                      const rn = msgContent.querySelector('.reading-note');
-                      if (rn) rn.remove();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (value) buffer += decoder.decode(value, { stream: !done });
+              else if (done) buffer += decoder.decode();
+              const lines = buffer.split('\n');
+              buffer = done ? '' : lines.pop();
+
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed) continue;
+                if (trimmed === 'data: [DONE]') { streamFinished = true; continue; }
+                if (trimmed.startsWith('data: ')) {
+                  try {
+                    const parsed = JSON.parse(trimmed.slice(6));
+                    if (parsed.timings) lastTimings = parsed.timings;
+                    if (parsed.choices && parsed.choices[0] && parsed.choices[0].finish_reason) {
+                      finishReason = parsed.choices[0].finish_reason;
+                      if (finishReason === 'length') cutOff = true;
                     }
-                    rawThinking += delta.reasoning_content;
-                    thinkContent.textContent = rawThinking;
-                    const elapsed = ((performance.now() - thinkStart) / 1000).toFixed(1);
-                    const timerEl = thinkBlock.querySelector('.think-timer');
-                    if (timerEl) timerEl.textContent = `(${elapsed}s)`;
-                  }
-                  if (delta.content) {
-                    if (isThinking) {
-                      isThinking = false;
-                      const elapsed = ((performance.now() - thinkStart) / 1000).toFixed(1);
-                      const spinner = thinkBlock.querySelector('.think-spinner');
-                      if (spinner) spinner.style.display = 'none';
-                      const titleEl = thinkBlock.querySelector('.think-title');
-                      if (titleEl) titleEl.textContent = `Thought for ${elapsed}s`;
-                      const timerEl = thinkBlock.querySelector('.think-timer');
-                      if (timerEl) timerEl.textContent = '';
-                      const thinkStopBtn = thinkBlock.querySelector('.think-stop-btn');
-                      if (thinkStopBtn) thinkStopBtn.style.display = 'none';
-                      const chevron = thinkBlock.querySelector('.think-chevron');
-                      if (chevron) chevron.style.display = 'inline-block';
-                      if (thinkContent.style.display !== 'none') toggleThinkBlock(thinkBlock.querySelector('.think-header-left'));
+                    if (parsed.error) { streamError = parsed.error.message || 'The server reported an error.'; continue; }
+                    const delta = parsed.choices?.[0]?.delta;
+                    if (!delta) continue;
+
+                    if (delta.reasoning_content) {
+                      if (!isThinking) {
+                        isThinking = true;
+                        thinkStart = performance.now();
+                        thinkBlock.style.display = 'block';
+                        const rn = msgContent.querySelector('.reading-note');
+                        if (rn) rn.remove();
+                      }
+                      rawThinking += delta.reasoning_content;
+                      dirtyThink = true;
+                      dirtyScroll = true;
+                      scheduleStreamRender();
                     }
-                    rawContent += delta.content;
-                    const cleanStream = stripToolCalls(rawContent);
-                    const pendingBadge = hasPendingToolCall(rawContent)
-                      ? `<div style="margin-top:0.35rem; font-size:0.8rem; color:var(--tool-text); opacity:0.88;">⚡ Preparing tool call${pendingToolCallName(rawContent) ? ` (<strong>${escapeHtml(pendingToolCallName(rawContent))}</strong>)` : ''}...</div>`
-                      : '';
-                    msgContent.innerHTML = (cleanStream ? renderMarkdown(cleanStream) : '') + pendingBadge + '<span class="cursor-blink"></span>';
-                  }
-                  if (Array.isArray(delta.tool_calls)) {
-                    for (const dtc of delta.tool_calls) {
-                      const idx = Number.isInteger(dtc.index) ? dtc.index : streamedToolCalls.length;
-                      if (!streamedToolCalls[idx]) streamedToolCalls[idx] = { id: '', name: '', rawArgs: '' };
-                      const entry = streamedToolCalls[idx];
-                      if (dtc.id) entry.id = dtc.id;
-                      if (dtc.function) {
-                        if (dtc.function.name) entry.name += dtc.function.name;
-                        if (typeof dtc.function.arguments === 'string') entry.rawArgs += dtc.function.arguments;
+                    if (delta.content) {
+                      if (isThinking) {
+                        flushStreamRender();
+                        isThinking = false;
+                        const elapsed = ((performance.now() - thinkStart) / 1000).toFixed(1);
+                        const spinner = thinkBlock.querySelector('.think-spinner');
+                        if (spinner) spinner.style.display = 'none';
+                        const titleEl = thinkBlock.querySelector('.think-title');
+                        if (titleEl) titleEl.textContent = `Thought for ${elapsed}s`;
+                        const timerEl = thinkBlock.querySelector('.think-timer');
+                        if (timerEl) timerEl.textContent = '';
+                        const thinkStopBtn = thinkBlock.querySelector('.think-stop-btn');
+                        if (thinkStopBtn) thinkStopBtn.style.display = 'none';
+                        const chevron = thinkBlock.querySelector('.think-chevron');
+                        if (chevron) chevron.style.display = 'inline-block';
+                        if (thinkContent.style.display !== 'none') toggleThinkBlock(thinkBlock.querySelector('.think-header-left'));
+                      }
+                      rawContent += delta.content;
+                      dirtyContent = true;
+                      dirtyScroll = true;
+                      scheduleStreamRender();
+                    }
+                    if (Array.isArray(delta.tool_calls)) {
+                      for (const dtc of delta.tool_calls) {
+                        const idx = Number.isInteger(dtc.index) ? dtc.index : streamedToolCalls.length;
+                        if (!streamedToolCalls[idx]) streamedToolCalls[idx] = { id: '', name: '', rawArgs: '' };
+                        const entry = streamedToolCalls[idx];
+                        if (dtc.id) entry.id = dtc.id;
+                        if (dtc.function) {
+                          if (dtc.function.name) entry.name += dtc.function.name;
+                          if (typeof dtc.function.arguments === 'string') entry.rawArgs += dtc.function.arguments;
+                        }
+                      }
+                      const lastTc = streamedToolCalls.filter(Boolean).slice(-1)[0];
+                      if (lastTc && lastTc.name) {
+                        pendingStreamToolName = lastTc.name;
+                        dirtyContent = true;
+                        dirtyScroll = true;
+                        scheduleStreamRender();
                       }
                     }
-                    const lastTc = streamedToolCalls.filter(Boolean).slice(-1)[0];
-                    if (lastTc && lastTc.name) {
-                      const cleanStream = stripToolCalls(rawContent);
-                      msgContent.innerHTML = (cleanStream ? renderMarkdown(cleanStream) : '') +
-                        `<div style="margin-top:0.35rem; font-size:0.8rem; color:var(--tool-text); opacity:0.88;">⚡ Preparing tool call (<strong>${escapeHtml(lastTc.name)}</strong>)...</div>` +
-                        '<span class="cursor-blink"></span>';
-                    }
-                  }
-                  scrollToBottom(false);
-                } catch (_) {}
+                  } catch (_) {}
+                }
               }
+              if (done) break;
             }
-            if (done) break;
+          } finally {
+            flushStreamRender();
           }
 
           if (!streamError && !streamFinished && !finishReason) {
@@ -4768,7 +5185,10 @@ void main() {
           }
           // Aggregate tokens and speed across steps into one summary footer inside the single assistant bubble.
           if (lastTimings) updateCtxPill(lastTimings);
-          if (lastTimings) lastPromptUsed = (Number(lastTimings.prompt_n) || 0) + (Number(lastTimings.cache_n) || 0) + (Number(lastTimings.predicted_n) || 0);
+          if (lastTimings) {
+            lastPromptUsed = (Number(lastTimings.prompt_n) || 0) + (Number(lastTimings.cache_n) || 0) + (Number(lastTimings.predicted_n) || 0);
+            lastPromptTokens = (Number(lastTimings.prompt_n) || 0) + (Number(lastTimings.cache_n) || 0);
+          }
           if (lastTimings && lastTimings.predicted_n) {
             const t = lastTimings;
             aggTimings.predN += Number(t.predicted_n) || 0;
@@ -4880,7 +5300,8 @@ void main() {
               }
 
               // Append tool response turn to history (include desktop screenshot image_url for vision on pc_screenshot)
-              const toolRespText = `<tool_response>\n${result.output}\n</tool_response>`;
+              // the model manages its context: the result ends with its message number and the context use, written once (the history stays append-only)
+              const toolRespText = `<tool_response>\n${result.output}${selfCtxActive() ? '\n' + selfCtxTag(history.length, result.output.length) : ''}\n</tool_response>`;
               if (tc.name === 'pc_screenshot' && Array.isArray(result.images) && result.images.length && typeof result.images[0] === 'string') {
                 history.push({
                   role: 'tool',
@@ -4916,7 +5337,13 @@ void main() {
               rolloversDone,
               loopTurns,
               hasToolCalls: true,
-              canRollover: true
+              canRollover: true,
+              // the model manages its context: it gets a full turn at >=80% to collapse before page break triggers (prevUsedTokens >= 95% AND est >= 97%)
+              fullAt: !selfCtxActive() ? 0.90 : ctxCollapses.some(c => c.made >= history.length - toolCalls.length) ? 2 : 0.97,
+              prevUsedTokens: selfCtxActive() ? lastPromptTokens : undefined,
+              selfCtxWarned: selfCtxActive() ? lastSentSelfCtxWarned : undefined,
+              usedTokens: selfCtxActive() ? selfCtxEstTokens() : undefined,
+              ctxLimit: selfCtxActive() ? selfCtxPromptBudget() : undefined
             });
             if (rv.trigger) {
               await contextFull(rv.reason);
@@ -5047,6 +5474,10 @@ void main() {
       stepBusy = false;
       currentAbortController = null;
       document.querySelectorAll('.msg-row.working, .tool-call-block.running').forEach(r => r.classList.remove('working', 'running'));
+      if (!stale && !failed && !interruptPending && (hitStuck || timingInfo.textContent === 'Generation stopped by user')) {
+        showContinue(hitStuck ? 'Stopped: the same tool call again and again.' : 'Stopped.');
+        scrollToBottom(false);
+      }
       if (!stale) saveCurrent();
       remoteRun(runChat, false);
       sendBtn.textContent = 'Send';
@@ -5353,8 +5784,11 @@ void main() {
       t = t.replace(/\s+/g, ' ').trim();
       return t ? (t.length > 52 ? t.slice(0, 50) + '...' : t) : 'New chat';
     }
+    let replaceOnSave = false;   // set by Resend: the next save writes this window's history over the saved one (the merge would bring back what was dropped)
     async function saveCurrent() {
       if (!history.length) return;
+      const replace = replaceOnSave;
+      replaceOnSave = false;
       const snapId = currentChatId;
       const snapProjectId = currentProjectId;
       const viewEpoch = chatEpoch;
@@ -5363,6 +5797,7 @@ void main() {
       const snapHist = JSON.parse(JSON.stringify(history));
       const snapNotes = scratchpad;
       const snapSnapshot = ctxSnapshot;
+      const snapCollapses = ctxCollapses.slice();
       let savedId = snapId;
       // merge-on-save: refetch the server's copy of this chat and append ONLY the page's own new
       // turns INTO it instead of overwriting it with the page's whole history, so this page and
@@ -5378,7 +5813,7 @@ void main() {
       // duplicate it.  A chat with no id yet, or a GET that fails, falls back to posting the
       // page's whole history, the old behaviour.
       let outHist = snapHist;
-      if (snapId) {
+      if (snapId && !replace) {
         try {
           const g = await fetch('/v1/sessions/' + encodeURIComponent(snapId));
           const gj = g.ok ? await g.json() : null;
@@ -5408,6 +5843,7 @@ void main() {
       try {
         const payload = { history: outHist, notes: snapNotes, id: snapId };
         if (snapSnapshot) payload.snapshot = snapSnapshot;
+        if (snapCollapses.length) payload.collapses = snapCollapses;
         if (snapProjectId !== null) payload.project_id = snapProjectId;
         const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shadow-client': liveClient },
           body: JSON.stringify(payload) });
@@ -5806,6 +6242,13 @@ void main() {
     function renderSaved(m, idx, all) {
       if (m.role === 'tool') return;
       if (all === history && ctxSnapshot && Array.isArray(ctxSnapshot.pages) && ctxSnapshot.pages.includes(idx)) messagesEl.appendChild(pageDivider(idx));
+      const col = all === history ? ctxCollapses.find(c => c.start === idx) : null;
+      if (col) {
+        const d = document.createElement('div');
+        d.className = 'page-break';
+        d.innerHTML = `<span>Messages ${col.start + 1}-${col.end + 1} collapsed by ShadowZero into its own summary; it can still read any of them</span>`;
+        messagesEl.appendChild(d);
+      }
       const row = document.createElement('div');
       row.className = 'msg-row ' + (m.role === 'user' ? 'user' : 'assistant');
       if (m.role === 'user') {
@@ -5815,7 +6258,8 @@ void main() {
         const shown = names.length ? txt.slice(txt.lastIndexOf('```') + 3).trim() : txt;
         row.innerHTML = `<div class="avatar">U</div><div class="bubble">${escapeHtml(shown).replace(/\n/g, '<br>')}` +
           pics.map(p => `<div class="att-note"><img src="${p.image_url.url}" style="max-height:120px;border-radius:0.4rem"></div>`).join('') +
-          (names.length ? `<div class="att-note">${names.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : '') + '</div>';
+          (names.length ? `<div class="att-note">${names.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : '') + USER_ACTIONS + '</div>';
+        if (all === history) row.dataset.h = String(idx);
       } else {
         const raw = messageText(m);
         const toolCalls = parseToolCallsFromText(raw);
@@ -5849,6 +6293,7 @@ void main() {
       }
       messagesEl.appendChild(row);
       absorbPreviousToolGroup(row);
+      if (m.role === 'user') markNewestUser();
     }
     async function openChat(id, opts) {
       let c;
@@ -5871,14 +6316,17 @@ void main() {
       history.length = 0;
       history.push(...JSON.parse(JSON.stringify(c.history)));
       scratchpad = c.notes || '';
+      notesPrev = '';
       ctxSnapshot = validSnapshot(c.snapshot, history.length);
-      lastPromptUsed = 0;
+      ctxCollapses = validCollapses(c.collapses, history.length);
+      resetPromptGauge();
       renderNotes();
       attachments.length = 0;
       renderTray();
       updateCtxPill(null);
       messagesEl.innerHTML = '';
       history.forEach((m, i) => renderSaved(m, i, history));
+      offerContinueIfStopped();
       messagesEl.scrollTop = messagesEl.scrollHeight;
       timingInfo.textContent = '';
       if (!(opts && opts.keepView)) switchView('chat');
@@ -5996,7 +6444,9 @@ void main() {
       history.length = 0;
       history.push(...JSON.parse(JSON.stringify(c.history)));
       scratchpad = c.notes || '';
+      notesPrev = '';
       ctxSnapshot = validSnapshot(c.snapshot, history.length);
+      ctxCollapses = validCollapses(c.collapses, history.length);
       renderNotes();
       if (grew && n > 0) {
         for (let i = n; i < history.length; i++) renderSaved(history[i], i, history);
@@ -6324,7 +6774,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     function systemPrompt() {
       // a saved persona that still carries the old one-piece text has the mechanics in it already
       const rules = toolsEnabled && !(currentPersona || '').includes('Your context window is small.') ? ENGINE_RULES : '';
-      return [(currentPersona || '').trim(), rules, toolsEnabled ? MEDIA_HINT : '', frozenMemory !== null ? frozenMemory : memoryBlock(),
+      return [(currentPersona || '').trim(), rules, selfCtxActive() ? SELF_CTX_RULES : '', toolsEnabled ? MEDIA_HINT : '', frozenMemory !== null ? frozenMemory : memoryBlock(),
         frozenProjectMemory !== null ? frozenProjectMemory : projectMemoryBlock(), finishActive() ? FINISH_HINT : ''].filter(Boolean).join('\n\n');
     }
     async function loadMemory() {
@@ -6460,6 +6910,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       while (i >= 0 && history[i].role !== 'user') i--;
       if (i < 0) return;
       history.length = i + 1;
+      ctxCollapses = validCollapses(ctxCollapses, history.length);
       const rows = Array.from(messagesEl.querySelectorAll('.msg-row'));
       let lastUser = -1;
       rows.forEach((r, k) => { if (r.classList.contains('user')) lastUser = k; });
@@ -6482,6 +6933,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-ctx-snapshot').checked = ctxSnapshotOn;
       document.getElementById('set-page-break').checked = pageBreakOn;
       document.getElementById('set-extract-on').checked = extractOn;
+      document.getElementById('set-self-ctx').checked = selfCtxOn;
       loadMemory();
       loadVault();
       pairRefresh();
@@ -6704,7 +7156,8 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
     function validSnapshot(s, n) {
       if (!(s && typeof s.text === 'string' && s.text.trim() && Number.isInteger(s.upto) && s.upto > 0 && s.upto < n)) return null;
       const pages = (Array.isArray(s.pages) ? s.pages : [s.upto]).filter(x => Number.isInteger(x) && x > 0 && x < n);
-      return { upto: s.upto, text: s.text, at: s.at || 0, pages };
+      const tailEnd = Number.isInteger(s.tailEnd) && s.tailEnd >= s.upto && s.tailEnd < n ? s.tailEnd : undefined;
+      return { upto: s.upto, tailEnd, text: s.text, at: s.at || 0, pages };
     }
     // where the kept part starts: the newest messages up to SNAPSHOT_KEEP of the room (at least 4), never starting at a tool result (it stays with its call)
     function snapshotCut(hist, room) {
@@ -6715,7 +7168,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       return n;
     }
     function shouldSnapshot() {
-      if (!ctxSnapshotOn || !serverCtx || lastPromptUsed < serverCtx * SNAPSHOT_AT || history.length < 8) return false;
+      if (!ctxSnapshotOn || selfCtxActive() || !serverCtx || lastPromptUsed < serverCtx * SNAPSHOT_AT || history.length < 8) return false;
       if (snapshotRetry && snapshotRetry.id === currentChatId && history.length < snapshotRetry.at) return false;
       const cut = snapshotCut(history, Math.max(6000, (serverCtx - 3800) * 3));
       return cut >= (ctxSnapshot ? ctxSnapshot.upto : 0) + 2;
@@ -6774,8 +7227,9 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
         }
         if (!isSnapshot(text)) { snapshotRetry = { id: currentChatId, at: history.length + 10 }; return null; }   // not a snapshot: keep folding as before
         if (text.length > SNAPSHOT_MAX_CHARS) text = text.slice(0, SNAPSHOT_MAX_CHARS) + '\n(cut at ' + SNAPSHOT_MAX_CHARS + ' characters)';
-        ctxSnapshot = { upto: cut, text, at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
-        lastPromptUsed = 0;   // measured again on the next request
+        ctxSnapshot = { upto: cut, tailEnd: history.length - 1, text, at: Date.now(), pages: [...(ctxSnapshot && ctxSnapshot.pages ? ctxSnapshot.pages : []), cut] };
+        ctxCollapses = ctxCollapses.filter(c => c.start >= cut);
+        resetPromptGauge();   // measured again on the next request
         return `Condensed messages 1-${cut} into a state snapshot (${text.length} characters, ${((performance.now() - t0) / 1000).toFixed(1)} s${second ? ', second try' : ''}).`;
       } catch (_) {
         if (!(signal && signal.aborted)) snapshotRetry = { id: currentChatId, at: history.length + 10 };
@@ -6787,7 +7241,8 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       const users = [];
       for (let i = 0; i < snap.upto; i++) if (hist[i].role === 'user') users.push(i);
       const say = i => messageText(hist[i]).trim().slice(0, 4000);
-      let head = `[State snapshot of messages m0-m${snap.upto - 1}, written by you when the conversation grew long; those messages are not shown any more - read one again with recall message=N]`;
+      let head = `[State snapshot of messages m0-m${snap.upto - 1}, written by you when the conversation grew long; those messages are not shown any more - read one again with recall message=N]` +
+        (selfCtxActive() ? `\n(Already condensed: do not pass m0-m${snap.upto - 1} to collapse; only collapse from m${snap.upto} onward.)` : '');
       if (users.length) head += `\n\n[The user's first message of this chat (m${users[0]}), word for word, for reference - the task may have moved on since: the current goal is in the snapshot's Goal]\n${say(users[0])}`;
       // the user's latest real request in the folded part ("continue" says nothing about the task), when no real request follows the cut
       if (!hist.slice(snap.upto).some(m => m.role === 'user' && messageText(m).trim().length > 40)) {
@@ -6798,17 +7253,38 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       return head + '\n\n[Snapshot]\n' + snap.text;
     }
 
+    // the messages a request sends (the bookkeeping fields _h / _e taken off)
     function buildContextMessages(hist, scale) {
+      return buildContextMessagesH(hist, scale).map(({ _h, _e, ...m }) => m);
+    }
+    // each message carries _h, the number of the message of `hist` it stands for (m<_h>), and _e when it stands for a range (the snapshot head, a collapse)
+    function buildContextMessagesH(hist, scale) {
       const size = m => Array.isArray(m.content) ? m.content.reduce((n, p) => n + (p.text ? p.text.length : 1800), 0) : String(m.content || '').length;
       const room = Math.max(6000, (serverCtx - 3800) * 3) * (scale || 1); // system prompt + tool schemas + reply headroom (a smaller share for the page break's own request)
       const clone = m => ({ ...m, content: Array.isArray(m.content) ? m.content.map(p => ({ ...p }))
         : (m.role === 'assistant' && typeof m.content === 'string' ? stripPlaceholderCalls(m.content).text : m.content) });
-      // with a state snapshot: one user message standing for m0..m(upto-1), then the messages after it (cloned[k] is hist[off + k] for k >= 1)
+      const lastH = m => m._e !== undefined ? m._e : m._h;
+      // with a state snapshot: one user message standing for m0..m(upto-1), then the messages after it
       const snap = snapshotsUsed() && hist === history ? validSnapshot(ctxSnapshot, hist.length) : null;
-      const off = snap ? snap.upto - 1 : 0;
-      const cloned = snap ? [{ role: 'user', content: snapshotHead(hist, snap) }, ...hist.slice(snap.upto).map(clone)] : hist.map(clone);
+      const cloned = snap ? [{ role: 'user', content: snapshotHead(hist, snap), _h: 0, _e: snap.upto - 1 }, ...hist.slice(snap.upto).map((m, k) => ({ ...clone(m), _h: snap.upto + k }))]
+        : hist.map((m, i) => ({ ...clone(m), _h: i }));
+      if (snap) {
+        for (let k = 1; k < cloned.length; k++) neutralizePreSnapshotSelfCtxTag(cloned[k], snap);
+      }
+      // the model's own collapses (STATUS 232): each span stands as one message with its summary (after the snapshot only; kept when the switch is turned off later)
+      const cols = hist === history ? validCollapses(ctxCollapses, hist.length).filter(c => c.start >= (snap ? snap.upto : 1)) : [];
+      for (const c of cols.reverse()) {
+        const a = cloned.findIndex(m => m._h === c.start), b = cloned.findIndex(m => m._h === c.end);
+        if (a < 1 || b < a) continue;
+        cloned.splice(a, b - a + 1, { role: 'user', content: `[m${c.start}-m${c.end}, collapsed by you: your summary of them stands here; recall message=N reads any of them in full]\n${c.summary}`, _h: c.start, _e: c.end });
+      }
       let total = cloned.reduce((n, m) => n + size(m), 0);
-      if (total <= room * 0.8) return cloned;
+      if (selfCtxActive() && hist === history && !scale) {
+        const hardRoom = Math.max(6000, Math.floor(selfCtxPromptBudget() * 3.4));
+        if (total <= hardRoom) return cloned;
+      } else if (total <= room * 0.8) {
+        return cloned;
+      }
 
       // Stage 1: Compact older tool outputs (except trailing tool outputs of the current turn)
       let lastNonTool = cloned.length - 1;
@@ -6835,8 +7311,8 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
         const raw = (num ? unwrapped.slice(num[0].length) : unwrapped).replace(/\s+/g, ' ').trim();
         const preview = raw.length > ctxPreviewChars ? raw.slice(0, ctxPreviewChars) + '…' : raw;
         m.content = num
-          ? `<tool_response>\n[earlier tool output #${num[1]} (${was} chars), shortened to save context; it began: ${preview} - call recall with id ${num[1]} to read it again (a line range, or a text to search for)]\n</tool_response>`
-          : `<tool_response>\n[earlier tool output (${was} chars), shortened to save context; it began: ${preview} - call recall with message ${i + off} to read it in full]\n</tool_response>`;
+          ? `<tool_response>\n[earlier tool output #${num[1]} (${was} chars${selfCtxOn ? ', m' + m._h : ''}), shortened to save context; it began: ${preview} - call recall with id ${num[1]} to read it again (a line range, or a text to search for)]\n</tool_response>`
+          : `<tool_response>\n[earlier tool output (${was} chars${selfCtxOn ? ', m' + m._h : ''}), shortened to save context; it began: ${preview} - call recall with message ${m._h} to read it in full]\n</tool_response>`;
         total -= was - m.content.length;
         shortenedTools++;
       }
@@ -6844,16 +7320,17 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       // Stage 2: Fold oldest user/assistant/tool turn groups into a bounded rolling summary
       const bullets = [];
       let foldedTurns = 0;
-      let base = off;   // the number of `hist` of the first message still in `cloned` (the fold takes messages off the front); with a snapshot cloned[0] is its head
+      // a collapse's summary (a user message with _e) is not a turn of the user's: it never starts a turn and is never folded (STATUS 232)
+      const realUser = m => m.role === 'user' && m._e === undefined;
       while (!snap && cloned.length > 2 && total > room * 0.72) {
         let nextUser = 1;
-        while (nextUser < cloned.length && cloned[nextUser].role !== 'user') nextUser++;
-        const remainingUsers = cloned.slice(nextUser).filter(m => m.role === 'user').length;
+        while (nextUser < cloned.length && !realUser(cloned[nextUser])) nextUser++;
+        const remainingUsers = cloned.slice(nextUser).filter(realUser).length;
         if (remainingUsers === 0) break;
+        if (cloned.slice(0, nextUser).some(m => m._e !== undefined)) break;
 
         const group = cloned.splice(0, nextUser);
-        const firstMsg = base;
-        base += group.length;
+        const firstMsg = group[0]._h, lastMsg = lastH(group[group.length - 1]);
         let uTxt = '', aTxt = '';
         const tNames = [];
         for (const gm of group) {
@@ -6869,7 +7346,7 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
         }
         foldedTurns++;
         const toolNote = tNames.length ? ` (tools: ${tNames.join(', ')})` : '';
-        bullets.push(`- Turn ${foldedTurns} (messages m${firstMsg}-m${base - 1}): User: "${uTxt}" -> Assistant${toolNote}: "${aTxt}"`);
+        bullets.push(`- Turn ${foldedTurns} (messages m${firstMsg}-m${lastMsg}): User: "${uTxt}" -> Assistant${toolNote}: "${aTxt}"`);
         if (bullets.length > 12) bullets.shift();
       }
 
@@ -6881,7 +7358,10 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       if (cloned.length > 12 && total > room * 0.7 && cloned[0].role === 'user') {
         const KEEP_TAIL = 8;                       // messages at the end that are never folded
         let at = 1;                                // the first message that is still whole (an assistant message: a step starts there)
-        while (at < cloned.length - KEEP_TAIL && cloned[at].role === 'assistant' && total > room * 0.55) {
+        const keptCols = [];                       // collapses met on the way stay whole, right after the task (STATUS 232)
+        while (at < cloned.length - KEEP_TAIL && total > room * 0.55) {
+          if (cloned[at]._e !== undefined) { keptCols.push(cloned[at]); at++; continue; }
+          if (cloned[at].role !== 'assistant') break;
           let end = at + 1;
           while (end < cloned.length && cloned[end].role === 'tool') end++;
           if (end > cloned.length - KEEP_TAIL) break;
@@ -6896,14 +7376,13 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
           }).join(', ') || 'a reply';
           const ids = grp.slice(1).map(t => /output #(\d+)/.exec(messageText(t))).filter(Boolean).map(x => '#' + x[1]);
           const note = stripToolCalls(messageText(grp[0])).replace(/\s+/g, ' ').trim().slice(0, 80);
-          stepLines.push(`- m${base + at}-m${base + end - 1}: ${desc}${ids.length ? ' -> output ' + ids.join(',') : ''}${note ? ' | ' + note : ''}`.slice(0, 260));
+          stepLines.push(`- m${cloned[at]._h}-m${lastH(cloned[end - 1])}: ${desc}${ids.length ? ' -> output ' + ids.join(',') : ''}${note ? ' | ' + note : ''}`.slice(0, 260));
           for (const gm of grp) total -= size(gm);
           at = end;
         }
         if (at > 1) {
-          cloned.splice(1, at - 1);
+          cloned.splice(1, at - 1, ...keptCols);
           foldedSteps = stepLines.length;
-          base += at - 1;
           // a lot of steps: the oldest lines merge into one (what was done, by tool), the newest 40 stay
           if (stepLines.length > 40) {
             const old = stepLines.splice(0, stepLines.length - 40);

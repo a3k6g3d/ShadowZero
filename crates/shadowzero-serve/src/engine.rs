@@ -284,7 +284,7 @@ pub struct Config {
 
 /// How many of the model's last layers the second card can hold with every expert resident, as a split point: its VRAM less ~3 GiB (the head, the buffers, the
 /// driver's share) and the KV window of its attention layers, over ~1.04 GiB a layer (experts and the layer's dense weights).
-fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q8: bool) -> usize {
+pub fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q8: bool) -> usize {
     let c = &model.cfg;
     let gib = (1u64 << 30) as f64;
     let vram = vram as f64 - extra_gib * gib;
@@ -309,7 +309,7 @@ fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q8: b
 
 /// How many of the model's first layers (`0..split`) a resident first-stage card (e.g. the 16 GiB RTX 5060 Ti when the faster RTX 5070 runs the tail + head + DFlash)
 /// can hold with every expert resident plus ~2.1 GiB (scaled for additional `--slots`) reserved for dense scratch, KV window, and 2,048-row prompt batch buffers.
-fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_q8: bool, slots: usize) -> usize {
+pub fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_q8: bool, slots: usize) -> usize {
     let c = &model.cfg;
     let gib = (1u64 << 30) as f64;
     let n_slots = slots.max(1) as f64;
@@ -1393,10 +1393,10 @@ impl DraftPolicy {
         }
         let mut num = 0.0;
         let mut den = 0.0;
-        for u in 1..=DP_MAX_T {
+        for (u, &shape_u) in DP_SHAPE.iter().enumerate().skip(1) {
             if self.cost_n[u] > 0.0 {
                 let w = self.cost_n[u].min(20.0);
-                num += w * self.cost[u] * DP_SHAPE[t] / DP_SHAPE[u];
+                num += w * self.cost[u] * DP_SHAPE[t] / shape_u;
                 den += w;
             }
         }
@@ -1588,6 +1588,256 @@ impl DraftPolicy {
     }
 }
 
+const SURV_POS: usize = 7;
+const SURV_BINS: usize = 12;
+const SURV_EDGES: [f32; SURV_BINS - 1] = [0.15, 0.30, 0.45, 0.60, 0.72, 0.80, 0.86, 0.91, 0.95, 0.975, 0.99];
+const SURV_PRIOR_N: f64 = 8.0;
+const SURV_DECAY: f64 = 0.995;
+const SURV_COST_ALPHA: f64 = 0.10;
+const SURV_STALE_ROUNDS: u64 = 250;
+// Calibrated relative check cost curve on PCIe-streamed MoE (anchored around STATUS 214/222: ~32 ms base + ~2-3 ms/extra draft).
+const SURV_SHAPE: [f64; DP_MAX_T + 1] = [0.0, 0.85, 1.00, 1.08, 1.16, 1.24, 1.32, 1.40, 1.48];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SurvivalMode {
+    Off,
+    Cost,
+    Threshold(f64),
+}
+
+impl SurvivalMode {
+    fn parse(val: Option<&str>) -> Self {
+        let Some(v) = val else {
+            return Self::Cost;
+        };
+        let t = v.trim();
+        if t.is_empty()
+            || t == "0"
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("false")
+        {
+            Self::Off
+        } else if t == "1"
+            || t.eq_ignore_ascii_case("cost")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("true")
+        {
+            Self::Cost
+        } else if let Ok(tau) = t.parse::<f64>() {
+            if tau > 0.0 && tau < 1.0 {
+                Self::Threshold(tau)
+            } else {
+                Self::Off
+            }
+        } else {
+            Self::Off
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("SHADOWZERO_DF_SURVIVAL").ok().as_deref())
+    }
+}
+
+/// DSpine-inspired per-(position, probability-bin) conditional acceptance calibrator (`arXiv:2609.36173` / `sps.py` adapted for single-slot DFlash 2).
+/// Maintains empirical acceptance priors per draft slot and quantized selector probability bin, computes monotonic cumulative survival probabilities,
+/// and chooses the dynamic chain length `k` via cost-adjusted expected throughput (`SurvivalMode::Cost`) or a cumulative survival cutoff (`Threshold(tau)`).
+#[derive(Clone)]
+struct SurvivalCalibrator {
+    ok: [[f64; SURV_BINS]; SURV_POS],
+    cnt: [[f64; SURV_BINS]; SURV_POS],
+    cost: [f64; DP_MAX_T + 1],
+    cost_n: [f64; DP_MAX_T + 1],
+    cost_last: [u64; DP_MAX_T + 1],
+    rounds: u64,
+    k_hist: [u64; DP_MAX_T],
+}
+
+static SURV_CAL_GREEDY: std::sync::OnceLock<std::sync::Mutex<SurvivalCalibrator>> = std::sync::OnceLock::new();
+static SURV_CAL_SAMPLED: std::sync::OnceLock<std::sync::Mutex<SurvivalCalibrator>> = std::sync::OnceLock::new();
+
+impl SurvivalCalibrator {
+    fn new() -> Self {
+        Self {
+            ok: [[0.0; SURV_BINS]; SURV_POS],
+            cnt: [[0.0; SURV_BINS]; SURV_POS],
+            cost: [0.0; DP_MAX_T + 1],
+            cost_n: [0.0; DP_MAX_T + 1],
+            cost_last: [0; DP_MAX_T + 1],
+            rounds: 0,
+            k_hist: [0; DP_MAX_T],
+        }
+    }
+
+    fn slot(sampled: bool) -> &'static std::sync::Mutex<Self> {
+        let cell = if sampled { &SURV_CAL_SAMPLED } else { &SURV_CAL_GREEDY };
+        cell.get_or_init(|| std::sync::Mutex::new(Self::new()))
+    }
+
+    fn load_global(sampled: bool) -> Self {
+        Self::slot(sampled).lock().map(|g| g.clone()).unwrap_or_else(|_| Self::new())
+    }
+
+    fn save_global(self, sampled: bool) {
+        if let Ok(mut g) = Self::slot(sampled).lock() {
+            *g = self;
+        }
+    }
+
+    #[inline]
+    fn bin(p: f32) -> usize {
+        SURV_EDGES.iter().position(|&e| p < e).unwrap_or(SURV_BINS - 1)
+    }
+
+    #[inline]
+    fn cond_prob(&self, pos: usize, p_raw: f32) -> f64 {
+        let pos = pos.min(SURV_POS - 1);
+        let b = Self::bin(p_raw);
+        let prior = (p_raw as f64).clamp(0.05, 0.99);
+        ((self.ok[pos][b] + SURV_PRIOR_N * prior) / (self.cnt[pos][b] + SURV_PRIOR_N)).clamp(0.01, 0.999)
+    }
+
+    fn freshness(&self, t: usize) -> f64 {
+        let t = t.clamp(1, DP_MAX_T);
+        if self.cost_n[t] < 2.0 {
+            return 0.0;
+        }
+        let age = self.rounds.saturating_sub(self.cost_last[t]);
+        if age <= SURV_STALE_ROUNDS {
+            1.0
+        } else {
+            0.5_f64.powf((age - SURV_STALE_ROUNDS) as f64 / SURV_STALE_ROUNDS as f64)
+        }
+    }
+
+    fn anchor_cost_ms(&self, t: usize) -> f64 {
+        let t = t.clamp(1, DP_MAX_T);
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (u, &shape_u) in SURV_SHAPE.iter().enumerate().skip(1) {
+            if self.cost_n[u] > 0.0 {
+                let w = self.cost_n[u].min(20.0) * self.freshness(u);
+                if w > 0.0 {
+                    num += w * self.cost[u] * SURV_SHAPE[t] / shape_u;
+                    den += w;
+                }
+            }
+        }
+        if den > 0.0 {
+            return num / den;
+        }
+        for (u, &shape_u) in SURV_SHAPE.iter().enumerate().skip(1) {
+            if self.cost_n[u] > 0.0 {
+                let w = self.cost_n[u].min(20.0);
+                num += w * self.cost[u] * SURV_SHAPE[t] / shape_u;
+                den += w;
+            }
+        }
+        if den > 0.0 { num / den } else { SURV_SHAPE[t] }
+    }
+
+    /// Pool-Adjacent-Violators (PAVA) isotonic projection enforcing non-decreasing `cost[1] <= ... <= cost[DP_MAX_T]`.
+    fn monotone_costs(&self) -> [f64; DP_MAX_T + 1] {
+        let mut blocks: Vec<(f64, f64, usize)> = Vec::with_capacity(DP_MAX_T);
+        for t in 1..=DP_MAX_T {
+            let f = self.freshness(t);
+            let a = self.anchor_cost_ms(t);
+            let v = if f > 0.0 { f * self.cost[t] + (1.0 - f) * a } else { a };
+            let w = (self.cost_n[t].min(30.0) * f).max(1.0);
+            blocks.push((v * w, w, 1));
+            while blocks.len() >= 2 {
+                let n = blocks.len();
+                let (wv1, w1, l1) = blocks[n - 2];
+                let (wv2, w2, l2) = blocks[n - 1];
+                if wv1 * w2 <= wv2 * w1 {
+                    break;
+                }
+                blocks.pop();
+                blocks[n - 2] = (wv1 + wv2, w1 + w2, l1 + l2);
+            }
+        }
+        let mut out = [0.0f64; DP_MAX_T + 1];
+        let mut t = 1usize;
+        for (wv, w, len) in blocks {
+            let val = wv / w;
+            for _ in 0..len {
+                out[t] = val;
+                t += 1;
+            }
+        }
+        out
+    }
+
+    fn pick_len(&self, mode: SurvivalMode, probs: &[f32]) -> (usize, f64) {
+        if probs.is_empty() {
+            return (0, 1.0);
+        }
+        let m = probs.len().min(SURV_POS);
+        let mut surv = [0.0f64; SURV_POS];
+        let mut prev = 1.0f64;
+        for i in 0..m {
+            let s = (prev * self.cond_prob(i, probs[i])).min(prev);
+            surv[i] = s;
+            prev = s;
+        }
+        match mode {
+            SurvivalMode::Cost => {
+                let costs = self.monotone_costs();
+                let mut e = 1.0;
+                let mut best_k = 1usize;
+                let mut best_r = f64::NEG_INFINITY;
+                for k in 1..=m {
+                    e += surv[k - 1];
+                    let r = e / costs[(1 + k).min(DP_MAX_T)];
+                    if r > best_r {
+                        best_r = r;
+                        best_k = k;
+                    }
+                }
+                (best_k, surv[best_k - 1])
+            }
+            SurvivalMode::Threshold(tau) => {
+                let mut k = 1usize;
+                while k < m && surv[k] >= tau {
+                    k += 1;
+                }
+                (k, surv[k - 1])
+            }
+            SurvivalMode::Off => (m, surv[m - 1]),
+        }
+    }
+
+    fn observe(&mut self, probs: &[f32], accepted: usize, t_neural: usize, round_ms: f64, record_cost: bool) {
+        self.rounds += 1;
+        if !probs.is_empty() {
+            self.k_hist[probs.len().min(DP_MAX_T - 1)] += 1;
+        }
+        for (i, &p) in probs.iter().enumerate().take(SURV_POS) {
+            let b = Self::bin(p);
+            self.ok[i][b] *= SURV_DECAY;
+            self.cnt[i][b] = self.cnt[i][b] * SURV_DECAY + 1.0;
+            if i < accepted {
+                self.ok[i][b] += 1.0;
+            } else {
+                break;
+            }
+        }
+        if record_cost && round_ms > 0.0 {
+            let t = t_neural.clamp(1, DP_MAX_T);
+            if self.cost_n[t] >= 2.0 {
+                let sample = round_ms.clamp(self.cost[t] * 0.5, self.cost[t] * 1.8);
+                self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * sample;
+            } else if self.cost_n[t] > 0.0 {
+                self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * round_ms;
+            } else {
+                self.cost[t] = round_ms;
+            }
+            self.cost_n[t] += 1.0;
+            self.cost_last[t] = self.rounds;
+        }
+    }
+}
+
 fn argmax(v: &[f32]) -> u32 {
     v.iter()
         .enumerate()
@@ -1753,6 +2003,16 @@ fn summarize_turn_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_collapsed_summary(m: &Message) -> bool {
+    m.role == shadowzero_model::chat::Role::User
+        && m.content.starts_with("[m")
+        && m.content.contains(", collapsed by you:")
+}
+
+type FitEncodeFn<'a> = &'a mut dyn FnMut(&[Message], &[Vec<u8>]) -> Result<usize, String>;
+type FitContextOut = (Vec<Message>, Vec<Vec<u8>>, usize);
+type NeuralDist = (Vec<[u32; shadowzero_cuda::dflash::TOP_K]>, Vec<[f32; shadowzero_cuda::dflash::TOP_K]>);
+
 /// Compacts `messages` and `images` in-place (on a local clone) when the prompt + reply budget would exceed `cap` (`n_ctx`),
 /// using zero extra RAM or VRAM:
 /// 1. Preserves leading `Role::System` messages 100% untouched so `prefix.snap` (system + tool definitions) always hits.
@@ -1766,8 +2026,8 @@ fn fit_context(
     images: &[Vec<u8>],
     cap: usize,
     req_max_tokens: usize,
-    encode_len: &mut dyn FnMut(&[Message], &[Vec<u8>]) -> Result<usize, String>,
-) -> Result<(Vec<Message>, Vec<Vec<u8>>, usize), String> {
+    encode_len: FitEncodeFn<'_>,
+) -> Result<FitContextOut, String> {
     let min_reply = if req_max_tokens > 0 {
         req_max_tokens.min(cap / 2).max(64)
     } else {
@@ -1839,19 +2099,23 @@ fn fit_context(
         .iter()
         .position(|m| m.role != shadowzero_model::chat::Role::System)
         .unwrap_or(msgs.len());
+    let is_real_user = |m: &Message| m.role == shadowzero_model::chat::Role::User && !is_collapsed_summary(m);
     let mut summary_bullets: Vec<String> = Vec::new();
     while msgs.len().saturating_sub(sys_end) > 2 && encode_len(&msgs, &imgs)? > target_prompt {
         // Find the next User turn after `sys_end` (skipping index `sys_end` itself so we pop one full turn group)
         let mut group_end = sys_end + 1;
-        while group_end < msgs.len() && msgs[group_end].role != shadowzero_model::chat::Role::User {
+        while group_end < msgs.len() && !is_real_user(&msgs[group_end]) {
             group_end += 1;
         }
         // Always keep at least the final user query (and any subsequent assistant/tool messages in the active turn)
         let remaining_users = msgs[group_end..]
             .iter()
-            .filter(|m| m.role == shadowzero_model::chat::Role::User)
+            .filter(|m| is_real_user(m))
             .count();
         if remaining_users == 0 {
+            break;
+        }
+        if msgs[sys_end..group_end].iter().any(is_collapsed_summary) {
             break;
         }
 
@@ -1951,14 +2215,21 @@ fn fit_context(
     // Stage 2c: still over, one long agent run, and a client that did not fold it (the chat page does, with message numbers): the oldest STEPS - an assistant message and its
     // tool results - become one line each at the start of the task message, the last 8 messages stay whole (STATUS 79: 85 steps left the reply 560 tokens)
     if encode_len(&msgs, &imgs)? > target_prompt {
-        let first_user = msgs
-            .iter()
-            .position(|m| m.role == shadowzero_model::chat::Role::User);
+        let first_user = msgs.iter().position(is_real_user);
         if let Some(u) = first_user.filter(|u| msgs.len() > u + 12) {
             let mut lines: Vec<String> = Vec::new();
+            let mut kept_cols: Vec<Message> = Vec::new();
             let mut at = u + 1;
             loop {
-                if msgs[at].role != shadowzero_model::chat::Role::Assistant || at + 8 >= msgs.len() {
+                if at + 8 >= msgs.len() {
+                    break;
+                }
+                if is_collapsed_summary(&msgs[at]) {
+                    kept_cols.push(msgs[at].clone());
+                    at += 1;
+                    continue;
+                }
+                if msgs[at].role != shadowzero_model::chat::Role::Assistant {
                     break;
                 }
                 let mut end = at + 1;
@@ -1971,16 +2242,16 @@ fn fit_context(
                 lines.push(step_line(&msgs[at..end]));
                 at = end;
                 // measure every 8 steps: folding is cheap, encoding the prompt is not
-                if lines.len() % 8 == 0 {
+                if lines.len().is_multiple_of(8) {
                     let mut probe = msgs.clone();
-                    probe.drain(u + 1..at);
+                    probe.splice(u + 1..at, kept_cols.iter().cloned());
                     if encode_len(&probe, &imgs)? <= target_prompt {
                         break;
                     }
                 }
             }
             if !lines.is_empty() {
-                msgs.drain(u + 1..at);
+                msgs.splice(u + 1..at, kept_cols);
                 if lines.len() > 40 {
                     let old = lines.len() - 40;
                     lines.drain(..old);
@@ -2363,9 +2634,7 @@ fn answer<'c>(
     // drafts from the MTP layer when it is loaded (`--mtp DIR`, 3 a pass unless --spec says), else prompt lookup
     let has_mtp = sess.has_mtp();
     let has_df = sess.has_drafter();
-    let spec = if has_df && spec == 0 {
-        3
-    } else if has_mtp && spec == 0 {
+    let spec = if (has_df || has_mtp) && spec == 0 {
         3
     } else {
         spec
@@ -2405,6 +2674,21 @@ fn answer<'c>(
         sd
     });
     let mut draft_policy = DraftPolicy::new(shadowzero_cuda::session::MAX_VERIFY, spec.max(1), 0.03);
+    let surv_mode = SurvivalMode::from_env();
+    let surv_sampled = sampler.is_some();
+    let spec_sample_on = !std::env::var("SHADOWZERO_SPEC_SAMPLE").is_ok_and(|v| v == "0");
+    let surv_cap: usize = std::env::var("SHADOWZERO_DF_SURVIVAL_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5)
+        .clamp(1, shadowzero_cuda::dflash::BLOCK - 1);
+    let mut surv_cal = if has_df && surv_mode != SurvivalMode::Off {
+        SurvivalCalibrator::load_global(surv_sampled)
+    } else {
+        SurvivalCalibrator::new()
+    };
+    let surv_hist0 = surv_cal.k_hist;
+    let mut forced_next: Option<u32> = None;
     // per draft position: (tried, right)
     let mut spec_pos = [(0usize, 0usize); 8];
     // `--dflash-min-p`: the DFlash chain stops after a draft the selector gives less than this
@@ -2459,6 +2743,7 @@ fn answer<'c>(
         }
         if em.reasoning && !forced && (n >= think_budget || looping) {
             forced = true;
+            forced_next = None;
             if looping {
                 eprintln!("shadowzero serve: the reply started repeating itself after {n} tokens of thinking: the think block is closed");
             }
@@ -2486,11 +2771,16 @@ fn answer<'c>(
             last_top = None;
             continue;
         }
-        let next = match (last_top.take(), sampler.as_mut()) {
-            (Some(top), Some(sm)) => sm.sample_top(&top, n),
-            (Some(top), None) => top[0].1,
-            (None, Some(sm)) => sm.sample(last_logits, n, &gen),
-            (None, None) => argmax(last_logits),
+        let next = if let Some(tok_id) = forced_next.take() {
+            last_top = None;
+            tok_id
+        } else {
+            match (last_top.take(), sampler.as_mut()) {
+                (Some(top), Some(sm)) => sm.sample_top(&top, n),
+                (Some(top), None) => top[0].1,
+                (None, Some(sm)) => sm.sample(last_logits, n, &gen),
+                (None, None) => argmax(last_logits),
+            }
         };
         if tok.is_eog(next) || stops.contains(&next) {
             // the end-of-turn token inside the think block (no `</think>` first) is not an answer: the page shows "ended its turn without writing
@@ -2579,12 +2869,64 @@ fn answer<'c>(
             } else {
                 false
             };
-            let (draft, round_kind) = if use_lookup {
+            let (draft, round_kind, neural_probs, neural_dist) = if use_lookup {
                 spec_n.3 += 1;
                 let t = 1 + repeat.len();
-                (repeat, RoundKind::Lookup { t, match_len })
+                (repeat, RoundKind::Lookup { t, match_len }, None, None)
             } else if has_df {
-                let mut d = sess.dflash_draft(next, k_neural, df_min_p);
+                let mut d_probs: Option<Vec<f32>> = None;
+                let mut d_dist: Option<NeuralDist> = None;
+                let mut end_surv: Option<f64> = None;
+                let draft_cap = if surv_mode != SurvivalMode::Off { surv_cap.min(rem) } else { k_neural };
+                let mut d = if let (Some(sm), true) = (sampler.as_ref(), spec_sample_on) {
+                    let mut sd = sess.dflash_draft_sampled(
+                        next,
+                        draft_cap,
+                        shadowzero_cuda::dflash::DraftSampleOpts {
+                            temp: sm.temperature,
+                            top_k: sm.top_k,
+                            top_p: sm.top_p,
+                            min_p: sm.min_p,
+                            seed: sm.seed,
+                            gen_pos: n,
+                        },
+                    );
+                    if !sd.tokens.is_empty() {
+                        let k_pick = if surv_mode != SurvivalMode::Off {
+                            let (kp, s_end) = surv_cal.pick_len(surv_mode, &sd.max_probs);
+                            end_surv = Some(s_end);
+                            kp
+                        } else {
+                            let mut kp = 0usize;
+                            for &p in &sd.max_probs {
+                                kp += 1;
+                                if p < df_min_p {
+                                    break;
+                                }
+                            }
+                            kp.max(1)
+                        };
+                        sd.tokens.truncate(k_pick);
+                        sd.max_probs.truncate(k_pick);
+                        sd.cands.truncate(k_pick);
+                        sd.q.truncate(k_pick);
+                        d_probs = Some(sd.max_probs);
+                        d_dist = Some((sd.cands, sd.q));
+                    }
+                    sd.tokens
+                } else if surv_mode != SurvivalMode::Off {
+                    let (mut dt, mut dp) = sess.dflash_draft_scored(next, draft_cap);
+                    if !dt.is_empty() {
+                        let (k_pick, s_end) = surv_cal.pick_len(surv_mode, &dp);
+                        dt.truncate(k_pick);
+                        dp.truncate(k_pick);
+                        end_surv = Some(s_end);
+                        d_probs = Some(dp);
+                    }
+                    dt
+                } else {
+                    sess.dflash_draft(next, k_neural, df_min_p)
+                };
                 if d.is_empty() && has_mtp {
                     d = sess.mtp_draft(next, k_neural, spec_min_p);
                 }
@@ -2598,10 +2940,9 @@ fn answer<'c>(
                         if let Some(sd) = suffix_drafter.as_mut() {
                             let (chained, c_match) = sd.propose_after(&d, max_chain);
                             if !chained.is_empty() {
-                                let p_mtp = draft_policy
-                                    .accept_ema
-                                    .clamp(0.35, 0.95)
-                                    .powi(d.len() as i32);
+                                let p_mtp = end_surv
+                                    .unwrap_or_else(|| draft_policy.accept_ema.clamp(0.35, 0.95).powi(d.len() as i32))
+                                    .clamp(0.05, 0.99);
                                 let k_add = draft_policy.chain(t_mtp, p_mtp, chained.len(), c_match);
                                 if k_add > 0 {
                                     d.extend_from_slice(&chained[..k_add]);
@@ -2615,7 +2956,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk)
+                (d, rk, d_probs, d_dist)
             } else if has_mtp {
                 let mut d = sess.mtp_draft(next, k_neural, spec_min_p);
                 let t_mtp = 1 + d.len();
@@ -2645,7 +2986,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk)
+                (d, rk, None, None)
             } else if let Some(sd) = suffix_drafter.as_ref() {
                 let (d, m_len) = sd.propose_with_min(k_lookup_max, 3);
                 let mut d = d;
@@ -2653,11 +2994,11 @@ fn answer<'c>(
                     d = lookup(&hist, k_neural);
                 }
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: m_len.max(2) })
+                (d, RoundKind::Lookup { t, match_len: m_len.max(2) }, None, None)
             } else {
                 let d = lookup(&hist, k_neural);
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: 3 })
+                (d, RoundKind::Lookup { t, match_len: 3 }, None, None)
             };
             let draft_s = t_d.elapsed().as_secs_f64();
             spec_t[0] += draft_s;
@@ -2693,15 +3034,45 @@ fn answer<'c>(
             let mut cancelled = false;
             for (i, &d) in draft.iter().enumerate() {
                 spec_pos[i.min(7)].0 += 1;
-                // a stop token is left for the top of the loop to see, as without speculation
-                let want = match (outs_top.get(i), sampler.as_mut()) {
-                    (Some(top), Some(sm)) => sm.sample_top(top, n),
-                    (Some(top), None) => top[0].1,
-                    (None, Some(sm)) => sm.sample(&outs[i], n, &gen),
-                    (None, None) => argmax(&outs[i]),
-                };
-                if want != d || tok.is_eog(d) || stops.contains(&d) {
-                    break;
+                let stop_d = tok.is_eog(d) || stops.contains(&d);
+                if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
+                    if i < dc.len() {
+                        let verified = match outs_top.get(i) {
+                            Some(top) => sm.verify_draft_top(top, d, &dc[i], &dq[i], n),
+                            None => sm.verify_draft_full(&outs[i], &gen, d, &dc[i], &dq[i], n),
+                        };
+                        match verified {
+                            Ok(()) => {
+                                if stop_d {
+                                    forced_next = Some(d);
+                                    break;
+                                }
+                            }
+                            Err(repl) => {
+                                forced_next = Some(repl);
+                                break;
+                            }
+                        }
+                    } else {
+                        let want = match outs_top.get(i) {
+                            Some(top) => sm.sample_top(top, n),
+                            None => sm.sample(&outs[i], n, &gen),
+                        };
+                        if want != d || stop_d {
+                            break;
+                        }
+                    }
+                } else {
+                    // a stop token is left for the top of the loop to see, as without speculation
+                    let want = match (outs_top.get(i), sampler.as_mut()) {
+                        (Some(top), Some(sm)) => sm.sample_top(top, n),
+                        (Some(top), None) => top[0].1,
+                        (None, Some(sm)) => sm.sample(&outs[i], n, &gen),
+                        (None, None) => argmax(&outs[i]),
+                    };
+                    if want != d || stop_d {
+                        break;
+                    }
                 }
                 n += 1;
                 if sampler.is_some() {
@@ -2735,6 +3106,9 @@ fn answer<'c>(
             if policy_on {
                 let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
                 let accepted = keep - 1;
+                if let Some(ref np) = neural_probs {
+                    surv_cal.observe(np, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
+                }
                 match round_kind {
                     RoundKind::Lookup { t, match_len } => {
                         draft_policy.observe(true, t, accepted, match_len, round_ms);
@@ -2750,6 +3124,10 @@ fn answer<'c>(
                         draft_policy.observe_chain(t_mtp, k_chain, accepted, match_len, round_ms);
                     }
                 }
+            } else if let Some(ref np) = neural_probs {
+                let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
+                let accepted = keep - 1;
+                surv_cal.observe(np, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
             }
             if outs_top.is_empty() {
                 *last_logits = outs.swap_remove(keep - 1);
@@ -2789,6 +3167,16 @@ fn answer<'c>(
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+    }
+    if has_df && surv_mode != SurvivalMode::Off {
+        let req_hist: Vec<u64> = surv_cal.k_hist.iter().zip(surv_hist0.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
+        let mono = surv_cal.monotone_costs();
+        let costs: Vec<String> = (1..=1 + surv_cap).map(|t| format!("t{t}:{:.1}", mono[t])).collect();
+        eprintln!(
+            "shadowzero serve: survival: mode={:?} cap={} req_k_hist={:?} total_k_hist={:?} cost_ms=[{}]",
+            surv_mode, surv_cap, req_hist, surv_cal.k_hist, costs.join(" ")
+        );
+        surv_cal.save_global(surv_sampled);
     }
     Ok(Stats {
         prompt_tokens: ids.len(),
@@ -3283,5 +3671,129 @@ OUTPUT{k} {}
             dp.observe(false, 4, 0, 0, 12.0);
         }
         assert_eq!(dp.neural_k(100), 2);
+    }
+
+    #[test]
+    fn survival_calibrator_adapts_by_pos_and_cost_and_cuts_before_threshold() {
+        let mut cal = SurvivalCalibrator::new();
+        let low_probs = [0.55f32; 5];
+        let high_probs = [0.97f32, 0.96, 0.95, 0.94, 0.92];
+
+        // Seed realistic PCIe verify timings so Cost mode weighs marginal gain vs marginal verify ms
+        for _ in 0..6 {
+            cal.observe(&high_probs[..3], 3, 4, 34.0, true);
+        }
+        // Repeatedly reject position 1 in the 0.50..0.60 bin without updating unreached positions 2..4
+        for _ in 0..16 {
+            cal.observe(&low_probs, 1, 6, 39.0, true);
+        }
+        assert!(cal.cond_prob(1, 0.55) < 0.25, "repeatedly rejected bin should drop well below raw 0.55");
+        assert!(
+            (cal.cond_prob(3, 0.55) - 0.55).abs() < 1e-6,
+            "unreached positions past accepted=1 must keep prior 0.55"
+        );
+
+        let (k_low, _) = cal.pick_len(SurvivalMode::Cost, &low_probs);
+        let (k_high, _) = cal.pick_len(SurvivalMode::Cost, &high_probs);
+        assert!(k_low < k_high && k_low <= 2, "low confidence should pick short k ({k_low}), high confidence should extend ({k_high})");
+        assert_eq!(k_high, 5, "high confidence chain should extend to cap k=5");
+
+        // Threshold(0.35): s[0]=0.95, s[1]=0.855, s[2]=0.855*0.40=0.342 < 0.35 -> cuts before pos 2
+        let fresh = SurvivalCalibrator::new();
+        let (k_thr, s_end) = fresh.pick_len(SurvivalMode::Threshold(0.35), &[0.95, 0.90, 0.40, 0.90]);
+        assert_eq!(k_thr, 2, "cumulative threshold must stop before pos 2 drops survival below 0.35");
+        assert!(s_end >= 0.35);
+
+        assert_eq!(SurvivalMode::parse(None), SurvivalMode::Cost);
+        assert_eq!(SurvivalMode::parse(Some("0")), SurvivalMode::Off);
+        assert_eq!(SurvivalMode::parse(Some("off")), SurvivalMode::Off);
+        assert_eq!(SurvivalMode::parse(Some("0.35")), SurvivalMode::Threshold(0.35));
+
+        // Logit-spaced bins separate high-tail probabilities 0.92 and 0.995
+        assert_ne!(SurvivalCalibrator::bin(0.92), SurvivalCalibrator::bin(0.995));
+
+        // Weighted PAVA repairs inverted cost observations (t3 > t4 and t5 > t6) monotonically
+        let mut noisy = SurvivalCalibrator::new();
+        for &(t, ms) in &[(1usize, 26.0f64), (2, 28.0), (3, 38.2), (4, 35.0), (5, 49.7), (6, 47.5), (7, 55.0), (8, 58.0)] {
+            noisy.cost[t] = ms;
+            noisy.cost_n[t] = 10.0;
+        }
+        let mono = noisy.monotone_costs();
+        for w in mono[1..].windows(2) {
+            assert!(w[0] <= w[1] + 1e-9, "monotone_costs must be non-decreasing: {mono:?}");
+        }
+        assert!((mono[3] - mono[4]).abs() < 1e-6 && (mono[3] - 36.6).abs() < 1e-6);
+        assert!((mono[5] - mono[6]).abs() < 1e-6 && (mono[5] - 48.6).abs() < 1e-6);
+
+        // Greedy and sampled static calibrator slots stay isolated
+        let mut g = SurvivalCalibrator::load_global(false);
+        g.cost[1] = 12.34;
+        g.cost_n[1] = 5.0;
+        g.save_global(false);
+        assert!(SurvivalCalibrator::load_global(true).cost_n[1] == 0.0);
+        SurvivalCalibrator::new().save_global(false);
+
+        // Outlier clamp: a 400 ms spike on a settled 34 ms bucket cannot jump past 38 ms
+        let mut clamped = SurvivalCalibrator::new();
+        for _ in 0..4 {
+            clamped.observe(&high_probs[..3], 3, 4, 34.0, true);
+        }
+        clamped.observe(&high_probs[..3], 3, 4, 400.0, true);
+        assert!(clamped.cost[4] < 38.0, "outlier spike should be clamped, got {}", clamped.cost[4]);
+
+        // Stale aging: old 70 ms entries aged 2,000 rounds do not pin live t6=46 ms / t2=32 ms at 67 ms
+        let mut stale = SurvivalCalibrator::new();
+        stale.rounds = 2010;
+        for t in 3..=5 {
+            stale.cost[t] = 70.0;
+            stale.cost_n[t] = 30.0;
+            stale.cost_last[t] = 10;
+        }
+        stale.cost[2] = 32.0; stale.cost_n[2] = 30.0; stale.cost_last[2] = 2005;
+        stale.cost[6] = 46.0; stale.cost_n[6] = 30.0; stale.cost_last[6] = 2005;
+        let aged = stale.monotone_costs();
+        assert!(aged[6] < 50.0, "stale t3..t5 must not drag fresh t6 upward: {aged:?}");
+        assert!(aged[4] < 45.0, "stale t4 should decay toward fresh anchor: {aged:?}");
+    }
+
+    #[test]
+    fn fit_context_preserves_collapsed_summary_and_task() {
+        let opts = Options::default();
+        let summary_text = "[m1-m4, collapsed by you: your summary of them stands here; recall message=N reads any of them in full]\nRead memory.rs (MAX_NOTE_CHARS=400, MAX_NOTES=60).";
+        let mut msgs = vec![
+            Message::new(Role::System, "You are ShadowZero."),
+            Message::new(Role::User, "TASK_HEADER_MUST_STAY_INTACT: read files 1..10 and report all 6 constants."),
+            Message::new(Role::User, summary_text),
+        ];
+        // Add enough agent steps so total tokens exceed cap and force fit_context to run
+        for i in 0..16 {
+            msgs.push(Message::new(Role::Assistant, &format!(
+                "<tool_call>\n<function=read_file>\n<parameter=path>f{i}.rs</parameter>\n</function>\n</tool_call>"
+            )));
+            msgs.push(Message::new(Role::Tool, &format!(
+                "<tool_response>\n(output #{})\n{}\n</tool_response>",
+                i + 1,
+                "x ".repeat(450)
+            )));
+        }
+        let cap = 3600;
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+        })
+        .unwrap();
+        assert!(compacted > 0);
+        let serialized: String = fit.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !serialized.contains("[Earlier conversation summary"),
+            "collapsed summary must not be treated as a new user turn: {serialized}"
+        );
+        assert!(
+            serialized.contains("TASK_HEADER_MUST_STAY_INTACT"),
+            "task prompt m0 must remain intact: {serialized}"
+        );
+        assert!(
+            fit.iter().any(|m| is_collapsed_summary(m) && m.content.contains("MAX_NOTE_CHARS=400")),
+            "collapsed summary must stay intact across fit_context"
+        );
     }
 }

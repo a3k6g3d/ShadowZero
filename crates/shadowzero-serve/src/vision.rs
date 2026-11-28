@@ -256,8 +256,10 @@ impl Encoder {
             return Err("the picture encoder's file has the wrong size".into());
         }
         let rows = d[20..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         Ok(Picture { n, nx, ny, rows })
     }

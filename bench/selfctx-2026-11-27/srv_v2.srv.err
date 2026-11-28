@@ -1,0 +1,1310 @@
+shadowzero serve: power limit: NVIDIA GeForce RTX 5070 already at 200 W
+shadowzero serve: power limit: NVIDIA GeForce RTX 5060 Ti already at 150 W
+shadowzero serve: fastest-mode defaults: --tail-skip 3 --tensor-prompt --verify-rank 2 --placement profiles/routing-varied300.shrc --dflash models/dflash2 --spec 3 --dflash-min-p 0.5 (--exact for the exact path)
+RAM floor: 2.5 GiB (default 4): a pinned tier cannot be paged out, and this PC has frozen hard at 0.4 GiB free
+placement: profiles/routing-varied300.shrc, 34990 tokens of routing
+shadowzero serve: starting 0 MCP server(s) from J:\ShadowZero\bench\selfctx-2026-11-27\no_mcp.json
+shadowzero serve: listening on http://127.0.0.1:8091
+shadowzero serve: two cards: layers 0..17 on GPU 1 (NVIDIA GeForce RTX 5060 Ti, 15.9 GiB), layers 17..48 on GPU 0 (NVIDIA GeForce RTX 5070, 11.9 GiB)
+mmq: loaded J:\ShadowZero\native\mmq\shadowzero_mmq.dll (int8 tensor-core projections for the prompt path, mul_mat_vec_q)
+fused: loaded J:\ShadowZero\native\fused\shadowzero_fused.dll (Strata's int8 fused experts for the prompt path)
+mmq: loaded J:\ShadowZero\native\mmq\shadowzero_mmq.dll (int8 tensor-core projections for the prompt path, mul_mat_vec_q)
+fused: loaded J:\ShadowZero\native\fused\shadowzero_fused.dll (Strata's int8 fused experts for the prompt path)
+dflash: loaded the drafter from models/dflash2 (~1.2 GB VRAM)
+shadowzero serve: ready in 39.4 s; expert cache: 13567 slots x 1.50 MiB = 19.86 GiB; 0 hits, 0 misses (0.0% hits); 0 slice uploads; kv: q8, hc: q8, head: q2p, pdl: on; RAM tier: 11609 experts, 16.00 GiB pinned (filled in 15.5 s), misses served 0 from RAM, 0 from the file; tail skip (rank >= 3): 0 routed experts skipped; host waits per step: router 0.0 ms, copies 0.0 ms, file 0.0 ms; kernel launches per step 1, 0.0 ms of host time in them
+shadowzero serve: conversation snapshot of 4707 tokens (0.20 GiB) in 0.07 s; 1 kept
+shadowzero serve: EMPTY REPLY after 1 tokens (finish length, still in the think block: true, last tokens [760]): ...The
+shadowzero serve: speculation: 0 passes (0 drafted by lookup), 0 of 0 drafted tokens accepted, 1 tokens in 0.0 s                    (drafting 0.00 s, checking 0.00 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 2869 tokens (0.17 GiB) in 0.06 s; 2 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812879244066400
+shadowzero serve: speculation: 39 passes (2 drafted by lookup), 58 of 112 drafted tokens accepted, 97 tokens in 1.6 s                    (drafting 0.12 s, checking 1.43 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/39 17/26 15/17 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 4795 tokens (0.20 GiB) in 0.07 s; 3 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812887757568900
+shadowzero serve: speculation: 33 passes (6 drafted by lookup), 77 of 116 drafted tokens accepted, 110 tokens in 1.4 s                    (drafting 0.08 s, checking 1.27 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/33 21/26 18/21 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 7493 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812895835997600
+shadowzero serve: speculation: 43 passes (6 drafted by lookup), 69 of 128 drafted tokens accepted, 112 tokens in 1.7 s                    (drafting 0.12 s, checking 1.55 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 28/43 17/27 14/16 4/4 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10370 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812904580174400
+shadowzero serve: speculation: 75 passes (4 drafted by lookup), 108 of 178 drafted tokens accepted, 183 tokens in 2.7 s                    (drafting 0.22 s, checking 2.50 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 52/75 34/47 22/29 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13640 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812914892745800
+shadowzero serve: speculation: 180 passes (15 drafted by lookup), 375 of 499 drafted tokens accepted, 555 tokens in 6.9 s                    (drafting 0.51 s, checking 6.35 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 154/180 122/149 96/115 2/2 1/2 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 3945 tokens (0.19 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812928029174800
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 36 of 53 drafted tokens accepted, 56 tokens in 0.8 s                    (drafting 0.04 s, checking 0.72 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 12/16 7/10 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 6323 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812934670179500
+shadowzero serve: speculation: 16 passes (7 drafted by lookup), 48 of 66 drafted tokens accepted, 64 tokens in 0.7 s                    (drafting 0.03 s, checking 0.67 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/16 13/16 10/12 3/3 2/3 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 8698 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812941881078900
+shadowzero serve: speculation: 17 passes (7 drafted by lookup), 53 of 64 drafted tokens accepted, 70 tokens in 0.7 s                    (drafting 0.03 s, checking 0.67 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/17 14/16 12/13 4/4 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 9146 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812948701249500
+shadowzero serve: speculation: 46 passes (11 drafted by lookup), 62 of 120 drafted tokens accepted, 108 tokens in 1.7 s                    (drafting 0.11 s, checking 1.57 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/46 18/28 13/18 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11276 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812956058106100
+shadowzero serve: speculation: 120 passes (2 drafted by lookup), 280 of 353 drafted tokens accepted, 400 tokens in 4.7 s                    (drafting 0.36 s, checking 4.31 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 104/120 93/103 83/91 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11856 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812966535721300
+shadowzero serve: speculation: 97 passes (1 drafted by lookup), 160 of 260 drafted tokens accepted, 257 tokens in 3.7 s                    (drafting 0.30 s, checking 3.37 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 75/97 51/69 34/49 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 6556 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812977527007600
+shadowzero serve: speculation: 33 passes (5 drafted by lookup), 68 of 95 drafted tokens accepted, 101 tokens in 1.3 s                    (drafting 0.09 s, checking 1.19 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/33 21/23 17/20 2/2 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8459 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812985429546100
+shadowzero serve: speculation: 28 passes (6 drafted by lookup), 68 of 99 drafted tokens accepted, 96 tokens in 1.1 s                    (drafting 0.07 s, checking 1.05 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/28 16/20 13/15 5/5 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 10482 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795812992734492900
+shadowzero serve: speculation: 80 passes (5 drafted by lookup), 125 of 222 drafted tokens accepted, 205 tokens in 3.1 s                    (drafting 0.24 s, checking 2.82 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 54/80 39/49 24/35 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 12789 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813002234257600
+shadowzero serve: speculation: 217 passes (28 drafted by lookup), 401 of 692 drafted tokens accepted, 618 tokens in 8.5 s                    (drafting 0.61 s, checking 7.89 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 157/217 118/153 88/117 10/13 10/10 9/10 9/9 0/0
+shadowzero serve: conversation snapshot of 6949 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813018221617000
+shadowzero serve: speculation: 28 passes (14 drafted by lookup), 68 of 91 drafted tokens accepted, 96 tokens in 1.1 s                    (drafting 0.04 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/28 20/22 17/19 5/5 4/5 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10399 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813026786217100
+shadowzero serve: speculation: 75 passes (9 drafted by lookup), 174 of 250 drafted tokens accepted, 249 tokens in 3.0 s                    (drafting 0.21 s, checking 2.81 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 65/75 52/64 41/52 5/5 4/5 4/4 3/4 0/0
+shadowzero serve: conversation snapshot of 13148 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813037103178400
+shadowzero serve: speculation: 238 passes (6 drafted by lookup), 439 of 663 drafted tokens accepted, 677 tokens in 9.1 s                    (drafting 0.73 s, checking 8.36 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 189/238 145/184 101/143 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8045 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813054371122800
+shadowzero serve: speculation: 27 passes (6 drafted by lookup), 59 of 83 drafted tokens accepted, 86 tokens in 1.1 s                    (drafting 0.07 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/27 18/22 14/18 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10291 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813062627579900
+shadowzero serve: speculation: 223 passes (7 drafted by lookup), 435 of 653 drafted tokens accepted, 658 tokens in 8.7 s                    (drafting 0.68 s, checking 7.98 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 173/223 131/170 98/129 9/10 9/9 8/9 7/8 0/0
+shadowzero serve: conversation snapshot of 5857 tokens (0.22 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813078606325100
+shadowzero serve: speculation: 92 passes (33 drafted by lookup), 372 of 419 drafted tokens accepted, 464 tokens in 4.2 s                    (drafting 0.18 s, checking 3.97 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 86/92 79/86 71/77 38/40 33/34 33/33 32/33 0/0
+shadowzero serve: conversation snapshot of 6386 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813088330450900
+shadowzero serve: speculation: 36 passes (2 drafted by lookup), 82 of 121 drafted tokens accepted, 118 tokens in 1.5 s                    (drafting 0.10 s, checking 1.37 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 30/36 24/28 23/24 3/4 2/3 0/2 0/0 0/0
+shadowzero serve: conversation snapshot of 8543 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813095978235200
+shadowzero serve: speculation: 59 passes (6 drafted by lookup), 116 of 180 drafted tokens accepted, 175 tokens in 2.3 s                    (drafting 0.17 s, checking 2.12 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 45/59 34/42 27/33 3/3 3/3 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 8833 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813104034411700
+shadowzero serve: speculation: 37 passes (2 drafted by lookup), 88 of 118 drafted tokens accepted, 125 tokens in 1.5 s                    (drafting 0.11 s, checking 1.37 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 33/37 28/32 21/27 3/3 1/3 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10317 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813110939884300
+shadowzero serve: speculation: 42 passes (6 drafted by lookup), 95 of 140 drafted tokens accepted, 137 tokens in 1.7 s                    (drafting 0.11 s, checking 1.54 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 30/42 28/30 20/26 5/5 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 11806 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813118439632000
+shadowzero serve: speculation: 153 passes (15 drafted by lookup), 386 of 503 drafted tokens accepted, 539 tokens in 6.2 s                    (drafting 0.43 s, checking 5.71 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 127/153 106/124 87/99 17/17 17/17 16/17 16/16 0/0
+shadowzero serve: conversation snapshot of 6422 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813132110715400
+shadowzero serve: speculation: 53 passes (19 drafted by lookup), 174 of 213 drafted tokens accepted, 227 tokens in 2.3 s                    (drafting 0.10 s, checking 2.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 44/53 41/44 40/40 14/15 12/13 12/12 11/12 0/0
+shadowzero serve: conversation snapshot of 8897 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813140581948400
+shadowzero serve: speculation: 84 passes (17 drafted by lookup), 236 of 302 drafted tokens accepted, 320 tokens in 3.4 s                    (drafting 0.21 s, checking 3.22 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 66/84 59/63 54/59 15/16 15/15 14/15 13/14 0/0
+shadowzero serve: conversation snapshot of 11354 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813150893973200
+shadowzero serve: speculation: 140 passes (23 drafted by lookup), 337 of 463 drafted tokens accepted, 477 tokens in 5.6 s                    (drafting 0.37 s, checking 5.23 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 116/140 93/113 68/90 15/16 15/15 15/15 15/15 0/0
+shadowzero serve: conversation snapshot of 6705 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813164236889400
+shadowzero serve: speculation: 20 passes (6 drafted by lookup), 34 of 55 drafted tokens accepted, 54 tokens in 0.8 s                    (drafting 0.04 s, checking 0.74 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 14/20 10/13 10/10 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8980 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813171047958800
+shadowzero serve: speculation: 23 passes (7 drafted by lookup), 54 of 83 drafted tokens accepted, 77 tokens in 1.0 s                    (drafting 0.05 s, checking 0.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/23 16/20 14/15 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11654 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813178907957400
+shadowzero serve: speculation: 107 passes (15 drafted by lookup), 176 of 299 drafted tokens accepted, 283 tokens in 4.1 s                    (drafting 0.29 s, checking 3.75 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 84/107 57/83 35/52 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9425 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813191953985400
+shadowzero serve: speculation: 48 passes (5 drafted by lookup), 83 of 128 drafted tokens accepted, 131 tokens in 1.8 s                    (drafting 0.14 s, checking 1.68 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 35/48 26/32 20/26 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 11038 tokens (0.32 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813200379169600
+shadowzero serve: speculation: 26 passes (7 drafted by lookup), 64 of 91 drafted tokens accepted, 90 tokens in 1.1 s                    (drafting 0.06 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/26 18/21 16/18 3/3 2/3 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 12797 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813207541511400
+shadowzero serve: speculation: 197 passes (12 drafted by lookup), 332 of 544 drafted tokens accepted, 529 tokens in 7.5 s                    (drafting 0.59 s, checking 6.87 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 152/197 104/144 72/99 1/3 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 9126 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813224020184000
+shadowzero serve: speculation: 30 passes (1 drafted by lookup), 67 of 89 drafted tokens accepted, 97 tokens in 1.2 s                    (drafting 0.09 s, checking 1.10 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/30 21/23 19/21 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12097 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813232278799300
+shadowzero serve: speculation: 153 passes (1 drafted by lookup), 391 of 441 drafted tokens accepted, 544 tokens in 5.9 s                    (drafting 0.45 s, checking 5.46 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 144/153 127/139 120/126 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 2429 tokens (0.16 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813245493082000
+shadowzero serve: speculation: 32 passes (1 drafted by lookup), 64 of 97 drafted tokens accepted, 96 tokens in 1.3 s                    (drafting 0.10 s, checking 1.17 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 28/32 19/26 15/18 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 4336 tokens (0.19 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813252561185700
+shadowzero serve: speculation: 23 passes (6 drafted by lookup), 54 of 87 drafted tokens accepted, 77 tokens in 1.0 s                    (drafting 0.05 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/23 13/17 12/12 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 6244 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813259362032500
+shadowzero serve: speculation: 31 passes (5 drafted by lookup), 69 of 99 drafted tokens accepted, 100 tokens in 1.2 s                    (drafting 0.08 s, checking 1.12 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/31 17/21 14/16 5/5 4/5 4/4 3/4 0/0
+shadowzero serve: conversation snapshot of 7104 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813266086229300
+shadowzero serve: speculation: 18 passes (7 drafted by lookup), 41 of 59 drafted tokens accepted, 59 tokens in 0.7 s                    (drafting 0.04 s, checking 0.69 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 14/18 12/14 10/12 5/5 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9962 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813272932104900
+shadowzero serve: speculation: 23 passes (7 drafted by lookup), 58 of 86 drafted tokens accepted, 81 tokens in 1.0 s                    (drafting 0.05 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/23 15/20 11/14 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 12617 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813280815307500
+shadowzero serve: speculation: 32 passes (8 drafted by lookup), 74 of 110 drafted tokens accepted, 106 tokens in 1.3 s                    (drafting 0.08 s, checking 1.20 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/32 18/25 13/18 5/5 4/5 4/4 3/4 0/0
+shadowzero serve: conversation snapshot of 12341 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813291133533300
+shadowzero serve: speculation: 182 passes (2 drafted by lookup), 367 of 518 drafted tokens accepted, 549 tokens in 7.0 s                    (drafting 0.56 s, checking 6.44 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 147/182 122/144 95/121 2/2 1/2 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 6344 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813304240916100
+shadowzero serve: speculation: 34 passes (6 drafted by lookup), 78 of 118 drafted tokens accepted, 112 tokens in 1.4 s                    (drafting 0.09 s, checking 1.32 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 30/34 23/30 17/23 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 8726 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813314855285900
+shadowzero serve: speculation: 48 passes (6 drafted by lookup), 124 of 149 drafted tokens accepted, 172 tokens in 1.9 s                    (drafting 0.13 s, checking 1.77 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 45/48 38/43 30/36 11/11 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8941 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813322471068700
+shadowzero serve: speculation: 19 passes (3 drafted by lookup), 28 of 49 drafted tokens accepted, 47 tokens in 0.7 s                    (drafting 0.05 s, checking 0.66 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 11/19 10/11 7/8 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8977 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813324814601400
+shadowzero serve: speculation: 117 passes (8 drafted by lookup), 233 of 334 drafted tokens accepted, 350 tokens in 4.5 s                    (drafting 0.34 s, checking 4.14 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 98/117 75/93 60/73 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9607 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813334123485700
+shadowzero serve: speculation: 17 passes (3 drafted by lookup), 59 of 73 drafted tokens accepted, 76 tokens in 0.8 s                    (drafting 0.04 s, checking 0.73 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/17 14/15 13/14 4/4 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 11962 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813340705626400
+shadowzero serve: speculation: 15 passes (7 drafted by lookup), 56 of 71 drafted tokens accepted, 71 tokens in 0.7 s                    (drafting 0.02 s, checking 0.65 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 12/15 12/12 11/12 6/6 5/6 5/5 5/5 0/0
+shadowzero serve: conversation snapshot of 11485 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813349976030800
+shadowzero serve: speculation: 133 passes (34 drafted by lookup), 498 of 558 drafted tokens accepted, 631 tokens in 5.8 s                    (drafting 0.30 s, checking 5.53 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 127/133 115/125 105/115 41/41 38/38 36/38 36/36 0/0
+shadowzero serve: conversation snapshot of 6805 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813362125906900
+shadowzero serve: speculation: 37 passes (9 drafted by lookup), 91 of 135 drafted tokens accepted, 128 tokens in 1.5 s                    (drafting 0.09 s, checking 1.45 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/37 27/31 25/27 2/4 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 6997 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813372125877000
+shadowzero serve: speculation: 81 passes (48 drafted by lookup), 292 of 358 drafted tokens accepted, 373 tokens in 3.6 s                    (drafting 0.10 s, checking 3.48 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 67/81 61/65 53/60 43/44 23/23 23/23 22/23 0/0
+shadowzero serve: conversation snapshot of 7454 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813380773559700
+shadowzero serve: speculation: 48 passes (23 drafted by lookup), 247 of 273 drafted tokens accepted, 295 tokens in 2.4 s                    (drafting 0.07 s, checking 2.28 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 48/48 45/48 43/43 32/34 28/28 26/28 25/26 0/0
+shadowzero serve: conversation snapshot of 7836 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813388232469000
+shadowzero serve: speculation: 61 passes (21 drafted by lookup), 110 of 154 drafted tokens accepted, 171 tokens in 2.2 s                    (drafting 0.13 s, checking 2.10 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 46/61 34/44 30/32 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8008 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813395546837900
+shadowzero serve: speculation: 17 passes (8 drafted by lookup), 38 of 69 drafted tokens accepted, 55 tokens in 0.7 s                    (drafting 0.03 s, checking 0.70 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/17 13/15 9/13 1/1 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9985 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813402002132800
+shadowzero serve: speculation: 23 passes (12 drafted by lookup), 56 of 82 drafted tokens accepted, 79 tokens in 1.0 s                    (drafting 0.03 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/23 16/19 14/15 2/2 2/2 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 11868 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813409146509700
+shadowzero serve: speculation: 20 passes (8 drafted by lookup), 61 of 81 drafted tokens accepted, 81 tokens in 0.9 s                    (drafting 0.04 s, checking 0.81 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 15/16 12/15 5/5 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 12965 tokens (0.36 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813419155224000
+shadowzero serve: speculation: 105 passes (39 drafted by lookup), 504 of 565 drafted tokens accepted, 609 tokens in 5.2 s                    (drafting 0.20 s, checking 4.97 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 99/105 96/99 90/96 59/63 56/56 52/54 52/52 0/0
+shadowzero serve: conversation snapshot of 7342 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813431329477000
+shadowzero serve: speculation: 36 passes (9 drafted by lookup), 96 of 123 drafted tokens accepted, 132 tokens in 1.5 s                    (drafting 0.08 s, checking 1.40 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 34/36 29/34 24/28 9/12 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7462 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813441911072900
+shadowzero serve: speculation: 23 passes (7 drafted by lookup), 58 of 94 drafted tokens accepted, 81 tokens in 1.0 s                    (drafting 0.05 s, checking 0.94 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/23 17/21 12/17 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 9665 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813448961553300
+shadowzero serve: speculation: 22 passes (5 drafted by lookup), 73 of 96 drafted tokens accepted, 95 tokens in 1.0 s                    (drafting 0.05 s, checking 0.92 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/22 20/21 16/20 5/6 5/5 3/5 3/3 0/0
+shadowzero serve: conversation snapshot of 13094 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813457288942600
+shadowzero serve: speculation: 50 passes (12 drafted by lookup), 168 of 215 drafted tokens accepted, 218 tokens in 2.2 s                    (drafting 0.12 s, checking 2.08 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 45/50 37/44 34/36 14/15 13/14 13/13 12/13 0/0
+shadowzero serve: conversation snapshot of 12452 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813468583110200
+shadowzero serve: speculation: 92 passes (55 drafted by lookup), 507 of 549 drafted tokens accepted, 599 tokens in 4.7 s                    (drafting 0.11 s, checking 4.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 90/92 86/90 83/86 64/65 63/63 61/62 60/61 0/0
+shadowzero serve: conversation snapshot of 7119 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813480159987900
+shadowzero serve: speculation: 21 passes (3 drafted by lookup), 29 of 52 drafted tokens accepted, 50 tokens in 0.8 s                    (drafting 0.06 s, checking 0.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/21 10/13 4/10 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7493 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813490105757800
+shadowzero serve: speculation: 51 passes (24 drafted by lookup), 239 of 277 drafted tokens accepted, 290 tokens in 2.5 s                    (drafting 0.08 s, checking 2.40 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 49/51 43/47 40/42 29/30 27/29 26/27 25/26 0/0
+shadowzero serve: conversation snapshot of 8089 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813497883718100
+shadowzero serve: speculation: 125 passes (67 drafted by lookup), 246 of 323 drafted tokens accepted, 371 tokens in 4.6 s                    (drafting 0.19 s, checking 4.42 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 97/125 79/92 70/77 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8622 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813507743829000
+shadowzero serve: speculation: 60 passes (43 drafted by lookup), 254 of 292 drafted tokens accepted, 314 tokens in 2.7 s                    (drafting 0.05 s, checking 2.64 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 54/60 49/52 46/48 27/27 27/27 26/27 25/26 0/0
+shadowzero serve: conversation snapshot of 8789 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813515535846100
+shadowzero serve: speculation: 51 passes (21 drafted by lookup), 139 of 180 drafted tokens accepted, 190 tokens in 2.1 s                    (drafting 0.09 s, checking 1.98 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 41/51 34/39 28/32 9/9 9/9 9/9 9/9 0/0
+shadowzero serve: conversation snapshot of 9047 tokens (0.28 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813522661839400
+shadowzero serve: speculation: 22 passes (5 drafted by lookup), 59 of 87 drafted tokens accepted, 81 tokens in 1.0 s                    (drafting 0.05 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/22 17/19 16/17 2/3 2/2 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 11399 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813529449076700
+shadowzero serve: speculation: 27 passes (11 drafted by lookup), 76 of 96 drafted tokens accepted, 103 tokens in 1.1 s                    (drafting 0.05 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/27 19/23 18/19 4/5 4/4 4/4 3/4 0/0
+shadowzero serve: conversation snapshot of 12719 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813539646030200
+shadowzero serve: speculation: 98 passes (48 drafted by lookup), 494 of 541 drafted tokens accepted, 592 tokens in 4.9 s                    (drafting 0.15 s, checking 4.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 96/98 91/96 84/91 67/70 53/53 52/53 51/52 0/0
+shadowzero serve: conversation snapshot of 7943 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813551612942400
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 76 of 87 drafted tokens accepted, 96 tokens in 0.9 s                    (drafting 0.04 s, checking 0.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/20 17/18 17/17 7/7 6/7 6/6 5/6 0/0
+shadowzero serve: conversation snapshot of 7999 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813561577519500
+shadowzero serve: speculation: 103 passes (1 drafted by lookup), 118 of 219 drafted tokens accepted, 221 tokens in 3.7 s                    (drafting 0.32 s, checking 3.33 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 68/103 35/51 15/29 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8267 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813570066849700
+shadowzero serve: speculation: 46 passes (12 drafted by lookup), 122 of 157 drafted tokens accepted, 168 tokens in 1.9 s                    (drafting 0.10 s, checking 1.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 42/46 35/42 29/34 4/5 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 8425 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813576819049000
+shadowzero serve: speculation: 16 passes (6 drafted by lookup), 57 of 80 drafted tokens accepted, 73 tokens in 0.8 s                    (drafting 0.03 s, checking 0.73 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/16 14/15 12/14 7/8 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 10561 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813583258059800
+shadowzero serve: speculation: 28 passes (14 drafted by lookup), 62 of 94 drafted tokens accepted, 90 tokens in 1.1 s                    (drafting 0.04 s, checking 1.08 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/28 18/19 17/17 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 13299 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813591189837600
+shadowzero serve: speculation: 28 passes (12 drafted by lookup), 119 of 151 drafted tokens accepted, 147 tokens in 1.4 s                    (drafting 0.05 s, checking 1.33 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/28 25/27 23/25 14/16 11/12 10/11 9/10 0/0
+shadowzero serve: conversation snapshot of 12552 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813601675610100
+shadowzero serve: speculation: 97 passes (50 drafted by lookup), 479 of 537 drafted tokens accepted, 576 tokens in 4.8 s                    (drafting 0.15 s, checking 4.65 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 93/97 88/93 80/87 66/69 51/52 51/51 50/51 0/0
+shadowzero serve: conversation snapshot of 6191 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813612392288800
+shadowzero serve: speculation: 24 passes (2 drafted by lookup), 57 of 77 drafted tokens accepted, 81 tokens in 1.0 s                    (drafting 0.07 s, checking 0.92 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/24 20/22 15/19 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8580 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813622032484100
+shadowzero serve: speculation: 31 passes (7 drafted by lookup), 77 of 102 drafted tokens accepted, 108 tokens in 1.2 s                    (drafting 0.08 s, checking 1.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 28/31 22/28 19/22 8/9 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10694 tokens (0.32 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813629902970700
+shadowzero serve: speculation: 41 passes (21 drafted by lookup), 117 of 154 drafted tokens accepted, 158 tokens in 1.7 s                    (drafting 0.06 s, checking 1.65 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/41 32/36 30/32 16/21 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10854 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813637304388200
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 56 of 72 drafted tokens accepted, 76 tokens in 0.8 s                    (drafting 0.04 s, checking 0.78 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/20 16/18 14/16 8/9 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13132 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813643903755900
+shadowzero serve: speculation: 17 passes (8 drafted by lookup), 67 of 81 drafted tokens accepted, 84 tokens in 0.8 s                    (drafting 0.03 s, checking 0.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/17 14/15 12/14 7/8 7/7 6/7 5/6 0/0
+shadowzero serve: conversation snapshot of 10482 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813652725407600
+shadowzero serve: speculation: 118 passes (56 drafted by lookup), 508 of 601 drafted tokens accepted, 626 tokens in 5.6 s                    (drafting 0.19 s, checking 5.38 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 108/118 93/107 88/91 59/60 55/58 53/54 52/53 0/0
+shadowzero serve: conversation snapshot of 8249 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813665278851400
+shadowzero serve: speculation: 24 passes (3 drafted by lookup), 57 of 80 drafted tokens accepted, 81 tokens in 1.0 s                    (drafting 0.07 s, checking 0.92 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/24 17/21 15/17 2/2 1/2 1/1 0/1 0/0
+shadowzero serve: conversation snapshot of 9854 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813676202294400
+shadowzero serve: speculation: 24 passes (2 drafted by lookup), 49 of 75 drafted tokens accepted, 73 tokens in 1.0 s                    (drafting 0.07 s, checking 0.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/24 15/21 12/15 1/2 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9973 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813682586770900
+shadowzero serve: speculation: 25 passes (5 drafted by lookup), 72 of 103 drafted tokens accepted, 97 tokens in 1.1 s                    (drafting 0.06 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/25 18/24 15/18 5/6 4/5 4/4 2/4 0/0
+shadowzero serve: conversation snapshot of 10113 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813686474685700
+shadowzero serve: speculation: 23 passes (5 drafted by lookup), 68 of 94 drafted tokens accepted, 91 tokens in 1.0 s                    (drafting 0.06 s, checking 0.93 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/23 18/21 14/18 4/4 4/4 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 10170 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813689863050800
+shadowzero serve: speculation: 14 passes (3 drafted by lookup), 19 of 37 drafted tokens accepted, 33 tokens in 0.5 s                    (drafting 0.03 s, checking 0.48 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 8/14 6/7 5/6 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10417 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813695157019500
+shadowzero serve: speculation: 15 passes (3 drafted by lookup), 45 of 58 drafted tokens accepted, 60 tokens in 0.7 s                    (drafting 0.04 s, checking 0.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/15 13/14 9/13 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10511 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813700587266900
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 63 of 94 drafted tokens accepted, 83 tokens in 0.9 s                    (drafting 0.04 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 14/16 14/14 5/7 5/5 4/5 4/4 0/0
+shadowzero serve: conversation snapshot of 12211 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813706813094400
+shadowzero serve: speculation: 28 passes (14 drafted by lookup), 66 of 97 drafted tokens accepted, 94 tokens in 1.1 s                    (drafting 0.04 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/28 17/19 16/17 4/5 4/4 3/4 2/3 0/0
+shadowzero serve: conversation snapshot of 9178 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813715223450100
+shadowzero serve: speculation: 119 passes (57 drafted by lookup), 502 of 610 drafted tokens accepted, 621 tokens in 5.6 s                    (drafting 0.19 s, checking 5.42 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 113/119 101/113 88/99 56/60 48/51 48/48 48/48 0/0
+shadowzero serve: conversation snapshot of 7208 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813727450651200
+shadowzero serve: speculation: 21 passes (11 drafted by lookup), 52 of 75 drafted tokens accepted, 73 tokens in 0.9 s                    (drafting 0.03 s, checking 0.83 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/21 14/16 14/14 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 8139 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813737344116200
+shadowzero serve: speculation: 181 passes (3 drafted by lookup), 480 of 552 drafted tokens accepted, 661 tokens in 7.2 s                    (drafting 0.53 s, checking 6.62 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 171/181 157/165 144/156 5/5 3/5 0/3 0/0 0/0
+shadowzero serve: conversation snapshot of 8460 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813749663328400
+shadowzero serve: speculation: 77 passes (13 drafted by lookup), 196 of 272 drafted tokens accepted, 273 tokens in 3.1 s                    (drafting 0.19 s, checking 2.95 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 65/77 54/62 44/53 9/9 8/9 8/8 8/8 0/0
+shadowzero serve: conversation snapshot of 2429 tokens (0.16 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813760027316700
+shadowzero serve: speculation: 16 passes (1 drafted by lookup), 45 of 56 drafted tokens accepted, 61 tokens in 0.7 s                    (drafting 0.04 s, checking 0.63 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/16 14/15 14/14 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 4336 tokens (0.19 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813766046291300
+shadowzero serve: speculation: 30 passes (5 drafted by lookup), 77 of 102 drafted tokens accepted, 107 tokens in 1.2 s                    (drafting 0.08 s, checking 1.15 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/30 24/27 18/23 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 7015 tokens (0.25 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813773583264800
+shadowzero serve: speculation: 27 passes (7 drafted by lookup), 55 of 90 drafted tokens accepted, 82 tokens in 1.1 s                    (drafting 0.07 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/27 17/21 12/17 3/3 1/3 1/1 0/1 0/0
+shadowzero serve: conversation snapshot of 9873 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813781584281900
+shadowzero serve: speculation: 27 passes (5 drafted by lookup), 59 of 94 drafted tokens accepted, 86 tokens in 1.1 s                    (drafting 0.07 s, checking 1.06 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/27 17/24 13/17 2/2 1/2 1/1 0/1 0/0
+shadowzero serve: conversation snapshot of 13068 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813789848864800
+shadowzero serve: speculation: 15 passes (7 drafted by lookup), 37 of 58 drafted tokens accepted, 52 tokens in 0.6 s                    (drafting 0.03 s, checking 0.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 14/15 10/14 8/10 2/3 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10564 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813798573859900
+shadowzero serve: speculation: 246 passes (7 drafted by lookup), 493 of 679 drafted tokens accepted, 739 tokens in 9.3 s                    (drafting 0.74 s, checking 8.57 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 209/246 164/195 119/158 1/2 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8801 tokens (0.28 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813815034334900
+shadowzero serve: speculation: 46 passes (14 drafted by lookup), 85 of 127 drafted tokens accepted, 131 tokens in 1.7 s                    (drafting 0.10 s, checking 1.63 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 35/46 25/34 21/24 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11495 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813827344107500
+shadowzero serve: speculation: 15 passes (7 drafted by lookup), 40 of 62 drafted tokens accepted, 55 tokens in 0.7 s                    (drafting 0.03 s, checking 0.62 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/15 13/13 9/12 2/4 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12567 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813837115882300
+shadowzero serve: speculation: 143 passes (76 drafted by lookup), 690 of 741 drafted tokens accepted, 833 tokens in 6.8 s                    (drafting 0.20 s, checking 6.55 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 137/143 134/136 123/133 79/80 74/75 72/73 71/72 0/0
+shadowzero serve: conversation snapshot of 8014 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813851066804400
+shadowzero serve: speculation: 26 passes (9 drafted by lookup), 73 of 112 drafted tokens accepted, 99 tokens in 1.2 s                    (drafting 0.05 s, checking 1.09 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/26 19/21 15/19 5/6 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 9979 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813862040146200
+shadowzero serve: speculation: 192 passes (10 drafted by lookup), 361 of 550 drafted tokens accepted, 553 tokens in 7.4 s                    (drafting 0.57 s, checking 6.80 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 153/192 110/146 90/105 4/5 2/4 1/2 1/1 0/0
+shadowzero serve: conversation snapshot of 10396 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813875335624000
+shadowzero serve: speculation: 25 passes (1 drafted by lookup), 49 of 71 drafted tokens accepted, 74 tokens in 1.0 s                    (drafting 0.08 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/25 15/22 12/15 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10517 tokens (0.31 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813881530788000
+shadowzero serve: speculation: 52 passes (20 drafted by lookup), 94 of 143 drafted tokens accepted, 146 tokens in 1.9 s                    (drafting 0.10 s, checking 1.81 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 40/52 30/39 24/29 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10675 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813886631875600
+shadowzero serve: speculation: 35 passes (4 drafted by lookup), 78 of 112 drafted tokens accepted, 113 tokens in 1.4 s                    (drafting 0.10 s, checking 1.32 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/35 24/31 19/24 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12690 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813893679178000
+shadowzero serve: speculation: 48 passes (4 drafted by lookup), 103 of 151 drafted tokens accepted, 151 tokens in 1.9 s                    (drafting 0.14 s, checking 1.76 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 42/48 30/40 27/30 1/4 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 9995 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813903165955700
+shadowzero serve: speculation: 158 passes (67 drafted by lookup), 603 of 756 drafted tokens accepted, 761 tokens in 7.2 s                    (drafting 0.28 s, checking 6.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 146/158 135/145 120/134 55/62 50/52 49/50 48/49 0/0
+shadowzero serve: conversation snapshot of 7690 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813917344876600
+shadowzero serve: speculation: 27 passes (3 drafted by lookup), 65 of 92 drafted tokens accepted, 92 tokens in 1.1 s                    (drafting 0.07 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/27 20/24 20/20 1/3 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11119 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813928846739800
+shadowzero serve: speculation: 95 passes (9 drafted by lookup), 249 of 312 drafted tokens accepted, 344 tokens in 3.9 s                    (drafting 0.27 s, checking 3.57 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 84/95 73/82 59/72 9/10 8/9 8/8 8/8 0/0
+shadowzero serve: conversation snapshot of 10760 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813940872975400
+shadowzero serve: speculation: 126 passes (64 drafted by lookup), 622 of 707 drafted tokens accepted, 748 tokens in 6.2 s                    (drafting 0.19 s, checking 5.98 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 122/126 116/121 102/116 76/79 71/72 68/70 67/68 0/0
+shadowzero serve: conversation snapshot of 7443 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813953755977600
+shadowzero serve: speculation: 62 passes (6 drafted by lookup), 78 of 160 drafted tokens accepted, 140 tokens in 2.4 s                    (drafting 0.18 s, checking 2.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 35/62 23/27 13/20 3/4 2/3 1/2 1/1 0/0
+shadowzero serve: conversation snapshot of 9771 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813965832812500
+shadowzero serve: speculation: 46 passes (3 drafted by lookup), 87 of 123 drafted tokens accepted, 133 tokens in 1.7 s                    (drafting 0.13 s, checking 1.60 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 38/46 28/35 21/27 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11996 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795813974194555100
+shadowzero serve: speculation: 83 passes (3 drafted by lookup), 122 of 224 drafted tokens accepted, 205 tokens in 3.2 s                    (drafting 0.26 s, checking 2.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 60/83 38/60 24/33 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13203 tokens (0.37 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795813986735933200
+shadowzero serve: speculation: 167 passes (66 drafted by lookup), 656 of 780 drafted tokens accepted, 823 tokens in 7.6 s                    (drafting 0.31 s, checking 7.25 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 158/167 142/156 127/141 60/65 58/58 56/57 55/56 0/0
+shadowzero serve: conversation snapshot of 7880 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814001455104300
+shadowzero serve: speculation: 105 passes (16 drafted by lookup), 204 of 298 drafted tokens accepted, 309 tokens in 4.0 s                    (drafting 0.28 s, checking 3.72 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 82/105 60/78 43/59 5/6 5/5 5/5 4/5 0/0
+shadowzero serve: conversation snapshot of 8425 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814014824583300
+shadowzero serve: speculation: 33 passes (3 drafted by lookup), 79 of 104 drafted tokens accepted, 112 tokens in 1.3 s                    (drafting 0.09 s, checking 1.24 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/33 26/31 20/25 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 10442 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814021881805200
+shadowzero serve: speculation: 23 passes (9 drafted by lookup), 70 of 79 drafted tokens accepted, 93 tokens in 0.9 s                    (drafting 0.04 s, checking 0.87 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/23 21/23 18/21 8/9 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11279 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814028605273700
+shadowzero serve: speculation: 26 passes (4 drafted by lookup), 57 of 94 drafted tokens accepted, 83 tokens in 1.1 s                    (drafting 0.07 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/26 16/22 15/16 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12755 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814038846673000
+shadowzero serve: speculation: 163 passes (82 drafted by lookup), 784 of 863 drafted tokens accepted, 947 tokens in 7.8 s                    (drafting 0.24 s, checking 7.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 159/163 150/159 145/150 87/91 83/83 81/82 79/81 0/0
+shadowzero serve: conversation snapshot of 7129 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814053261349600
+shadowzero serve: speculation: 26 passes (10 drafted by lookup), 73 of 90 drafted tokens accepted, 99 tokens in 1.1 s                    (drafting 0.05 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/26 22/25 19/22 7/9 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9243 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814064041627100
+shadowzero serve: speculation: 25 passes (9 drafted by lookup), 92 of 108 drafted tokens accepted, 117 tokens in 1.1 s                    (drafting 0.05 s, checking 1.09 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/25 22/22 20/21 7/7 7/7 7/7 7/7 0/0
+shadowzero serve: conversation snapshot of 9299 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814070953174300
+shadowzero serve: speculation: 23 passes (4 drafted by lookup), 53 of 77 drafted tokens accepted, 76 tokens in 0.9 s                    (drafting 0.06 s, checking 0.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/23 18/18 15/18 1/2 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11569 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814077886719000
+shadowzero serve: speculation: 18 passes (7 drafted by lookup), 63 of 86 drafted tokens accepted, 81 tokens in 0.8 s                    (drafting 0.03 s, checking 0.80 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/18 16/17 12/15 6/7 5/5 4/5 3/4 0/0
+shadowzero serve: conversation snapshot of 13289 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814088175382000
+shadowzero serve: speculation: 236 passes (84 drafted by lookup), 1002 of 1109 drafted tokens accepted, 1238 tokens in 10.8 s                    (drafting 0.46 s, checking 10.28 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 227/236 214/226 190/214 100/105 96/98 88/88 87/88 0/0
+shadowzero serve: conversation snapshot of 9027 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814106158957700
+shadowzero serve: speculation: 27 passes (7 drafted by lookup), 71 of 95 drafted tokens accepted, 98 tokens in 1.1 s                    (drafting 0.06 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/27 21/25 15/21 4/4 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10632 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814117546501600
+shadowzero serve: speculation: 17 passes (7 drafted by lookup), 58 of 80 drafted tokens accepted, 75 tokens in 0.8 s                    (drafting 0.03 s, checking 0.77 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/17 15/16 14/15 4/6 3/4 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 12325 tokens (0.35 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814124429633100
+shadowzero serve: speculation: 24 passes (3 drafted by lookup), 74 of 99 drafted tokens accepted, 98 tokens in 1.1 s                    (drafting 0.06 s, checking 0.99 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/24 19/20 18/18 5/5 5/5 4/5 3/4 0/0
+shadowzero serve: conversation snapshot of 13512 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814135061764600
+shadowzero serve: speculation: 223 passes (111 drafted by lookup), 1148 of 1221 drafted tokens accepted, 1371 tokens in 10.8 s                    (drafting 0.33 s, checking 10.49 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 220/223 214/220 205/212 134/138 131/133 123/125 121/123 0/0
+shadowzero serve: conversation snapshot of 8050 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814153034083000
+shadowzero serve: speculation: 61 passes (1 drafted by lookup), 148 of 180 drafted tokens accepted, 209 tokens in 2.4 s                    (drafting 0.18 s, checking 2.22 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 53/61 49/53 46/49 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 2869 tokens (0.17 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814162731033200
+shadowzero serve: speculation: 67 passes (1 drafted by lookup), 152 of 196 drafted tokens accepted, 219 tokens in 2.6 s                    (drafting 0.20 s, checking 2.39 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 61/67 52/60 38/49 1/1 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 6125 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814172009010000
+shadowzero serve: speculation: 28 passes (4 drafted by lookup), 69 of 91 drafted tokens accepted, 97 tokens in 1.1 s                    (drafting 0.07 s, checking 1.06 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/28 21/22 17/20 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 7535 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814179521855000
+shadowzero serve: speculation: 20 passes (12 drafted by lookup), 60 of 73 drafted tokens accepted, 80 tokens in 0.8 s                    (drafting 0.02 s, checking 0.80 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/20 18/19 16/18 7/10 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 12029 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814187561098300
+shadowzero serve: speculation: 92 passes (3 drafted by lookup), 186 of 262 drafted tokens accepted, 278 tokens in 3.6 s                    (drafting 0.28 s, checking 3.27 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 76/92 59/75 49/59 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 7852 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814199469985200
+shadowzero serve: speculation: 21 passes (7 drafted by lookup), 56 of 75 drafted tokens accepted, 77 tokens in 0.9 s                    (drafting 0.04 s, checking 0.82 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/21 15/18 13/15 3/3 2/3 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 9500 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814207800374200
+shadowzero serve: speculation: 14 passes (4 drafted by lookup), 43 of 59 drafted tokens accepted, 57 tokens in 0.6 s                    (drafting 0.03 s, checking 0.59 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 12/14 11/12 10/10 4/4 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 13543 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814215335855800
+shadowzero serve: speculation: 137 passes (7 drafted by lookup), 266 of 372 drafted tokens accepted, 403 tokens in 5.2 s                    (drafting 0.40 s, checking 4.82 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 111/137 84/104 69/83 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 7766 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814228888579100
+shadowzero serve: speculation: 21 passes (3 drafted by lookup), 57 of 74 drafted tokens accepted, 78 tokens in 0.9 s                    (drafting 0.06 s, checking 0.82 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/21 15/19 15/15 3/3 2/3 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 8875 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814236901516600
+shadowzero serve: speculation: 25 passes (6 drafted by lookup), 72 of 96 drafted tokens accepted, 97 tokens in 1.1 s                    (drafting 0.06 s, checking 0.99 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/25 21/24 17/21 3/4 2/3 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10873 tokens (0.32 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814243683872700
+shadowzero serve: speculation: 67 passes (4 drafted by lookup), 123 of 200 drafted tokens accepted, 190 tokens in 2.6 s                    (drafting 0.20 s, checking 2.40 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 56/67 37/56 30/37 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 5644 tokens (0.22 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814253323445400
+shadowzero serve: speculation: 18 passes (6 drafted by lookup), 55 of 76 drafted tokens accepted, 73 tokens in 0.8 s                    (drafting 0.04 s, checking 0.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/18 14/15 12/14 4/5 3/4 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 7617 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814260302453100
+shadowzero serve: speculation: 16 passes (6 drafted by lookup), 61 of 73 drafted tokens accepted, 77 tokens in 0.7 s                    (drafting 0.03 s, checking 0.68 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/16 15/16 13/15 5/6 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 9640 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814266999635000
+shadowzero serve: speculation: 14 passes (7 drafted by lookup), 39 of 56 drafted tokens accepted, 53 tokens in 0.6 s                    (drafting 0.02 s, checking 0.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/14 11/13 10/11 2/3 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11905 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814273905875700
+shadowzero serve: speculation: 22 passes (11 drafted by lookup), 53 of 74 drafted tokens accepted, 75 tokens in 0.9 s                    (drafting 0.03 s, checking 0.83 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/22 15/17 12/14 3/3 1/3 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 14240 tokens (0.39 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814281511208100
+shadowzero serve: speculation: 169 passes (4 drafted by lookup), 340 of 514 drafted tokens accepted, 509 tokens in 6.7 s                    (drafting 0.52 s, checking 6.11 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 138/169 102/131 74/102 9/9 7/9 5/7 5/5 0/0
+shadowzero serve: conversation snapshot of 6751 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814295623354700
+shadowzero serve: speculation: 20 passes (4 drafted by lookup), 54 of 74 drafted tokens accepted, 74 tokens in 0.9 s                    (drafting 0.05 s, checking 0.80 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 14/17 12/14 4/4 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 8063 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814302815533000
+shadowzero serve: speculation: 13 passes (8 drafted by lookup), 34 of 45 drafted tokens accepted, 47 tokens in 0.5 s                    (drafting 0.02 s, checking 0.52 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 12/13 11/12 8/10 3/4 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10412 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814309393119800
+shadowzero serve: speculation: 26 passes (4 drafted by lookup), 66 of 89 drafted tokens accepted, 92 tokens in 1.1 s                    (drafting 0.07 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/26 20/21 14/20 4/4 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 12776 tokens (0.36 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814317057810700
+shadowzero serve: speculation: 137 passes (15 drafted by lookup), 263 of 425 drafted tokens accepted, 400 tokens in 5.4 s                    (drafting 0.39 s, checking 5.02 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 110/137 79/108 63/78 4/7 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 4711 tokens (0.20 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814329065076100
+shadowzero serve: speculation: 25 passes (2 drafted by lookup), 45 of 79 drafted tokens accepted, 70 tokens in 1.0 s                    (drafting 0.07 s, checking 0.94 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/25 15/18 12/15 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 6844 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814335828208200
+shadowzero serve: speculation: 40 passes (6 drafted by lookup), 74 of 118 drafted tokens accepted, 114 tokens in 1.5 s                    (drafting 0.11 s, checking 1.43 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 29/40 19/25 14/17 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 8869 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814343587733700
+shadowzero serve: speculation: 25 passes (7 drafted by lookup), 55 of 91 drafted tokens accepted, 80 tokens in 1.0 s                    (drafting 0.06 s, checking 0.96 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/25 13/15 10/12 4/5 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 9714 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814350169961800
+shadowzero serve: speculation: 133 passes (18 drafted by lookup), 242 of 360 drafted tokens accepted, 375 tokens in 5.0 s                    (drafting 0.36 s, checking 4.61 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 106/133 77/100 57/74 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 4957 tokens (0.21 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814362046698200
+shadowzero serve: speculation: 29 passes (12 drafted by lookup), 52 of 80 drafted tokens accepted, 81 tokens in 1.1 s                    (drafting 0.05 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/29 18/23 11/13 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7022 tokens (0.25 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814368795696800
+shadowzero serve: speculation: 36 passes (3 drafted by lookup), 73 of 114 drafted tokens accepted, 109 tokens in 1.5 s                    (drafting 0.10 s, checking 1.35 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 32/36 23/32 16/23 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 8963 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814376390310100
+shadowzero serve: speculation: 19 passes (7 drafted by lookup), 67 of 89 drafted tokens accepted, 86 tokens in 0.9 s                    (drafting 0.04 s, checking 0.83 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/19 14/14 12/14 8/8 6/8 6/6 5/6 0/0
+shadowzero serve: conversation snapshot of 11028 tokens (0.32 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814383301426900
+shadowzero serve: speculation: 119 passes (6 drafted by lookup), 224 of 347 drafted tokens accepted, 343 tokens in 4.6 s                    (drafting 0.36 s, checking 4.22 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 93/119 66/90 49/65 4/4 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 9134 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814396873628600
+shadowzero serve: speculation: 26 passes (7 drafted by lookup), 65 of 88 drafted tokens accepted, 91 tokens in 1.1 s                    (drafting 0.06 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/26 20/23 18/20 4/5 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11752 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814405696542700
+shadowzero serve: speculation: 87 passes (11 drafted by lookup), 177 of 256 drafted tokens accepted, 264 tokens in 3.4 s                    (drafting 0.24 s, checking 3.14 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 72/87 53/70 40/52 3/3 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 7935 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814417391779900
+shadowzero serve: speculation: 28 passes (5 drafted by lookup), 53 of 82 drafted tokens accepted, 81 tokens in 1.1 s                    (drafting 0.07 s, checking 1.02 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/28 17/23 13/17 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9700 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814424934886800
+shadowzero serve: speculation: 32 passes (8 drafted by lookup), 64 of 101 drafted tokens accepted, 96 tokens in 1.3 s                    (drafting 0.08 s, checking 1.18 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/32 19/24 16/19 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12683 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814432618329800
+shadowzero serve: speculation: 177 passes (2 drafted by lookup), 379 of 505 drafted tokens accepted, 556 tokens in 6.8 s                    (drafting 0.54 s, checking 6.26 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 155/177 127/152 97/126 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 5770 tokens (0.22 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814446719292400
+shadowzero serve: speculation: 124 passes (6 drafted by lookup), 333 of 399 drafted tokens accepted, 457 tokens in 5.0 s                    (drafting 0.36 s, checking 4.60 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 113/124 103/110 90/102 8/10 8/8 6/8 5/6 0/0
+shadowzero serve: conversation snapshot of 2436 tokens (0.16 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814458785918200
+shadowzero serve: speculation: 53 passes (2 drafted by lookup), 95 of 149 drafted tokens accepted, 148 tokens in 2.1 s                    (drafting 0.16 s, checking 1.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 41/53 31/38 23/31 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 4887 tokens (0.20 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814466978094300
+shadowzero serve: speculation: 23 passes (6 drafted by lookup), 69 of 89 drafted tokens accepted, 92 tokens in 1.0 s                    (drafting 0.05 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/23 19/20 16/18 4/5 4/4 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 7510 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814474595787600
+shadowzero serve: speculation: 14 passes (7 drafted by lookup), 46 of 56 drafted tokens accepted, 60 tokens in 0.6 s                    (drafting 0.02 s, checking 0.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/14 11/13 11/11 4/4 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 8186 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814481071339900
+shadowzero serve: speculation: 19 passes (7 drafted by lookup), 50 of 63 drafted tokens accepted, 69 tokens in 0.8 s                    (drafting 0.04 s, checking 0.72 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/19 15/18 12/15 5/6 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10475 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814487692366200
+shadowzero serve: speculation: 15 passes (10 drafted by lookup), 50 of 70 drafted tokens accepted, 65 tokens in 0.7 s                    (drafting 0.01 s, checking 0.65 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 14/15 12/13 10/11 5/5 3/5 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 12745 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814494912261400
+shadowzero serve: speculation: 23 passes (6 drafted by lookup), 71 of 84 drafted tokens accepted, 94 tokens in 1.0 s                    (drafting 0.05 s, checking 0.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/23 16/18 14/15 6/6 5/6 5/5 5/5 0/0
+shadowzero serve: conversation snapshot of 9588 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814503428787800
+shadowzero serve: speculation: 185 passes (2 drafted by lookup), 397 of 508 drafted tokens accepted, 582 tokens in 7.0 s                    (drafting 0.56 s, checking 6.43 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 158/185 130/149 109/127 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7433 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814517130119800
+shadowzero serve: speculation: 43 passes (4 drafted by lookup), 95 of 132 drafted tokens accepted, 138 tokens in 1.7 s                    (drafting 0.12 s, checking 1.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 39/43 29/39 24/29 3/4 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7649 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814527732905300
+shadowzero serve: the model ended its turn inside the think block after 69 tokens: the think block is closed and it goes on
+shadowzero serve: speculation: 30 passes (12 drafted by lookup), 77 of 114 drafted tokens accepted, 123 tokens in 1.4 s                    (drafting 0.06 s, checking 1.18 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/30 22/26 18/22 4/5 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 7878 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814531684815500
+shadowzero serve: speculation: 44 passes (4 drafted by lookup), 114 of 147 drafted tokens accepted, 158 tokens in 1.8 s                    (drafting 0.12 s, checking 1.66 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 42/44 36/42 32/36 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10164 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814539110799200
+shadowzero serve: speculation: 19 passes (5 drafted by lookup), 55 of 74 drafted tokens accepted, 74 tokens in 0.8 s                    (drafting 0.04 s, checking 0.78 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/19 14/17 10/13 4/4 4/4 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 11666 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814546085523800
+shadowzero serve: speculation: 23 passes (3 drafted by lookup), 60 of 82 drafted tokens accepted, 83 tokens in 1.0 s                    (drafting 0.06 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/23 18/19 15/18 3/4 2/3 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 13119 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814556432693100
+shadowzero serve: speculation: 138 passes (54 drafted by lookup), 519 of 623 drafted tokens accepted, 657 tokens in 6.2 s                    (drafting 0.26 s, checking 5.90 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 126/138 115/125 105/115 48/51 44/47 41/43 40/41 0/0
+shadowzero serve: conversation snapshot of 7034 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814569053823300
+shadowzero serve: speculation: 25 passes (7 drafted by lookup), 63 of 87 drafted tokens accepted, 88 tokens in 1.0 s                    (drafting 0.06 s, checking 0.99 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/25 19/21 15/18 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 9834 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814579977222300
+shadowzero serve: speculation: 35 passes (5 drafted by lookup), 59 of 98 drafted tokens accepted, 94 tokens in 1.3 s                    (drafting 0.10 s, checking 1.23 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/35 21/25 12/20 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9975 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814587099020400
+shadowzero serve: speculation: 14 passes (4 drafted by lookup), 47 of 57 drafted tokens accepted, 61 tokens in 0.6 s                    (drafting 0.03 s, checking 0.57 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/14 13/13 11/12 4/4 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 12294 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814593378484800
+shadowzero serve: speculation: 17 passes (7 drafted by lookup), 66 of 80 drafted tokens accepted, 83 tokens in 0.8 s                    (drafting 0.03 s, checking 0.74 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/17 16/17 14/16 7/7 4/6 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 11006 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814602401701500
+shadowzero serve: speculation: 110 passes (54 drafted by lookup), 549 of 600 drafted tokens accepted, 659 tokens in 5.3 s                    (drafting 0.17 s, checking 5.15 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 108/110 105/108 99/104 64/68 60/60 58/60 55/58 0/0
+shadowzero serve: conversation snapshot of 8287 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814614800373700
+shadowzero serve: speculation: 23 passes (2 drafted by lookup), 59 of 75 drafted tokens accepted, 82 tokens in 1.0 s                    (drafting 0.06 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/23 18/21 16/17 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8399 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814624840391100
+shadowzero serve: speculation: 15 passes (6 drafted by lookup), 37 of 61 drafted tokens accepted, 52 tokens in 0.7 s                    (drafting 0.03 s, checking 0.62 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 10/15 10/10 9/10 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 11261 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814631468623300
+shadowzero serve: speculation: 29 passes (6 drafted by lookup), 67 of 98 drafted tokens accepted, 96 tokens in 1.2 s                    (drafting 0.07 s, checking 1.10 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/29 18/24 14/18 3/3 3/3 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 13241 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814642137829500
+shadowzero serve: speculation: 112 passes (52 drafted by lookup), 587 of 607 drafted tokens accepted, 699 tokens in 5.5 s                    (drafting 0.18 s, checking 5.35 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 109/112 109/109 106/109 69/70 67/67 64/65 63/64 0/0
+shadowzero serve: conversation snapshot of 9038 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814655069420100
+shadowzero serve: speculation: 38 passes (8 drafted by lookup), 91 of 121 drafted tokens accepted, 129 tokens in 1.5 s                    (drafting 0.09 s, checking 1.42 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 29/38 24/27 20/23 5/5 5/5 4/5 4/4 0/0
+shadowzero serve: conversation snapshot of 9073 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814665955572700
+shadowzero serve: speculation: 17 passes (5 drafted by lookup), 25 of 44 drafted tokens accepted, 42 tokens in 0.7 s                    (drafting 0.04 s, checking 0.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 11/17 8/11 6/6 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9109 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814667800921300
+shadowzero serve: speculation: 18 passes (2 drafted by lookup), 34 of 47 drafted tokens accepted, 52 tokens in 0.7 s                    (drafting 0.05 s, checking 0.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 14/18 12/13 8/12 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9251 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814669887639600
+shadowzero serve: speculation: 145 passes (10 drafted by lookup), 348 of 453 drafted tokens accepted, 493 tokens in 5.8 s                    (drafting 0.41 s, checking 5.35 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 127/145 104/124 88/101 8/8 7/8 7/7 7/7 0/0
+shadowzero serve: conversation snapshot of 10127 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814680606239600
+shadowzero serve: speculation: 13 passes (6 drafted by lookup), 39 of 50 drafted tokens accepted, 52 tokens in 0.6 s                    (drafting 0.02 s, checking 0.54 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 12/13 10/12 9/10 4/4 4/4 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 12487 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814687287212100
+shadowzero serve: speculation: 21 passes (3 drafted by lookup), 63 of 86 drafted tokens accepted, 84 tokens in 0.9 s                    (drafting 0.06 s, checking 0.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/21 17/20 16/17 4/5 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 9632 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814695623474800
+shadowzero serve: speculation: 137 passes (53 drafted by lookup), 625 of 692 drafted tokens accepted, 762 tokens in 6.5 s                    (drafting 0.25 s, checking 6.24 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 131/137 123/130 118/123 68/69 63/64 61/63 61/61 0/0
+shadowzero serve: conversation snapshot of 9211 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814709360835000
+shadowzero serve: speculation: 21 passes (6 drafted by lookup), 40 of 71 drafted tokens accepted, 61 tokens in 0.9 s                    (drafting 0.05 s, checking 0.84 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/21 13/15 10/13 1/2 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9268 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814719749582600
+shadowzero serve: speculation: 45 passes (9 drafted by lookup), 71 of 108 drafted tokens accepted, 116 tokens in 1.7 s                    (drafting 0.11 s, checking 1.53 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 34/45 24/28 13/20 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11534 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814727317925100
+shadowzero serve: speculation: 61 passes (4 drafted by lookup), 114 of 186 drafted tokens accepted, 175 tokens in 2.4 s                    (drafting 0.18 s, checking 2.21 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 46/61 33/45 24/29 4/5 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 13128 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814739073326300
+shadowzero serve: speculation: 163 passes (60 drafted by lookup), 747 of 800 drafted tokens accepted, 910 tokens in 7.6 s                    (drafting 0.31 s, checking 7.28 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 157/163 149/157 144/149 78/81 74/74 73/74 72/73 0/0
+shadowzero serve: conversation snapshot of 8632 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814753738356900
+shadowzero serve: speculation: 25 passes (10 drafted by lookup), 66 of 100 drafted tokens accepted, 91 tokens in 1.1 s                    (drafting 0.05 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/25 16/18 16/16 4/5 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 10823 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814765250450700
+shadowzero serve: speculation: 23 passes (3 drafted by lookup), 43 of 71 drafted tokens accepted, 66 tokens in 0.9 s                    (drafting 0.06 s, checking 0.84 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/23 15/16 12/15 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10879 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814771961502000
+shadowzero serve: speculation: 43 passes (7 drafted by lookup), 87 of 110 drafted tokens accepted, 130 tokens in 1.6 s                    (drafting 0.11 s, checking 1.48 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 38/43 27/33 22/25 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10995 tokens (0.32 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814778458199400
+shadowzero serve: speculation: 35 passes (7 drafted by lookup), 106 of 139 drafted tokens accepted, 141 tokens in 1.5 s                    (drafting 0.09 s, checking 1.41 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 33/35 31/32 26/31 6/8 4/6 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 11182 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814784876899800
+shadowzero serve: speculation: 22 passes (3 drafted by lookup), 45 of 60 drafted tokens accepted, 67 tokens in 0.9 s                    (drafting 0.06 s, checking 0.78 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/22 13/16 10/12 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 13368 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814791668747300
+shadowzero serve: speculation: 23 passes (4 drafted by lookup), 59 of 79 drafted tokens accepted, 82 tokens in 1.0 s                    (drafting 0.06 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/23 17/20 13/17 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10184 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795814800193705700
+shadowzero serve: speculation: 168 passes (40 drafted by lookup), 588 of 678 drafted tokens accepted, 756 tokens in 7.3 s                    (drafting 0.39 s, checking 6.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 157/168 148/157 138/147 40/43 35/38 35/35 35/35 0/0
+shadowzero serve: conversation snapshot of 7788 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814814806977600
+shadowzero serve: speculation: 28 passes (8 drafted by lookup), 96 of 114 drafted tokens accepted, 124 tokens in 1.2 s                    (drafting 0.06 s, checking 1.15 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/28 26/26 24/26 6/7 5/6 4/5 4/4 0/0
+shadowzero serve: conversation snapshot of 7844 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814825121532300
+shadowzero serve: speculation: 13 passes (5 drafted by lookup), 39 of 57 drafted tokens accepted, 52 tokens in 0.6 s                    (drafting 0.03 s, checking 0.55 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 11/13 10/11 8/10 3/4 3/3 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 10707 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814831831111400
+shadowzero serve: speculation: 26 passes (13 drafted by lookup), 56 of 89 drafted tokens accepted, 82 tokens in 1.1 s                    (drafting 0.04 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/26 15/20 13/15 8/9 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13924 tokens (0.38 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814840167647200
+shadowzero serve: speculation: 35 passes (1 drafted by lookup), 77 of 109 drafted tokens accepted, 112 tokens in 1.4 s                    (drafting 0.10 s, checking 1.25 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/35 26/30 20/26 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 2876 tokens (0.17 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814848889040500
+shadowzero serve: speculation: 20 passes (2 drafted by lookup), 47 of 69 drafted tokens accepted, 67 tokens in 0.8 s                    (drafting 0.05 s, checking 0.77 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 17/17 13/16 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 5335 tokens (0.21 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814855956651500
+shadowzero serve: speculation: 32 passes (6 drafted by lookup), 75 of 106 drafted tokens accepted, 107 tokens in 1.3 s                    (drafting 0.08 s, checking 1.20 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/32 19/24 15/19 5/5 4/5 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 7963 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814863865489100
+shadowzero serve: speculation: 19 passes (6 drafted by lookup), 56 of 75 drafted tokens accepted, 75 tokens in 0.8 s                    (drafting 0.04 s, checking 0.76 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 15/19 12/14 12/12 5/5 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 8660 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814870607865400
+shadowzero serve: speculation: 14 passes (4 drafted by lookup), 38 of 58 drafted tokens accepted, 52 tokens in 0.6 s                    (drafting 0.03 s, checking 0.59 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 11/14 9/10 9/9 3/3 2/3 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 10958 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814877092821700
+shadowzero serve: speculation: 103 passes (4 drafted by lookup), 142 of 246 drafted tokens accepted, 245 tokens in 3.8 s                    (drafting 0.31 s, checking 3.42 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 71/103 42/66 29/36 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13328 tokens (0.37 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814887454861900
+shadowzero serve: speculation: 173 passes (4 drafted by lookup), 319 of 472 drafted tokens accepted, 492 tokens in 6.6 s                    (drafting 0.53 s, checking 6.02 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 138/173 102/130 76/101 1/1 1/1 1/1 0/1 0/0
+shadowzero serve: conversation snapshot of 6136 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814901162986400
+shadowzero serve: speculation: 48 passes (3 drafted by lookup), 91 of 137 drafted tokens accepted, 139 tokens in 1.9 s                    (drafting 0.14 s, checking 1.71 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/48 28/34 22/27 2/2 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8235 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814909720863400
+shadowzero serve: speculation: 29 passes (15 drafted by lookup), 52 of 82 drafted tokens accepted, 81 tokens in 1.1 s                    (drafting 0.05 s, checking 1.02 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/29 16/21 15/16 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10556 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814917236053700
+shadowzero serve: speculation: 33 passes (13 drafted by lookup), 63 of 103 drafted tokens accepted, 96 tokens in 1.3 s                    (drafting 0.06 s, checking 1.21 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/33 18/23 13/16 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 12212 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814924746033600
+shadowzero serve: speculation: 215 passes (6 drafted by lookup), 402 of 583 drafted tokens accepted, 617 tokens in 8.1 s                    (drafting 0.65 s, checking 7.39 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 175/215 120/163 96/114 4/4 3/4 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 12697 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814938216090300
+shadowzero serve: speculation: 69 passes (1 drafted by lookup), 124 of 183 drafted tokens accepted, 193 tokens in 2.6 s                    (drafting 0.21 s, checking 2.39 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 52/69 40/51 32/38 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 4139 tokens (0.19 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814947147455000
+shadowzero serve: speculation: 35 passes (2 drafted by lookup), 61 of 98 drafted tokens accepted, 96 tokens in 1.3 s                    (drafting 0.10 s, checking 1.23 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/35 21/25 15/21 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 6507 tokens (0.24 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814954374514500
+shadowzero serve: speculation: 60 passes (11 drafted by lookup), 83 of 166 drafted tokens accepted, 143 tokens in 2.2 s                    (drafting 0.16 s, checking 2.08 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 43/60 23/38 16/22 1/1 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9144 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814963363800600
+shadowzero serve: speculation: 22 passes (6 drafted by lookup), 66 of 85 drafted tokens accepted, 88 tokens in 0.9 s                    (drafting 0.05 s, checking 0.86 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/22 16/19 13/15 5/5 4/5 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 9440 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814970146901400
+shadowzero serve: speculation: 40 passes (8 drafted by lookup), 117 of 143 drafted tokens accepted, 157 tokens in 1.6 s                    (drafting 0.10 s, checking 1.53 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/40 31/34 26/31 7/7 6/7 6/6 5/6 0/0
+shadowzero serve: conversation snapshot of 11923 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814977651613100
+shadowzero serve: speculation: 129 passes (6 drafted by lookup), 178 of 339 drafted tokens accepted, 307 tokens in 4.8 s                    (drafting 0.40 s, checking 4.43 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 90/129 53/84 35/51 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7148 tokens (0.25 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814990057593900
+shadowzero serve: speculation: 44 passes (2 drafted by lookup), 107 of 121 drafted tokens accepted, 151 tokens in 1.7 s                    (drafting 0.13 s, checking 1.55 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 39/44 30/34 26/27 3/3 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 9914 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795814998784927800
+shadowzero serve: speculation: 28 passes (15 drafted by lookup), 55 of 107 drafted tokens accepted, 83 tokens in 1.2 s                    (drafting 0.04 s, checking 1.11 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/28 18/23 13/17 1/1 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 12524 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815006883714000
+shadowzero serve: speculation: 122 passes (5 drafted by lookup), 207 of 357 drafted tokens accepted, 329 tokens in 4.8 s                    (drafting 0.38 s, checking 4.36 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 100/122 64/96 39/62 1/3 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 7579 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815019566137900
+shadowzero serve: speculation: 27 passes (12 drafted by lookup), 63 of 101 drafted tokens accepted, 90 tokens in 1.1 s                    (drafting 0.05 s, checking 1.09 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/27 19/23 16/18 2/3 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 10859 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815028026182500
+shadowzero serve: speculation: 159 passes (2 drafted by lookup), 322 of 451 drafted tokens accepted, 481 tokens in 6.1 s                    (drafting 0.49 s, checking 5.64 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 132/159 100/127 83/100 2/2 2/2 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 5397 tokens (0.21 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815041302060000
+shadowzero serve: speculation: 14 passes (1 drafted by lookup), 36 of 50 drafted tokens accepted, 50 tokens in 0.6 s                    (drafting 0.04 s, checking 0.57 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/14 11/13 11/11 1/2 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 7778 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815047801564600
+shadowzero serve: speculation: 46 passes (9 drafted by lookup), 74 of 126 drafted tokens accepted, 120 tokens in 1.7 s                    (drafting 0.12 s, checking 1.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 34/46 22/29 18/21 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9492 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815055748972400
+shadowzero serve: speculation: 28 passes (3 drafted by lookup), 66 of 88 drafted tokens accepted, 94 tokens in 1.1 s                    (drafting 0.08 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/28 18/21 18/18 2/4 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 11128 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815062722352600
+shadowzero serve: speculation: 112 passes (6 drafted by lookup), 250 of 353 drafted tokens accepted, 362 tokens in 4.5 s                    (drafting 0.33 s, checking 4.13 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 96/112 79/93 63/78 4/5 3/4 3/3 2/3 0/0
+shadowzero serve: conversation snapshot of 6149 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815074712517900
+shadowzero serve: speculation: 26 passes (4 drafted by lookup), 54 of 70 drafted tokens accepted, 80 tokens in 1.0 s                    (drafting 0.07 s, checking 0.95 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/26 16/21 15/16 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8529 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815081629408600
+shadowzero serve: speculation: 56 passes (8 drafted by lookup), 100 of 152 drafted tokens accepted, 156 tokens in 2.1 s                    (drafting 0.15 s, checking 1.95 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 42/56 34/41 24/30 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8774 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815089560286000
+shadowzero serve: speculation: 22 passes (8 drafted by lookup), 68 of 96 drafted tokens accepted, 90 tokens in 1.0 s                    (drafting 0.04 s, checking 0.93 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/22 17/18 16/17 4/6 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 11294 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815096395129600
+shadowzero serve: speculation: 31 passes (8 drafted by lookup), 62 of 89 drafted tokens accepted, 93 tokens in 1.2 s                    (drafting 0.07 s, checking 1.12 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/31 19/24 14/18 2/2 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 13616 tokens (0.37 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815104384796600
+shadowzero serve: speculation: 128 passes (7 drafted by lookup), 261 of 371 drafted tokens accepted, 389 tokens in 5.0 s                    (drafting 0.38 s, checking 4.57 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 104/128 81/103 66/81 3/3 3/3 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 6937 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815117355369300
+shadowzero serve: speculation: 28 passes (3 drafted by lookup), 59 of 76 drafted tokens accepted, 87 tokens in 1.1 s                    (drafting 0.08 s, checking 1.00 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/28 19/23 15/19 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9168 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815124801518400
+shadowzero serve: speculation: 35 passes (15 drafted by lookup), 62 of 111 drafted tokens accepted, 97 tokens in 1.4 s                    (drafting 0.06 s, checking 1.28 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 28/35 16/25 14/16 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11047 tokens (0.32 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815132701651200
+shadowzero serve: speculation: 151 passes (10 drafted by lookup), 324 of 460 drafted tokens accepted, 475 tokens in 6.0 s                    (drafting 0.44 s, checking 5.53 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 125/151 88/119 74/87 10/11 9/10 9/9 9/9 0/0
+shadowzero serve: conversation snapshot of 7731 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815147654418800
+shadowzero serve: speculation: 35 passes (2 drafted by lookup), 60 of 92 drafted tokens accepted, 95 tokens in 1.4 s                    (drafting 0.10 s, checking 1.25 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/35 20/22 15/20 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10639 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815155251564400
+shadowzero serve: speculation: 53 passes (5 drafted by lookup), 92 of 134 drafted tokens accepted, 145 tokens in 2.0 s                    (drafting 0.15 s, checking 1.82 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 41/53 30/37 21/29 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13987 tokens (0.38 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815164565332700
+shadowzero serve: speculation: 93 passes (1 drafted by lookup), 157 of 244 drafted tokens accepted, 250 tokens in 3.5 s                    (drafting 0.29 s, checking 3.20 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 74/93 48/71 35/45 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 2876 tokens (0.17 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815173607038600
+shadowzero serve: speculation: 18 passes (2 drafted by lookup), 50 of 70 drafted tokens accepted, 68 tokens in 0.8 s                    (drafting 0.05 s, checking 0.74 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/18 16/18 15/16 1/2 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 5335 tokens (0.21 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815177833852000
+shadowzero serve: speculation: 36 passes (7 drafted by lookup), 74 of 104 drafted tokens accepted, 110 tokens in 1.4 s                    (drafting 0.09 s, checking 1.30 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/36 24/26 19/24 1/1 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8549 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815186135636600
+shadowzero serve: speculation: 20 passes (8 drafted by lookup), 55 of 67 drafted tokens accepted, 75 tokens in 0.8 s                    (drafting 0.04 s, checking 0.77 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/20 17/19 14/16 5/6 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10847 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815193807469000
+shadowzero serve: speculation: 42 passes (15 drafted by lookup), 85 of 135 drafted tokens accepted, 127 tokens in 1.6 s                    (drafting 0.08 s, checking 1.56 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/42 27/31 23/25 2/2 1/2 1/1 0/1 0/0
+shadowzero serve: conversation snapshot of 13206 tokens (0.37 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815202075081500
+shadowzero serve: speculation: 147 passes (3 drafted by lookup), 284 of 410 drafted tokens accepted, 431 tokens in 5.6 s                    (drafting 0.45 s, checking 5.17 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 122/147 89/117 73/89 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 5909 tokens (0.22 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815214754205400
+shadowzero serve: speculation: 27 passes (12 drafted by lookup), 65 of 96 drafted tokens accepted, 92 tokens in 1.1 s                    (drafting 0.05 s, checking 1.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/27 20/21 15/19 5/6 3/5 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8008 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815222494663600
+shadowzero serve: speculation: 26 passes (12 drafted by lookup), 57 of 99 drafted tokens accepted, 83 tokens in 1.1 s                    (drafting 0.04 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/26 16/18 14/15 5/5 2/5 1/2 1/1 0/0
+shadowzero serve: conversation snapshot of 10329 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815230020674200
+shadowzero serve: speculation: 69 passes (9 drafted by lookup), 133 of 199 drafted tokens accepted, 202 tokens in 2.7 s                    (drafting 0.19 s, checking 2.46 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 60/69 38/57 27/37 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 11914 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815238903056300
+shadowzero serve: speculation: 183 passes (3 drafted by lookup), 422 of 539 drafted tokens accepted, 605 tokens in 7.1 s                    (drafting 0.55 s, checking 6.56 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 160/183 138/160 115/134 3/4 3/3 2/3 1/2 0/0
+shadowzero serve: conversation snapshot of 5738 tokens (0.22 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815253075112800
+shadowzero serve: speculation: 28 passes (17 drafted by lookup), 53 of 118 drafted tokens accepted, 81 tokens in 1.2 s                    (drafting 0.04 s, checking 1.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/28 17/22 8/12 3/4 1/2 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 8199 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815260883668500
+shadowzero serve: speculation: 76 passes (14 drafted by lookup), 178 of 250 drafted tokens accepted, 254 tokens in 3.1 s                    (drafting 0.19 s, checking 2.85 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 64/76 60/62 44/59 4/7 2/4 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 8687 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815269762705500
+shadowzero serve: speculation: 32 passes (7 drafted by lookup), 64 of 102 drafted tokens accepted, 96 tokens in 1.3 s                    (drafting 0.08 s, checking 1.19 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/32 19/27 14/19 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11573 tokens (0.33 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815277309595900
+shadowzero serve: speculation: 186 passes (15 drafted by lookup), 461 of 602 drafted tokens accepted, 647 tokens in 7.5 s                    (drafting 0.53 s, checking 6.93 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 160/186 128/156 105/125 17/18 17/17 17/17 17/17 0/0
+shadowzero serve: conversation snapshot of 7825 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815292914549100
+shadowzero serve: speculation: 19 passes (8 drafted by lookup), 35 of 61 drafted tokens accepted, 54 tokens in 0.8 s                    (drafting 0.04 s, checking 0.72 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 13/19 11/13 10/11 1/1 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10165 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815301078669900
+shadowzero serve: speculation: 54 passes (11 drafted by lookup), 139 of 192 drafted tokens accepted, 193 tokens in 2.2 s                    (drafting 0.14 s, checking 2.04 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 47/54 39/46 30/38 6/9 6/6 6/6 5/6 0/0
+shadowzero serve: conversation snapshot of 10243 tokens (0.31 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815308985211800
+shadowzero serve: speculation: 54 passes (16 drafted by lookup), 84 of 134 drafted tokens accepted, 138 tokens in 2.0 s                    (drafting 0.12 s, checking 1.84 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 39/54 26/36 19/23 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 13083 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815316942917100
+shadowzero serve: speculation: 223 passes (19 drafted by lookup), 559 of 748 drafted tokens accepted, 782 tokens in 9.1 s                    (drafting 0.63 s, checking 8.40 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 196/223 158/190 133/156 21/25 18/21 17/18 16/17 0/0
+shadowzero serve: conversation snapshot of 8369 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815334521737300
+shadowzero serve: speculation: 34 passes (16 drafted by lookup), 52 of 94 drafted tokens accepted, 86 tokens in 1.3 s                    (drafting 0.06 s, checking 1.25 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 24/34 16/24 12/16 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11276 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815343272108900
+shadowzero serve: speculation: 54 passes (17 drafted by lookup), 96 of 162 drafted tokens accepted, 150 tokens in 2.1 s                    (drafting 0.12 s, checking 1.93 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/54 30/34 22/29 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 14244 tokens (0.39 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815352413717900
+shadowzero serve: speculation: 162 passes (37 drafted by lookup), 546 of 665 drafted tokens accepted, 708 tokens in 7.1 s                    (drafting 0.39 s, checking 6.66 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 141/162 125/141 106/121 45/47 43/45 43/43 43/43 0/0
+shadowzero serve: conversation snapshot of 9217 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815368451927300
+shadowzero serve: speculation: 26 passes (14 drafted by lookup), 50 of 76 drafted tokens accepted, 76 tokens in 1.0 s                    (drafting 0.04 s, checking 0.97 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/26 16/21 13/16 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11663 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815377228009500
+shadowzero serve: speculation: 26 passes (6 drafted by lookup), 66 of 102 drafted tokens accepted, 92 tokens in 1.1 s                    (drafting 0.06 s, checking 1.06 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/26 16/22 15/16 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: rolling context compacted 1 earlier turn(s)/output(s) to fit 17408-token window (0 B extra RAM)
+shadowzero serve: conversation snapshot of 12104 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815389360343000
+shadowzero serve: speculation: 195 passes (65 drafted by lookup), 631 of 814 drafted tokens accepted, 826 tokens in 8.5 s                    (drafting 0.41 s, checking 8.08 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 163/195 135/159 109/130 62/64 56/62 53/56 53/53 0/0
+shadowzero serve: conversation snapshot of 7093 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815405685455900
+shadowzero serve: speculation: 27 passes (13 drafted by lookup), 49 of 77 drafted tokens accepted, 76 tokens in 1.1 s                    (drafting 0.04 s, checking 1.00 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/27 17/22 9/13 1/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9404 tokens (0.29 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815412873495500
+shadowzero serve: speculation: 132 passes (47 drafted by lookup), 267 of 360 drafted tokens accepted, 399 tokens in 4.9 s                    (drafting 0.27 s, checking 4.64 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 103/132 89/97 75/86 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9898 tokens (0.30 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815423707308400
+shadowzero serve: speculation: 41 passes (21 drafted by lookup), 158 of 182 drafted tokens accepted, 199 tokens in 1.9 s                    (drafting 0.06 s, checking 1.79 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/41 33/35 27/31 16/16 16/16 15/16 15/15 0/0
+shadowzero serve: conversation snapshot of 10285 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815430653238200
+shadowzero serve: speculation: 18 passes (4 drafted by lookup), 67 of 82 drafted tokens accepted, 85 tokens in 0.8 s                    (drafting 0.04 s, checking 0.79 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/18 16/16 15/16 6/6 6/6 4/6 4/4 0/0
+shadowzero serve: conversation snapshot of 12870 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815437505544500
+shadowzero serve: speculation: 184 passes (16 drafted by lookup), 526 of 694 drafted tokens accepted, 710 tokens in 7.8 s                    (drafting 0.52 s, checking 7.25 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 155/184 137/152 117/133 33/39 29/33 28/29 27/28 0/0
+shadowzero serve: conversation snapshot of 7666 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815453569441000
+shadowzero serve: speculation: 40 passes (6 drafted by lookup), 75 of 111 drafted tokens accepted, 115 tokens in 1.6 s                    (drafting 0.11 s, checking 1.46 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/40 24/30 20/24 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9925 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815461287884300
+shadowzero serve: speculation: 25 passes (13 drafted by lookup), 63 of 92 drafted tokens accepted, 88 tokens in 1.0 s                    (drafting 0.04 s, checking 0.99 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/25 20/21 12/15 6/7 4/6 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11845 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815468918088200
+shadowzero serve: speculation: 28 passes (5 drafted by lookup), 79 of 114 drafted tokens accepted, 107 tokens in 1.2 s                    (drafting 0.07 s, checking 1.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/28 22/26 19/21 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: rolling context compacted 1 earlier turn(s)/output(s) to fit 17408-token window (0 B extra RAM)
+shadowzero serve: conversation snapshot of 12792 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815481576306400
+shadowzero serve: speculation: 184 passes (38 drafted by lookup), 573 of 714 drafted tokens accepted, 757 tokens in 7.8 s                    (drafting 0.45 s, checking 7.34 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 157/184 139/155 118/135 44/44 40/44 38/40 37/38 0/0
+shadowzero serve: conversation snapshot of 11188 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815499898513200
+shadowzero serve: speculation: 40 passes (1 drafted by lookup), 90 of 121 drafted tokens accepted, 130 tokens in 1.6 s                    (drafting 0.12 s, checking 1.46 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 34/40 26/34 25/26 2/2 1/2 1/1 1/1 0/0
+shadowzero serve: rolling context compacted 1 earlier turn(s)/output(s) to fit 17408-token window (0 B extra RAM)
+shadowzero serve: conversation snapshot of 11680 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815508462259900
+shadowzero serve: speculation: 178 passes (1 drafted by lookup), 415 of 511 drafted tokens accepted, 593 tokens in 7.0 s                    (drafting 0.54 s, checking 6.39 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 154/178 139/148 120/136 1/4 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 2436 tokens (0.16 GiB) in 0.05 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815522684495400
+shadowzero serve: speculation: 21 passes (2 drafted by lookup), 48 of 74 drafted tokens accepted, 69 tokens in 0.9 s                    (drafting 0.06 s, checking 0.83 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/21 17/18 13/16 0/1 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 4875 tokens (0.20 GiB) in 0.06 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815529784074800
+shadowzero serve: speculation: 31 passes (6 drafted by lookup), 73 of 108 drafted tokens accepted, 104 tokens in 1.3 s                    (drafting 0.08 s, checking 1.19 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 26/31 18/26 17/18 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 8069 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815537900356800
+shadowzero serve: speculation: 88 passes (1 drafted by lookup), 162 of 231 drafted tokens accepted, 250 tokens in 3.3 s                    (drafting 0.27 s, checking 3.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 69/88 56/64 37/53 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 8448 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815547178908600
+shadowzero serve: speculation: 16 passes (7 drafted by lookup), 37 of 65 drafted tokens accepted, 53 tokens in 0.7 s                    (drafting 0.03 s, checking 0.66 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 12/16 11/12 10/10 3/4 1/3 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 10726 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815553603551600
+shadowzero serve: speculation: 41 passes (4 drafted by lookup), 90 of 123 drafted tokens accepted, 131 tokens in 1.6 s                    (drafting 0.12 s, checking 1.47 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 33/41 28/33 20/26 4/4 2/4 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 13009 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815561859743100
+shadowzero serve: speculation: 47 passes (4 drafted by lookup), 99 of 144 drafted tokens accepted, 146 tokens in 1.8 s                    (drafting 0.13 s, checking 1.70 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 36/47 27/32 22/27 4/4 4/4 4/4 2/4 0/0
+shadowzero serve: conversation snapshot of 9294 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815571036430500
+shadowzero serve: speculation: 274 passes (46 drafted by lookup), 651 of 894 drafted tokens accepted, 925 tokens in 10.9 s                    (drafting 0.71 s, checking 10.14 s, rolling back 0.01 s)
+shadowzero serve: draft position right/tried: 232/274 183/219 143/178 42/49 19/20 18/19 14/18 0/0
+shadowzero serve: conversation snapshot of 7973 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815589013862600
+shadowzero serve: speculation: 33 passes (2 drafted by lookup), 86 of 107 drafted tokens accepted, 119 tokens in 1.4 s                    (drafting 0.09 s, checking 1.26 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 31/33 28/31 25/28 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 8111 tokens (0.27 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815599528283000
+shadowzero serve: speculation: 28 passes (15 drafted by lookup), 54 of 81 drafted tokens accepted, 82 tokens in 1.1 s                    (drafting 0.04 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/28 19/22 13/19 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 10411 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815606293943900
+shadowzero serve: speculation: 26 passes (1 drafted by lookup), 62 of 75 drafted tokens accepted, 88 tokens in 1.0 s                    (drafting 0.08 s, checking 0.93 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/26 18/22 15/18 2/2 2/2 1/2 1/1 0/0
+shadowzero serve: conversation snapshot of 10533 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815613068229700
+shadowzero serve: speculation: 30 passes (7 drafted by lookup), 66 of 102 drafted tokens accepted, 96 tokens in 1.2 s                    (drafting 0.07 s, checking 1.15 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/30 19/26 12/19 2/3 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 12035 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815619586407600
+shadowzero serve: speculation: 21 passes (9 drafted by lookup), 56 of 80 drafted tokens accepted, 77 tokens in 0.9 s                    (drafting 0.04 s, checking 0.84 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/21 15/19 12/15 5/5 5/5 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11248 tokens (0.33 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815628770889400
+shadowzero serve: speculation: 186 passes (75 drafted by lookup), 828 of 925 drafted tokens accepted, 1014 tokens in 8.7 s                    (drafting 0.34 s, checking 8.35 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 181/186 175/181 161/174 93/101 81/87 69/74 68/69 0/0
+shadowzero serve: conversation snapshot of 7785 tokens (0.26 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815644420524400
+shadowzero serve: speculation: 27 passes (5 drafted by lookup), 72 of 104 drafted tokens accepted, 99 tokens in 1.2 s                    (drafting 0.07 s, checking 1.10 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 25/27 17/22 15/17 4/6 4/4 4/4 3/4 0/0
+shadowzero serve: conversation snapshot of 10156 tokens (0.31 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815655577629800
+shadowzero serve: speculation: 64 passes (17 drafted by lookup), 133 of 187 drafted tokens accepted, 197 tokens in 2.5 s                    (drafting 0.15 s, checking 2.30 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 51/64 43/48 32/41 2/3 2/2 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 12956 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815664938270900
+shadowzero serve: speculation: 20 passes (3 drafted by lookup), 42 of 60 drafted tokens accepted, 62 tokens in 0.8 s                    (drafting 0.05 s, checking 0.75 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 14/17 11/14 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 12157 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815674579017200
+shadowzero serve: speculation: 159 passes (97 drafted by lookup), 900 of 958 drafted tokens accepted, 1059 tokens in 8.1 s                    (drafting 0.18 s, checking 7.87 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 157/159 154/157 148/154 118/120 113/116 106/107 104/106 0/0
+shadowzero serve: conversation snapshot of 6758 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815688930640600
+shadowzero serve: speculation: 23 passes (12 drafted by lookup), 45 of 66 drafted tokens accepted, 68 tokens in 0.9 s                    (drafting 0.03 s, checking 0.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/23 15/18 11/14 0/0 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9090 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815699220215300
+shadowzero serve: speculation: 30 passes (16 drafted by lookup), 61 of 97 drafted tokens accepted, 91 tokens in 1.2 s                    (drafting 0.04 s, checking 1.14 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 23/30 15/22 15/15 2/2 2/2 2/2 2/2 0/0
+shadowzero serve: conversation snapshot of 11835 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815707298080300
+shadowzero serve: speculation: 18 passes (4 drafted by lookup), 47 of 58 drafted tokens accepted, 65 tokens in 0.7 s                    (drafting 0.04 s, checking 0.69 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/18 15/17 12/15 3/3 0/0 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 11036 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815716205419600
+shadowzero serve: speculation: 169 passes (105 drafted by lookup), 935 of 1030 drafted tokens accepted, 1104 tokens in 8.7 s                    (drafting 0.19 s, checking 8.47 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 164/169 155/164 147/152 121/123 120/120 115/117 113/115 0/0
+shadowzero serve: conversation snapshot of 6773 tokens (0.24 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815731292595300
+shadowzero serve: speculation: 23 passes (10 drafted by lookup), 44 of 74 drafted tokens accepted, 67 tokens in 0.9 s                    (drafting 0.04 s, checking 0.89 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 16/23 15/16 12/13 1/3 0/1 0/0 0/0 0/0
+shadowzero serve: conversation snapshot of 9635 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815741812353200
+shadowzero serve: speculation: 43 passes (11 drafted by lookup), 73 of 134 drafted tokens accepted, 116 tokens in 1.7 s                    (drafting 0.10 s, checking 1.58 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 29/43 17/27 15/17 3/3 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 12520 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815750586326000
+shadowzero serve: speculation: 18 passes (2 drafted by lookup), 51 of 66 drafted tokens accepted, 69 tokens in 0.8 s                    (drafting 0.05 s, checking 0.71 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/18 15/17 15/15 1/2 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 11719 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815759888435700
+shadowzero serve: speculation: 189 passes (92 drafted by lookup), 994 of 1074 drafted tokens accepted, 1183 tokens in 9.4 s                    (drafting 0.29 s, checking 9.12 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 184/189 180/184 169/180 126/130 117/120 109/110 109/109 0/0
+shadowzero serve: conversation snapshot of 7015 tokens (0.25 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815775789730200
+shadowzero serve: speculation: 21 passes (3 drafted by lookup), 58 of 75 drafted tokens accepted, 79 tokens in 0.9 s                    (drafting 0.05 s, checking 0.87 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 19/21 17/19 15/17 2/2 2/2 2/2 1/2 0/0
+shadowzero serve: conversation snapshot of 9399 tokens (0.29 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815786279180800
+shadowzero serve: speculation: 25 passes (4 drafted by lookup), 61 of 91 drafted tokens accepted, 86 tokens in 1.1 s                    (drafting 0.07 s, checking 1.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/25 20/22 15/19 1/3 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12514 tokens (0.35 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815794420027100
+shadowzero serve: speculation: 31 passes (1 drafted by lookup), 70 of 92 drafted tokens accepted, 101 tokens in 1.3 s                    (drafting 0.09 s, checking 1.16 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 28/31 22/26 18/20 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 11711 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815804153924900
+shadowzero serve: speculation: 199 passes (91 drafted by lookup), 1077 of 1169 drafted tokens accepted, 1276 tokens in 10.1 s                    (drafting 0.32 s, checking 9.74 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 197/199 192/197 183/192 141/148 125/128 121/124 118/121 0/0
+shadowzero serve: conversation snapshot of 7360 tokens (0.25 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815821183712600
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 62 of 90 drafted tokens accepted, 82 tokens in 1.0 s                    (drafting 0.04 s, checking 0.91 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/20 17/18 16/17 4/6 3/3 2/3 2/2 0/0
+shadowzero serve: conversation snapshot of 9650 tokens (0.30 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815831810707800
+shadowzero serve: speculation: 25 passes (6 drafted by lookup), 68 of 99 drafted tokens accepted, 93 tokens in 1.1 s                    (drafting 0.06 s, checking 1.03 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 22/25 16/22 14/16 4/4 4/4 4/4 4/4 0/0
+shadowzero serve: conversation snapshot of 14223 tokens (0.38 GiB) in 0.11 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815840941258200
+shadowzero serve: speculation: 45 passes (1 drafted by lookup), 93 of 126 drafted tokens accepted, 138 tokens in 1.8 s                    (drafting 0.14 s, checking 1.61 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 38/45 29/34 24/29 1/1 1/1 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 13424 tokens (0.37 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815852344423900
+shadowzero serve: speculation: 209 passes (106 drafted by lookup), 1095 of 1199 drafted tokens accepted, 1304 tokens in 10.5 s                    (drafting 0.31 s, checking 10.14 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 205/209 200/205 187/198 135/143 126/128 121/122 121/121 0/0
+shadowzero serve: conversation snapshot of 8873 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815870301541400
+shadowzero serve: speculation: 20 passes (7 drafted by lookup), 61 of 89 drafted tokens accepted, 81 tokens in 0.9 s                    (drafting 0.04 s, checking 0.87 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 18/20 16/18 15/16 4/6 3/3 3/3 2/3 0/0
+shadowzero serve: conversation snapshot of 11083 tokens (0.32 GiB) in 0.09 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815881605153700
+shadowzero serve: speculation: 23 passes (4 drafted by lookup), 67 of 88 drafted tokens accepted, 90 tokens in 1.0 s                    (drafting 0.06 s, checking 0.95 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 21/23 18/21 16/17 3/4 3/3 3/3 3/3 0/0
+shadowzero serve: conversation snapshot of 12941 tokens (0.36 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815889227620700
+shadowzero serve: speculation: 21 passes (1 drafted by lookup), 56 of 73 drafted tokens accepted, 77 tokens in 0.9 s                    (drafting 0.06 s, checking 0.83 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 20/21 17/19 16/17 2/2 1/2 0/1 0/0 0/0
+shadowzero serve: conversation snapshot of 12145 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.3 top_k 20 top_p 0.95 min_p 0 repeat 1 presence 0 frequency 0 seed 1795815898775384900
+shadowzero serve: speculation: 206 passes (67 drafted by lookup), 885 of 962 drafted tokens accepted, 1091 tokens in 9.4 s                    (drafting 0.42 s, checking 9.01 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 199/206 191/199 178/190 82/84 79/80 78/79 78/78 0/0
+shadowzero serve: conversation snapshot of 5973 tokens (0.23 GiB) in 0.07 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815913755127300
+shadowzero serve: speculation: 20 passes (3 drafted by lookup), 63 of 92 drafted tokens accepted, 83 tokens in 0.9 s                    (drafting 0.05 s, checking 0.88 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 17/20 15/17 15/15 6/6 4/6 3/4 3/3 0/0
+shadowzero serve: conversation snapshot of 8860 tokens (0.28 GiB) in 0.08 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815923362483700
+shadowzero serve: speculation: 30 passes (4 drafted by lookup), 70 of 100 drafted tokens accepted, 100 tokens in 1.2 s                    (drafting 0.08 s, checking 1.15 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 27/30 21/27 18/21 1/3 1/1 1/1 1/1 0/0
+shadowzero serve: conversation snapshot of 12077 tokens (0.34 GiB) in 0.10 s; 4 kept
+shadowzero serve: sampling: temperature 0.6 top_k 20 top_p 0.95 min_p 0.05 repeat 1 presence 0 frequency 0 seed 1795815931800805000
+shadowzero serve: speculation: 138 passes (5 drafted by lookup), 349 of 432 drafted tokens accepted, 487 tokens in 5.5 s                    (drafting 0.40 s, checking 5.07 s, rolling back 0.00 s)
+shadowzero serve: draft position right/tried: 122/138 107/121 96/105 6/6 6/6 6/6 6/6 0/0

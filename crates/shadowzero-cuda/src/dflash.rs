@@ -44,6 +44,58 @@ pub struct DfTensor {
     pub cols: usize,
 }
 
+/// Sampled block proposal + candidate distributions (for lossless speculative rejection sampling).
+#[derive(Debug, Clone)]
+pub struct SampledDraft {
+    pub tokens: Vec<u32>,
+    pub max_probs: Vec<f32>,
+    pub cands: Vec<[u32; TOP_K]>,
+    pub q: Vec<[f32; TOP_K]>,
+}
+
+/// Parameters controlling temperature/nucleus/top-k sampling in a single DFlash draft round.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftSampleOpts {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub seed: u64,
+    pub gen_pos: usize,
+}
+
+/// Pre-resolved device pointer and geometry for a DFlash weight matrix.
+#[derive(Debug, Clone, Copy)]
+pub struct DfMatPtr {
+    pub ptr: u64,
+    pub q8: bool,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Pre-resolved attention weight pointers for one drafter layer in `dflash_observe`.
+#[derive(Debug, Clone, Copy)]
+pub struct DfLayerObserve {
+    pub k_proj: DfMatPtr,
+    pub v_proj: DfMatPtr,
+    pub k_norm: u64,
+}
+
+/// Cached device pointers resolved once at load so `dflash_observe` allocates nothing per step.
+#[derive(Debug, Clone, Copy)]
+pub struct DfObserveCache {
+    pub fc: DfMatPtr,
+    pub hidden_norm: u64,
+    pub layers: [DfLayerObserve; LAYERS],
+}
+
+/// Contiguous byte layout inside `DflashBufs::draft_pack`:
+/// `[out: 2 * BLOCK] [cand: BLOCK * TOP_K] [walk_q: BLOCK * TOP_K]` (in 4-byte words).
+pub const PACK_OUT_OFF: usize = 0;
+pub const PACK_CAND_OFF: usize = 2 * BLOCK * 4;
+pub const PACK_WALK_Q_OFF: usize = (2 * BLOCK + BLOCK * TOP_K) * 4;
+pub const PACK_TOTAL_BYTES: usize = (2 * BLOCK + 2 * BLOCK * TOP_K) * 4;
+
 /// The drafter's activations (BLOCK rows each unless said).
 pub struct DflashBufs<'c> {
     /// the main model's features for up to `feat_rows` positions (NFEAT floats each)
@@ -70,16 +122,34 @@ pub struct DflashBufs<'c> {
     /// final hidden (BLOCK x HIDDEN)
     pub hid: DeviceBuffer<'c>,
     pub hp: DeviceBuffer<'c>,
-    pub cand: DeviceBuffer<'c>,
     pub unary: DeviceBuffer<'c>,
-    pub out: DeviceBuffer<'c>,
-    /// dynamic metadata [n, floor_pos, anchor, 0] read by graphed *_p draft kernels
+    /// Contiguous packed output buffer: `[out | cand | walk_q]` (`PACK_TOTAL_BYTES`) for single-transfer D2H readback.
+    pub draft_pack: DeviceBuffer<'c>,
+    /// dynamic metadata [n, floor_pos, anchor, sampling...] read by graphed *_p draft kernels
     pub pos: DeviceBuffer<'c>,
+}
+
+impl DflashBufs<'_> {
+    #[inline]
+    pub fn out_ptr(&self) -> u64 {
+        self.draft_pack.ptr + PACK_OUT_OFF as u64
+    }
+
+    #[inline]
+    pub fn cand_ptr(&self) -> u64 {
+        self.draft_pack.ptr + PACK_CAND_OFF as u64
+    }
+
+    #[inline]
+    pub fn walk_q_ptr(&self) -> u64 {
+        self.draft_pack.ptr + PACK_WALK_Q_OFF as u64
+    }
 }
 
 pub struct DflashModel<'c> {
     pub weights: DeviceBuffer<'c>,
     pub tensors: HashMap<String, DfTensor>,
+    pub observe: DfObserveCache,
     pub bufs: DflashBufs<'c>,
     /// per layer: K and V rings (RING x KV_WIDTH floats)
     pub kring: Vec<DeviceBuffer<'c>>,
@@ -104,8 +174,8 @@ pub struct DflashModel<'c> {
     pub mask_emb: Option<Vec<f32>>,
     /// true after rows 1..BLOCK of `bufs.emb` hold `mask_emb`
     pub mask_uploaded: bool,
-    /// captured draft graphs keyed by `(slots, head_logits_ptr)` (`SHADOWZERO_DF_GRAPH=0` disables)
-    pub graphs: HashMap<(usize, u64), Graph<'c>>,
+    /// captured draft graphs keyed by `(slots, head_logits_ptr, sampled)` (`SHADOWZERO_DF_GRAPH=0` disables)
+    pub graphs: HashMap<(usize, u64, bool), Graph<'c>>,
     /// rounds drafted, drafted tokens, tokens the main model agreed with (the speculation loop)
     pub stats: (u64, u64, u64),
 }
@@ -118,7 +188,7 @@ pub struct DfConv<'c> {
     pub valid: usize,
     pub lo: usize,
     pub broken: bool,
-    pub graphs: HashMap<(usize, u64), Graph<'c>>,
+    pub graphs: HashMap<(usize, u64, bool), Graph<'c>>,
 }
 
 impl<'c> DflashModel<'c> {
@@ -149,9 +219,14 @@ impl<'c> DflashModel<'c> {
 /// BF16 weights (little-endian u16, rows of 32-multiples) as GGML Q8_0 blocks: an f16 scale then 32 int8, x = d * q.
 fn quantize_q8_0(bf16: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bf16.len() / 64 * 34);
-    for blk in bf16.chunks_exact(64) {
-        let x: Vec<f32> = blk.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect();
-        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let mut x = [0f32; 32];
+    for blk in bf16.as_chunks::<64>().0 {
+        let mut amax = 0f32;
+        for (dst, c) in x.iter_mut().zip(blk.as_chunks::<2>().0.iter()) {
+            let v = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+            *dst = v;
+            amax = amax.max(v.abs());
+        }
         let d = amax / 127.0;
         let id = if d == 0.0 { 0.0 } else { 1.0 / d };
         out.extend_from_slice(&shadowzero_model::half::f32_to_f16(d).to_le_bytes());
@@ -240,8 +315,10 @@ impl Json<'_> {
     }
 }
 
+type DfHeaderEntry = (String, Vec<usize>, (usize, usize));
+
 /// (name, shape, byte range in the data section) for each BF16 tensor of a safetensors file.
-fn parse_header(h: &[u8]) -> Result<Vec<(String, Vec<usize>, (usize, usize))>, String> {
+fn parse_header(h: &[u8]) -> Result<Vec<DfHeaderEntry>, String> {
     let mut j = Json { s: h, at: 0 };
     let mut out = vec![];
     j.eat(b'{')?;
@@ -295,7 +372,7 @@ impl<'c> DflashModel<'c> {
         f.read_exact(&mut head).map_err(|err| err.to_string())?;
         let entries = parse_header(&head)?;
         let data0 = 8 + hlen as u64;
-        let quantize = |name: &str, shape: &[usize]| q8 && shape.len() == 2 && shape[1] % 32 == 0 && name.ends_with(".weight")
+        let quantize = |name: &str, shape: &[usize]| q8 && shape.len() == 2 && shape[1].is_multiple_of(32) && name.ends_with(".weight")
             && !name.ends_with("norm.weight");
         let stored = |name: &str, shape: &[usize], bytes: usize| if quantize(name, shape) { bytes / 64 * 34 } else { bytes };
         let total: usize = entries.iter().map(|(n, s, r)| stored(n, s, r.1 - r.0).next_multiple_of(256)).sum();
@@ -350,25 +427,45 @@ impl<'c> DflashModel<'c> {
             u: a(BLOCK * FF)?,
             hid: a(BLOCK * HIDDEN)?,
             hp: a(BLOCK * RANK)?,
-            cand: a(BLOCK * TOP_K)?,
             unary: a(BLOCK * TOP_K)?,
-            out: a(2 * BLOCK)?,
-            pos: a(4)?,
+            draft_pack: ctx.alloc(PACK_TOTAL_BYTES).map_err(e)?,
+            pos: a(12)?,
         };
         let _ = cap;
         let draft_ids = match std::fs::read(dir.join("draft_vocab.bin")) {
             Ok(vb) if std::env::var("SHADOWZERO_DF_FULL_HEAD").is_err_and(|_| true) => {
-                let ids: Vec<u8> = vb.chunks_exact(4).flat_map(|c| c.to_vec()).collect();
+                let ids = &vb[..(vb.len() & !3)];
                 let d = ctx.alloc(ids.len()).map_err(e)?;
-                d.upload(&ids).map_err(e)?;
-                Some((d, vb.len() / 4))
+                d.upload(ids).map_err(e)?;
+                Some((d, ids.len() / 4))
             }
             _ => None,
+        };
+        let ptr_res = |name: &str| -> Result<u64, String> {
+            let t = tensors.get(name).ok_or_else(|| format!("dflash: {} has no tensor {name}", path.display()))?;
+            Ok(weights.ptr + t.offset as u64)
+        };
+        let mat = |name: &str| -> Result<DfMatPtr, String> {
+            let t = tensors.get(name).ok_or_else(|| format!("dflash: {} has no tensor {name}", path.display()))?;
+            Ok(DfMatPtr { ptr: weights.ptr + t.offset as u64, q8: t.q8, rows: t.rows, cols: t.cols })
+        };
+        let layer_obs = |i: usize| -> Result<DfLayerObserve, String> {
+            let p = format!("layers.{i}.self_attn");
+            Ok(DfLayerObserve {
+                k_proj: mat(&format!("{p}.k_proj.weight"))?,
+                v_proj: mat(&format!("{p}.v_proj.weight"))?,
+                k_norm: ptr_res(&format!("{p}.k_norm.weight"))?,
+            })
+        };
+        let observe = DfObserveCache {
+            fc: mat("fc.weight")?,
+            hidden_norm: ptr_res("hidden_norm.weight")?,
+            layers: [layer_obs(0)?, layer_obs(1)?, layer_obs(2)?, layer_obs(3)?, layer_obs(4)?],
         };
         let ring = |_| ctx.alloc(RING * KV_WIDTH * 4).map_err(e);
         let kring = (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?;
         let vring = (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { weights, tensors, bufs, kring, vring, valid: 0, lo: 0, broken: false, draft_ids, min_p: 0.0, prof: std::env::var("SHADOWZERO_DF_TIME").is_ok_and(|v| v == "1").then(Default::default), mask_emb: None, mask_uploaded: false, graphs: HashMap::new(), stats: (0, 0, 0) })
+        Ok(Self { weights, tensors, observe, bufs, kring, vring, valid: 0, lo: 0, broken: false, draft_ids, min_p: 0.0, prof: std::env::var("SHADOWZERO_DF_TIME").is_ok_and(|v| v == "1").then(Default::default), mask_emb: None, mask_uploaded: false, graphs: HashMap::new(), stats: (0, 0, 0) })
     }
 
     pub fn ptr(&self, name: &str) -> u64 {

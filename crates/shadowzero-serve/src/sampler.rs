@@ -47,6 +47,10 @@ pub struct Sampler {
     pub frequency_penalty: f32,
     pub seed: u64,
     scratch: Vec<f32>,
+    cand_buf: Vec<(f32, u32)>,
+    prob_buf: Vec<f64>,
+    target_buf: Vec<(u32, f64)>,
+    res_buf: Vec<(u32, f64)>,
 }
 
 impl Sampling {
@@ -76,6 +80,10 @@ impl Sampling {
             frequency_penalty: self.frequency_penalty.filter(|p| p.is_finite()).unwrap_or(0.0),
             seed: self.seed.unwrap_or(fallback_seed),
             scratch: Vec::new(),
+            cand_buf: Vec::with_capacity(64),
+            prob_buf: Vec::with_capacity(64),
+            target_buf: Vec::with_capacity(64),
+            res_buf: Vec::with_capacity(64),
         })
     }
 }
@@ -93,6 +101,11 @@ fn uniform(seed: u64, pos: usize) -> f64 {
     (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
+fn uniform_tagged(seed: u64, pos: usize, tag: u64) -> f64 {
+    let bits = splitmix64(splitmix64(seed) ^ (pos as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ tag);
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// How many of a row's largest logits the device hands over (`GpuSession::step_batch_verify_top`).
 pub const TOP_CANDIDATES: usize = 64;
 
@@ -107,9 +120,7 @@ pub fn argmax(v: &[f32]) -> u32 {
 }
 
 impl Sampler {
-    /// Draws the token for output position `pos` from `logits`; `generated` is every token of the reply so far (the penalties
-    /// look at its last `PENALTY_WINDOW`).  Deterministic in its arguments.
-    pub fn sample(&mut self, logits: &[f32], pos: usize, generated: &[u32]) -> u32 {
+    fn collect_cand(&mut self, logits: &[f32], generated: &[u32]) -> Option<f32> {
         let penalised = self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0;
         let src: &[f32] = if penalised && !generated.is_empty() {
             self.scratch.clear();
@@ -140,20 +151,40 @@ impl Sampler {
         };
         let max = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
-            return argmax(src);
+            return None;
         }
         // candidates: everything within 18 temperatures of the best (a probability under 2e-8 of it); a vocabulary of 250k
         // is not sorted for that
         let cut = max - 18.0 * self.temperature;
-        let mut cand: Vec<(f32, u32)> = Vec::with_capacity(512);
+        self.cand_buf.clear();
         for (i, &x) in src.iter().enumerate() {
             if x >= cut {
-                cand.push((x, i as u32));
+                self.cand_buf.push((x, i as u32));
             }
         }
-        cand.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
-        cand.truncate(self.top_k.max(1));
-        self.draw(cand, max, pos)
+        self.cand_buf.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        self.cand_buf.truncate(self.top_k.max(1));
+        Some(max)
+    }
+
+    fn collect_cand_top(&mut self, top: &[(f32, u32)]) -> Option<f32> {
+        let max = top[0].0;
+        if !max.is_finite() {
+            return None;
+        }
+        let cut = max - 18.0 * self.temperature;
+        self.cand_buf.clear();
+        self.cand_buf.extend(top.iter().copied().take_while(|&(x, _)| x >= cut).take(self.top_k.max(1)));
+        Some(max)
+    }
+
+    /// Draws the token for output position `pos` from `logits`; `generated` is every token of the reply so far (the penalties
+    /// look at its last `PENALTY_WINDOW`).  Deterministic in its arguments.
+    pub fn sample(&mut self, logits: &[f32], pos: usize, generated: &[u32]) -> u32 {
+        match self.collect_cand(logits, generated) {
+            Some(max) => self.draw_buf(max, pos),
+            None => argmax(logits),
+        }
     }
 
     /// Whether a draw can be made from a row's 64 largest logits (`sample_top`) and give what `sample` gives from the whole row: no penalties (they move logits of tokens anywhere in the
@@ -164,32 +195,26 @@ impl Sampler {
 
     /// `sample` from the `TOP_CANDIDATES` largest logits of the row (largest first, ties to the lower id: the device's `topk_rows`); the same draw as `sample` on the whole row while `top_ok`.
     pub fn sample_top(&mut self, top: &[(f32, u32)], pos: usize) -> u32 {
-        let max = top[0].0;
-        if !max.is_finite() {
-            return top[0].1;
+        match self.collect_cand_top(top) {
+            Some(max) => self.draw_buf(max, pos),
+            None => top[0].1,
         }
-        let cut = max - 18.0 * self.temperature;
-        let mut cand: Vec<(f32, u32)> = top.iter().copied().take_while(|&(x, _)| x >= cut).collect();
-        cand.truncate(self.top_k.max(1));
-        self.draw(cand, max, pos)
     }
 
-    /// The draw from the candidates (largest first): the softmax at the temperature, min-p, top-p, then the uniform number of (seed, position).
-    fn draw(&self, cand: Vec<(f32, u32)>, max: f32, pos: usize) -> u32 {
-        // softmax at the temperature (max subtracted)
+    fn filtered_raw_buf(&mut self, max: f32) -> (usize, f64) {
         let inv_t = 1.0 / self.temperature;
-        let mut probs: Vec<f64> = cand.iter().map(|&(x, _)| (((x - max) * inv_t) as f64).exp()).collect();
-        let total: f64 = probs.iter().sum();
-        for p in probs.iter_mut() {
+        self.prob_buf.clear();
+        self.prob_buf.extend(self.cand_buf.iter().map(|&(x, _)| (((x - max) * inv_t) as f64).exp()));
+        let total: f64 = self.prob_buf.iter().sum();
+        for p in self.prob_buf.iter_mut() {
             *p /= total;
         }
-        // min-p: drop what is under min_p of the best; top-p: the smallest head holding top_p of the mass
-        let floor = self.min_p as f64 * probs[0];
-        let mut keep = probs.iter().take_while(|&&p| p >= floor).count().max(1);
+        let floor = self.min_p as f64 * self.prob_buf[0];
+        let mut keep = self.prob_buf.iter().take_while(|&&p| p >= floor).count().max(1);
         if self.top_p < 1.0 {
             let mut acc = 0.0;
             let mut n = 0;
-            for &p in probs.iter().take(keep) {
+            for &p in self.prob_buf.iter().take(keep) {
                 acc += p;
                 n += 1;
                 if acc >= self.top_p as f64 {
@@ -198,15 +223,159 @@ impl Sampler {
             }
             keep = n.max(1);
         }
-        let mass: f64 = probs[..keep].iter().sum();
+        let mass: f64 = self.prob_buf[..keep].iter().sum();
+        (keep, mass)
+    }
+
+    fn fill_target_buf(&mut self, max: f32) {
+        let (keep, mass) = self.filtered_raw_buf(max);
+        self.target_buf.clear();
+        self.target_buf.extend(
+            self.cand_buf[..keep]
+                .iter()
+                .zip(self.prob_buf[..keep].iter())
+                .map(|(&(_, id), &p)| (id, p / mass)),
+        );
+    }
+
+    /// Normalized target probabilities after temperature, top-k, min-p, and top-p filtering from top-K logits.
+    pub fn target_probs_top(&mut self, top: &[(f32, u32)]) -> Vec<(u32, f64)> {
+        match self.collect_cand_top(top) {
+            Some(max) => {
+                self.fill_target_buf(max);
+                self.target_buf.clone()
+            }
+            None => vec![(top[0].1, 1.0)],
+        }
+    }
+
+    /// Normalized target probabilities after penalties, temperature, top-k, min-p, and top-p filtering from full logits.
+    pub fn target_probs(&mut self, logits: &[f32], generated: &[u32]) -> Vec<(u32, f64)> {
+        match self.collect_cand(logits, generated) {
+            Some(max) => {
+                self.fill_target_buf(max);
+                self.target_buf.clone()
+            }
+            None => vec![(argmax(logits), 1.0)],
+        }
+    }
+
+    fn verify_draft_slice(
+        res_buf: &mut Vec<(u32, f64)>,
+        seed: u64,
+        target_p: &[(u32, f64)],
+        draft_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> Result<(), u32> {
+        let p_d = target_p.iter().find(|&&(id, _)| id == draft_tok).map_or(0.0, |&(_, p)| p);
+        let q_d: f64 = draft_cands
+            .iter()
+            .zip(draft_q.iter())
+            .filter(|&(&c, _)| c == draft_tok)
+            .map(|(_, &q)| q as f64)
+            .sum();
+        let u_acc = uniform_tagged(seed, pos, 0x000A_11CE_0001);
+        if q_d > 0.0 && u_acc * q_d < p_d {
+            return Ok(());
+        }
+        res_buf.clear();
+        let mut res_mass = 0.0;
+        for &(id, p) in target_p {
+            let q_tok: f64 = draft_cands
+                .iter()
+                .zip(draft_q.iter())
+                .filter(|&(&c, _)| c == id)
+                .map(|(_, &q)| q as f64)
+                .sum();
+            let r = (p - q_tok).max(0.0);
+            if r > 0.0 {
+                res_buf.push((id, r));
+                res_mass += r;
+            }
+        }
+        let u_res = uniform_tagged(seed, pos, 0x0B0B_0002);
+        if res_mass > 1e-15 {
+            let mut u = u_res * res_mass;
+            for &(id, r) in res_buf.iter() {
+                if u < r {
+                    return Err(id);
+                }
+                u -= r;
+            }
+            return Err(res_buf.last().unwrap().0);
+        }
+        let mut u = u_res;
+        for &(id, p) in target_p {
+            if u < p {
+                return Err(id);
+            }
+            u -= p;
+        }
+        Err(target_p.last().unwrap().0)
+    }
+
+    /// Zero-allocation speculative rejection verification directly from top-K logits.
+    pub fn verify_draft_top(
+        &mut self,
+        top: &[(f32, u32)],
+        draft_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> Result<(), u32> {
+        if let Some(max) = self.collect_cand_top(top) {
+            self.fill_target_buf(max);
+        } else {
+            self.target_buf.clear();
+            self.target_buf.push((top[0].1, 1.0));
+        }
+        Self::verify_draft_slice(&mut self.res_buf, self.seed, &self.target_buf, draft_tok, draft_cands, draft_q, pos)
+    }
+
+    /// Zero-allocation speculative rejection verification directly from full vocabulary logits.
+    pub fn verify_draft_full(
+        &mut self,
+        logits: &[f32],
+        generated: &[u32],
+        draft_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> Result<(), u32> {
+        if let Some(max) = self.collect_cand(logits, generated) {
+            self.fill_target_buf(max);
+        } else {
+            self.target_buf.clear();
+            self.target_buf.push((argmax(logits), 1.0));
+        }
+        Self::verify_draft_slice(&mut self.res_buf, self.seed, &self.target_buf, draft_tok, draft_cands, draft_q, pos)
+    }
+
+    /// Lossless speculative rejection verification + residual resampling (`Ok(())` accepts `draft_tok`, `Err(tok)` emits replacement).
+    pub fn verify_draft(
+        &mut self,
+        target_p: &[(u32, f64)],
+        draft_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> Result<(), u32> {
+        Self::verify_draft_slice(&mut self.res_buf, self.seed, target_p, draft_tok, draft_cands, draft_q, pos)
+    }
+
+    /// The draw from `self.cand_buf` (largest first): the softmax at the temperature, min-p, top-p, then the uniform number of (seed, position).
+    fn draw_buf(&mut self, max: f32, pos: usize) -> u32 {
+        let (keep, mass) = self.filtered_raw_buf(max);
         let mut u = uniform(self.seed, pos) * mass;
         for k in 0..keep {
-            if u < probs[k] {
-                return cand[k].1;
+            if u < self.prob_buf[k] {
+                return self.cand_buf[k].1;
             }
-            u -= probs[k];
+            u -= self.prob_buf[k];
         }
-        cand[keep - 1].1
+        self.cand_buf[keep - 1].1
     }
 }
 
@@ -344,5 +513,52 @@ mod tests {
         let mut f = sampler(Sampling { temperature: Some(0.001), frequency_penalty: Some(0.06), seed: Some(1), ..Default::default() });
         assert_eq!(f.sample(&l, 1, &[3]), 3, "one occurrence of a small frequency penalty is not enough");
         assert_eq!(f.sample(&l, 1, &[3, 3, 3]), 4);
+    }
+
+    #[test]
+    fn speculative_rejection_sampling_is_lossless() {
+        let mut sm = sampler(Sampling { temperature: Some(1.0), top_k: Some(64), top_p: Some(1.0), seed: Some(12345), ..Default::default() });
+        let target_p = vec![(10u32, 0.50f64), (20, 0.30), (30, 0.15), (40, 0.05)];
+        let mut draft_cands = [0u32; 16];
+        let mut draft_q = [0.0f32; 16];
+        draft_cands[0] = 10; draft_q[0] = 0.25;
+        draft_cands[1] = 20; draft_q[1] = 0.50;
+        draft_cands[2] = 30; draft_q[2] = 0.20;
+        draft_cands[3] = 40; draft_q[3] = 0.05;
+
+        let n = 100_000usize;
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut accepted = 0usize;
+        for pos in 0..n {
+            // Draw draft token deterministically from draft_q using independent tag
+            let u = uniform_tagged(999, pos, 0xD4AF7);
+            let mut acc = 0.0f64;
+            let mut d = draft_cands[3];
+            for idx in 0..4 {
+                acc += draft_q[idx] as f64;
+                if u < acc {
+                    d = draft_cands[idx];
+                    break;
+                }
+            }
+            let out = match sm.verify_draft(&target_p, d, &draft_cands, &draft_q, pos) {
+                Ok(()) => {
+                    accepted += 1;
+                    d
+                }
+                Err(repl) => repl,
+            };
+            *counts.entry(out).or_insert(0) += 1;
+        }
+        // Theoretical expected acceptance = sum_x min(p(x), q(x)) = 0.25 + 0.30 + 0.15 + 0.05 = 0.75
+        let acc_rate = accepted as f64 / n as f64;
+        assert!((acc_rate - 0.75).abs() < 0.01, "expected accept ~0.75, got {acc_rate}");
+        for &(id, p) in &target_p {
+            let emp = *counts.get(&id).unwrap_or(&0) as f64 / n as f64;
+            assert!((emp - p).abs() < 0.008, "token {id}: expected marginal {p}, got {emp}");
+        }
+        // Edge check: when penalised and non-finite, collect_cand handles cleanly
+        let bad = vec![f32::NEG_INFINITY; 16];
+        assert_eq!(sm.target_probs(&bad, &[]), vec![(0, 1.0)]);
     }
 }

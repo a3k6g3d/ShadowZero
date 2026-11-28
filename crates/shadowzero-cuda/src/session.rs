@@ -593,6 +593,7 @@ pub struct GpuSession<'c, 'm> {
     cap: usize,
     pub trace: Option<BTreeMap<String, Vec<f32>>>,
     pub stop_after: Option<usize>,
+    pub(super) hook: Option<crate::steer::ResidualHook<'c>>,
     /// Bytes of weights uploaded to the device at the start, and expert slices uploaded per use since.
     pub resident_bytes: usize,
     pub expert_uploads: usize,
@@ -1004,6 +1005,99 @@ fn fetch_first() -> bool {
 fn route_f32_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SHADOWZERO_ROUTE_F32").is_ok_and(|v| v == "0"))
+}
+
+fn rope_f32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ROPE_F32").is_ok_and(|v| v == "0"))
+}
+
+fn att_f32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ATT_F32").is_ok_and(|v| v == "0"))
+}
+
+fn att_tcd_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_ATT_TCD").is_ok_and(|v| v == "1"))
+}
+
+fn att_hb() -> usize {
+    static HB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HB.get_or_init(|| std::env::var("SHADOWZERO_ATT_HB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, 8))
+}
+
+fn sel_time_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_SEL_TIME").is_ok_and(|v| v == "1"))
+}
+
+fn sel_cpu_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_SEL_CPU").is_ok_and(|v| v == "1"))
+}
+
+fn idx_f32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_IDX_F32").is_ok_and(|v| v == "0"))
+}
+
+fn idx_v2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_IDX_V2").is_ok_and(|v| v == "0"))
+}
+
+fn att_v2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ATT_V2").is_ok_and(|v| v == "0"))
+}
+
+fn att_v3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SHADOWZERO_ATT_V3").is_ok_and(|v| v == "0"))
+}
+
+fn att_tc_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SHADOWZERO_ATT_TC").ok().as_deref() {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    })
+}
+
+fn stage_time_level() -> u8 {
+    static LVL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LVL.get_or_init(|| match std::env::var("SHADOWZERO_STAGE_TIME").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => 0,
+    })
+}
+
+fn route_uniform_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1"))
+}
+
+fn route_1t_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1"))
+}
+
+fn devplan_check_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SHADOWZERO_DEVPLAN_CHECK").ok().as_deref() {
+        None => 0,
+        Some("1") => 2,
+        Some(_) => 1,
+    })
+}
+
+fn moe_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOWZERO_MOE_STATS").is_ok_and(|v| v == "1"))
 }
 
 /// `SHADOWZERO_NCU_RANGE=from:n` (STATUS 108): for Nsight Compute started with `--profile-from-start off`: the driver's profiler range covers batched passes of 2..=`MAX_VERIFY` rows number
@@ -3390,6 +3484,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             ctx, m, mvp, ex3, exl3_rot, head_proxy, fw, w, v, b, bb, replay, dscr, mmq, mmq_y, mmq_y_tag: std::cell::Cell::new((0, 0, 0, 0, 0)), fused,
             rparts: Vec::new(), bb_sig: 0, logits_last: false, sub_last: true, sub_first: true,
             devplan: tiers.tensor_prompt && !std::env::var("SHADOWZERO_PREFILL_DEVPLAN").is_ok_and(|v| v == "0"), dp_tidx, dp_cnt, dp_gstart, dp_copied, dp_copied_dirty: false, dp_eaddr, res_eaddr, dp_lay, kv_regions, kv_host, kv_q8, hc_q8: hc_q8_ok, kv_row_bytes, kv_extra: None, kv_extra_reg, vmm_pool: Vec::new(), prompt_hint: 0, kv_rows: 0, kv_halves: false, router_bias: std::env::var("SHADOWZERO_ROUTER_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), batch_scratch, delta, attn, ple_state, ple_tickets: std::collections::VecDeque::new(), tokens: vec![], layers, layers_in: None, layers_out: None, peer: None, reset_tokens: vec![], pictures: vec![], rope_tab: None, rope_on: false, cap, trace: None, stop_after: None,
+            hook: crate::steer::ResidualHook::from_env(ctx, c.hidden, layers)?,
             resident_bytes, expert_uploads: 0, cache, ram, copy_stream, copy_stream2, copy_ev2, copy_event, staging,
             pending: vec![], routing: RoutingCounts::new(c.n_layer, c.n_expert),
             prof: std::env::var("SHADOWZERO_PROFILE").is_ok_and(|v| v == "1")
@@ -4914,7 +5009,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.mark("embedding");
 
         let graphs = self.graphs_on && self.trace.is_none() && self.stop_after.is_none() && self.prof.is_none()
-            && self.prefetch.is_none() && self.pregate.is_none() && self.cache.slots > 0;
+            && self.hook.is_none() && self.prefetch.is_none() && self.pregate.is_none() && self.cache.slots > 0;
         let mut rn_ready = false;
         for l in lo..hi {
             if self.stop_after == Some(l) {
@@ -4965,6 +5060,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 rn_ready = true;
             }
             self.rec(format!("layer{l}.out"), self.b.r.ptr, h * cs);
+            let step_pos = self.tokens.len().saturating_sub(1);
+            if self.apply_residual_hook(l, self.b.r.ptr, 1, step_pos) {
+                rn_ready = false;
+            }
             if self.df_feat().is_some() {
                 self.df_capture(l, self.b.r.ptr, 1);
             }
@@ -5046,6 +5145,48 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     }
 
     /// The hyper-connection read: u (and g, with `inject`) from the streams r.
+    /// Applies opt-in residual tracing (`SHADOWZERO_TRACE_RES`) and/or additive steering (`SHADOWZERO_STEER`)
+    /// after layer `l` outputs `m` rows at `r_ptr`. Returns `true` if `r_ptr` was modified.
+    fn apply_residual_hook(&mut self, l: usize, r_ptr: u64, m: usize, pos0: usize) -> bool {
+        let Some(mut hook) = self.hook.take() else { return false };
+        let c = &self.m.cfg;
+        let (h, cs) = (c.hidden, c.streams);
+        if hook.traces(l) {
+            if let Ok(tbuf_ptr) = hook.ensure_trace_buf(self.ctx, m) {
+                self.k2(
+                    "df_capture",
+                    (h as u32).div_ceil(256),
+                    m as u32,
+                    256,
+                    &[Arg::Ptr(r_ptr), Arg::Ptr(tbuf_ptr), Arg::U32(0), Arg::U32(h as u32), Arg::U32(cs as u32), Arg::U32(h as u32)],
+                );
+                let mut bytes = vec![0u8; m * h * 4];
+                self.download(tbuf_ptr, &mut bytes);
+                let vals = floats(&bytes);
+                if let Some(writer) = hook.trace_out.as_mut() {
+                    for j in 0..m {
+                        let row_slice = &vals[j * h..(j + 1) * h];
+                        let _ = writer.append(l, pos0 + j, row_slice);
+                    }
+                }
+            }
+        }
+        let steered = if let Some((vec_ptr, scale)) = hook.steer_for(l) {
+            self.k2(
+                "steer_residual",
+                (h as u32).div_ceil(256),
+                m as u32,
+                256,
+                &[Arg::Ptr(r_ptr), Arg::Ptr(vec_ptr), Arg::F32(scale), Arg::U32(h as u32), Arg::U32(cs as u32)],
+            );
+            true
+        } else {
+            false
+        };
+        self.hook = Some(hook);
+        steered
+    }
+
     fn hc_read(&self, p: &str, inject: bool, skip_norm: bool) {
         let b = &self.b;
         if !skip_norm {
@@ -5858,7 +5999,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 self.staging = Some(r);
             }
         }
-        if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1") {
+        if stage_time_level() == 1 {
             eprintln!("LEND long {long} pipe {pipe} big {big} kv_lent {kv_lent}: {} of {} slots lent (n {n}, need {} for the pipeline), want {:.2} GiB", self.cache.slots - s0, self.cache.slots, 2 * self.m.cfg.n_expert, want as f64 / 1073741824.0);
         }
         let t_lend_pin = t_lend0.elapsed().as_secs_f64();
@@ -6024,7 +6165,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 }
             }
             self.fv_regs[p].register(self.ctx, self.fv.as_ref().unwrap(), &pieces).unwrap_or_else(|e| panic!("file views: {e}"));
-            if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1") {
+            if stage_time_level() == 1 {
                 eprintln!("FV L{l}: {} pieces, event wait {:.1} ms, release {:.1} ms, map+register {:.1} ms ({} ranges)", pieces.len(), t_sync.as_secs_f64() * 1e3,
                           (t_rel - t_sync).as_secs_f64() * 1e3, (t_fv.elapsed() - t_rel).as_secs_f64() * 1e3, self.fv_regs[p].len());
             }
@@ -6086,7 +6227,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         } else {
             let t_up = std::time::Instant::now();
             self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, stream);
-            if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "3") {
+            if stage_time_level() == 3 {
                 eprintln!("STAGECOPY L{l}: read wait {:.1} ms, build {:.1} ms, upload_batch {:.1} ms ({} pieces, {} file experts of {} bytes)", t_rw.as_secs_f64() * 1e3,
                           (t_up - t_sc).as_secs_f64() * 1e3 - t_rw.as_secs_f64() * 1e3, t_up.elapsed().as_secs_f64() * 1e3, dsts.len(),
                           self.sp.as_ref().unwrap().at[rb].len(), total);
@@ -6122,7 +6263,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             ev.record(None).unwrap();
             ev.synchronize().unwrap();
         }
-        let stage_time = std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1");
+        let stage_time = stage_time_level() == 1;
         heap_check("moe_staged start");
         let t_start = std::time::Instant::now();
         // the copy of layer l + 1 is queued behind layer l's experts (it overlaps them); `SHADOWZERO_STAGE_LEAD=2`: layer l + 2's is queued there instead and waits
@@ -6178,7 +6319,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
             let t2 = t0.elapsed();
             self.stage_pipe_read(l + 2);
-            if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "3") {
+            if stage_time_level() == 3 {
                 eprintln!("HOSTWAIT L{l}: stage_copy({}) incl. read wait {:.1} ms, buf_done wait {:.1} ms, read submit {:.1} ms", l + 1, t1.as_secs_f64() * 1e3,
                           (t2 - t1).as_secs_f64() * 1e3, (t0.elapsed() - t2).as_secs_f64() * 1e3);
             }
@@ -6401,7 +6542,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 }
             }
         }
-        if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1") {
+        if stage_time_level() == 1 {
             eprintln!("BIGBATCH lent {} slots ({:.2} GiB), halves {:.2} GiB, ranges {} ({:.2} GiB), rows {rows} of cap {cap}, pass {total} rows",
                       lent.n, (lent.n * self.cache.slot_bytes) as f64 / 1073741824.0, halves as f64 / 1073741824.0,
                       ranges.len(), ranges.iter().map(|r| r.1 - r.0).sum::<u64>() as f64 / 1073741824.0);
@@ -7918,7 +8059,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let t_embed = t_pass.elapsed().as_secs_f64();
         let mut logs: Vec<Vec<u16>> = vec![vec![]; m];
         let graphs = self.graphs_on && self.trace.is_none() && self.stop_after.is_none() && self.prof.is_none()
-            && self.prefetch.is_none() && self.pregate.is_none() && self.cache.slots > 0
+            && self.hook.is_none() && self.prefetch.is_none() && self.pregate.is_none() && self.cache.slots > 0
             // `SHADOWZERO_BATCH_GRAPHS=1`: CUDA graphs for the prompt path (off by default since 2026-11-07).  A graph is keyed by buffer addresses and row counts, which a new prompt mostly
             // changes, so a long prompt instantiates ~500 (18 ms each) and a repeated shape then runs 10% faster (follow-up of 5,609 tokens: 481-509 against 444-451 tok/s,
             // docs/STATUS.md 2026-11-05 (30)); a new prompt ties at 0.5k-9.6k tokens and loses 10% at 15k (A-B-B-A, STATUS 58).
@@ -8090,6 +8231,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     self.hc_write_batch(next.as_deref(), m);
                 }
                 rn_ready = next.is_some();
+                if self.apply_residual_hook(l, self.bb.r.ptr, m, p0) {
+                    rn_ready = false;
+                }
                 if self.df_feat().is_some() && self.df_feat_ok && (!sub_mode || si + 1 == subs.len()) {
                     // the drafter looks back 2,048 positions: the last sub-chunk's features are the ones kept
                     self.df_capture(l, self.bb.r.ptr, m);
@@ -8391,7 +8535,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             return;
         };
         let wptr = self.w.get(name).unwrap_or_else(|| panic!("{name} is not resident")).ptr;
-        if ty == "F32" && m >= 16 && std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1") {
+        if ty == "F32" && m >= 16 && stage_time_level() == 1 {
             eprintln!("F32 mv_cols {name} rows {rows} cols {} m {m}", t.dims[0]);
         }
         static MMA_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8844,12 +8988,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let bb = &self.bb;
             let at = self.attn[l].as_ref().unwrap();
             let qgk = if self.kv_q8 {
-                if std::env::var("SHADOWZERO_ROPE_F32").is_ok_and(|v| v == "0") {
+                if !rope_f32_on() {
                     "head_norm_rope_qgk_rows_q8"
                 } else {
                     self.nk("head_norm_rope_qgk_rows_q8", "head_norm_rope_qgk_rows_fq8")
                 }
-            } else if std::env::var("SHADOWZERO_ROPE_F32").is_ok_and(|v| v == "0") {
+            } else if !rope_f32_on() {
                 "head_norm_rope_qgk_rows"
             } else {
                 self.nk("head_norm_rope_qgk_rows", "head_norm_rope_qgk_rows_f")
@@ -8868,15 +9012,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let jt = (0..m).find(|&j| (p0 + j + 1) / ratio > keep).unwrap_or(m);
             // the first positions attend every earlier token: float scores and sums with the key loads shared over `hb` heads a block (`SHADOWZERO_ATT_F32=0`: the double kernel,
             // a block a head); the float scratch holds twice the rows
-            let dense_f32 = self.tensor_prompt && !std::env::var("SHADOWZERO_ATT_F32").is_ok_and(|v| v == "0");
+            let dense_f32 = self.tensor_prompt && att_f32_on();
             let dense_rows = if dense_f32 { 2 * ATT_ROWS } else { ATT_ROWS };
             for j0 in (0..jt).step_by(dense_rows) {
                 let n = (jt - j0).min(dense_rows);
                 if dense_f32 {
                     let group = nh / nkv;
                     // the scores on the tensor cores (`SHADOWZERO_ATT_TCD=1`, fp16 inputs; the block's heads are the product's 8 columns): docs/STATUS.md 2026-11-06 (52)
-                    let tcd = hd % 16 == 0 && hd <= 256 && std::env::var("SHADOWZERO_ATT_TCD").is_ok_and(|v| v == "1");
-                    let hb = if tcd { 8.min(group) } else { std::env::var("SHADOWZERO_ATT_HB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, 8).min(group) };
+                    let tcd = hd % 16 == 0 && hd <= 256 && att_tcd_on();
+                    let hb = if tcd { 8.min(group) } else { att_hb().min(group) };
                     let dk = match (self.kv_q8, tcd) {
                         (true, true) => "attention_group_dense_rows_tc_q8",
                         (true, false) => "attention_group_dense_rows_f32_q8",
@@ -8902,9 +9046,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let sstride = self.cap / ratio + 1;
             let tstride = c.idx_budget + ratio;
             let idx_heads = c.idx_heads;
-            let sel_time = std::env::var("SHADOWZERO_SEL_TIME").is_ok_and(|v| v == "1");
+            let sel_time = sel_time_on();
             // `SHADOWZERO_SEL_CPU=1`: the host selects (download, select_nth, upload per group), as before
-            let sel_cpu = std::env::var("SHADOWZERO_SEL_CPU").is_ok_and(|v| v == "1");
+            let sel_cpu = sel_cpu_on();
             let (mut t_launch, mut t_down, mut t_cpu, mut t_up, mut groups) = (0f64, 0f64, 0f64, 0f64, 0usize);
             let t_all = std::time::Instant::now();
             let mut j = jt;
@@ -8919,9 +9063,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 let max_nb = (p0 + e) / ratio;
                 // float dot products (with `--tensor-prompt`; `SHADOWZERO_IDX_F32=0` keeps the double ones that the card's FP64 rate bounds): a tie while the copies paced the
                 // pass, +2-7% with the device planner (docs/STATUS.md 2026-11-04), at the cost of a different (not a worse) reply
-                let idx_kernel = if self.tensor_prompt && !std::env::var("SHADOWZERO_IDX_F32").is_ok_and(|v| v == "0") { "index_scores_rows_f32" } else { "index_scores_rows" };
+                let idx_kernel = if self.tensor_prompt && idx_f32_on() { "index_scores_rows_f32" } else { "index_scores_rows" };
                 // register-blocked (4 rows, 2 key blocks a thread; the same scores bit for bit): `SHADOWZERO_IDX_V2=0` keeps the one-thread-a-block kernel
-                if idx_kernel == "index_scores_rows_f32" && idx_heads <= 4 && id % 4 == 0 && id <= 256 && !std::env::var("SHADOWZERO_IDX_V2").is_ok_and(|v| v == "0") {
+                if idx_kernel == "index_scores_rows_f32" && idx_heads <= 4 && id % 4 == 0 && id <= 256 && idx_v2_on() {
                     self.k2("index_scores_rows_f32v2", (max_nb as u32).div_ceil(256), (e - j).div_ceil(4) as u32, 128, &[
                         Arg::Ptr(bb.sel_iqn.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(bb.sel_scores.ptr), Arg::U32((p0 + j + 1) as u32),
                         Arg::U32(ratio as u32), Arg::U32(idx_heads as u32), Arg::U32(id as u32), Arg::U32(iqd as u32),
@@ -8985,17 +9129,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         Arg::U32(hd as u32), Arg::U32(group as u32), Arg::U32(nh as u32)];
                     if hd % 16 == 0 && hd <= 256 {
                         // the heads of a GQA group share each position's K and V reads, `hb` of them a block
-                        let hb = std::env::var("SHADOWZERO_ATT_HB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, 8).min(group);
+                        let hb = att_hb().min(group);
                         // float scores, softmax and weighted sum (with `--tensor-prompt`; `SHADOWZERO_ATT_F32=0` keeps the double kernel, FP64-bound at 74% of the pipe): a tie while the
                         // copies paced the pass, +2-7% with the device planner (docs/STATUS.md 2026-11-04)
-                        let f32_on = self.tensor_prompt && !std::env::var("SHADOWZERO_ATT_F32").is_ok_and(|v| v == "0");
+                        let f32_on = self.tensor_prompt && att_f32_on();
                         // the profile-built kernel (4 heads a block, 4 tokens a thread, shuffles, exp folded into the weighted sum): `SHADOWZERO_ATT_V2=0` keeps the first float kernel
-                        let v2 = f32_on && !std::env::var("SHADOWZERO_ATT_V2").is_ok_and(|v| v == "0");
+                        let v2 = f32_on && att_v2_on();
                         // all of the KV group's heads in one block: K and V are read once for the group, not once for each 4 heads (`SHADOWZERO_ATT_V3=0` off): +3.2-3.8%
-                        let v3 = v2 && group <= 12 && !std::env::var("SHADOWZERO_ATT_V3").is_ok_and(|v| v == "0");
+                        let v3 = v2 && group <= 12 && att_v3_on();
                         // the scores on the tensor cores (fp16 inputs, fp32 sums; `SHADOWZERO_ATT_TC=0` keeps the fp32 FMA scores): docs/STATUS.md 2026-11-06 (50)
-                        let tcv = std::env::var("SHADOWZERO_ATT_TC").ok();
-                        let tc = v3 && tcv.as_deref() != Some("0");
+                        let tc_mode = att_tc_mode();
+                        let tc = v3 && tc_mode != 0;
                         if self.kv_q8 {
                             if v3 {
                                 let mut a = args.to_vec();
@@ -9009,7 +9153,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                             let mut a = args.to_vec();
                             a.push(Arg::U32(hb as u32));
                             // `SHADOWZERO_ATT_TC=2`: the weighted sum on the tensor cores as well (STATUS 2026-11-06 (51))
-                            let tc2 = tc && hd == 256 && tcv.as_deref() == Some("2");
+                            let tc2 = tc && hd == 256 && tc_mode == 2;
                             let kernel = if tc2 { "attention_group_sel_rows_tc2" } else if tc { "attention_group_sel_rows_tc" } else if v3 { "attention_group_sel_rows_v3" } else if v2 { "attention_group_sel_rows_v2" } else if f32_on { "attention_group_sel_rows_f32" } else { "attention_group_sel_rows" };
                             let hb = if v3 { group } else if v2 { 4 } else { hb };
                             self.k2(kernel, (nkv * group.div_ceil(hb)) as u32, n as u32, 256, &a);
@@ -9047,7 +9191,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// Whether this pass's MoE is routed and planned on the device (`SHADOWZERO_PREFILL_DEVPLAN=1`): a long prompt's staged pass, plain routing, the tensor-core expert kernels.
     fn dev_plan_ok(&self, m: usize, infos: &[TensorInfo]) -> bool {
-        if std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "2") {
+        if stage_time_level() == 2 {
             eprintln!("DEVPLAN? devplan {} sp {} m {} bias {} cpu {} pipe {} accept {} vres {} replay {} rlog {} mma {}", self.devplan, self.sp.is_some(), m, self.router_bias, self.cpu.is_some(),
                       self.pipe_active, self.accept_moe, self.verify_resident, self.replay.on.get(), self.route_log.is_some(), self.mma_experts_ok(infos));
         }
@@ -9066,11 +9210,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             Arg::Ptr(self.bb.rl.ptr), Arg::Ptr(tidx_ptr), Arg::Ptr(weights_ptr), Arg::Ptr(cnt_ptr),
             Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32),
         ];
-        if std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1") {
+        if route_uniform_on() {
             self.k1("route_uniform_rows", m * k, &route_args);
-        } else if std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1") {
+        } else if route_1t_on() {
             self.k1("route_topk_rows_1t", m, &route_args);
-        } else if self.tensor_prompt && route_f32_on() && std::env::var_os("SHADOWZERO_DEVPLAN_CHECK").is_none() {
+        } else if self.tensor_prompt && route_f32_on() && devplan_check_mode() == 0 {
             self.k("route_topk_rows_f32", m.div_ceil(8) as u32, 256, &route_args);
         } else {
             self.k("route_topk_rows", m.div_ceil(8) as u32, 256, &route_args);
@@ -9123,7 +9267,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.k("plan_fill", ne as u32, 256, &[Arg::Ptr(self.dp_tidx.ptr), Arg::Ptr(self.dp_cnt.ptr), Arg::Ptr(self.dp_gstart.ptr), Arg::Ptr(self.dp_copied.ptr), Arg::Ptr(self.dp_eaddr.ptr),
                                               Arg::Ptr(gt), Arg::U32(ne as u32), Arg::U32(k as u32), Arg::U32(m as u32), Arg::U32(g as u32), Arg::U32((self.rows * k) as u32),
                                               Arg::U32(a0 as u32), Arg::U32(a1 as u32), Arg::U32(r0 as u32), Arg::U32(r1 as u32), Arg::U32(chunk_n as u32)]);
-        if std::env::var("SHADOWZERO_MOE_STATS").is_ok_and(|v| v == "1") {
+        if moe_stats_on() {
             // debugging: the pass's per-expert token counts and what they make of the groups (one line a layer)
             self.ctx.synchronize().unwrap();
             let mut cb = vec![0u8; ne * 4];
@@ -9138,7 +9282,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             eprintln!("MOE-STATS L{l} m={m}: pairs {} active {active} groups {groups} (resident {res_groups}) fill {:.0}% count min/p25/p50/p75/max {}/{}/{}/{}/{}",
                       m * k, 100.0 * (m * k) as f64 / padded.max(1) as f64, sorted[0], sorted[ne / 4], sorted[ne / 2], sorted[3 * ne / 4], sorted[ne - 1]);
         }
-        if std::env::var("SHADOWZERO_DEVPLAN_CHECK").is_ok_and(|v| v == "1") {
+        if devplan_check_mode() == 2 {
             // debugging: the host's routing of the same logits against the device's
             self.ctx.synchronize().unwrap();
             let mut lb = vec![0u8; m * ne * 4];
@@ -9429,8 +9573,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let (k, ne) = (c.n_expert_used, c.n_expert);
         static SMALL_PLAN_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let small_plan = m <= MAX_VERIFY && m * k <= 128 && chunk_n == 8
-            && !std::env::var("SHADOWZERO_ROUTE_UNIFORM").is_ok_and(|v| v == "1")
-            && !std::env::var("SHADOWZERO_ROUTE_1T").is_ok_and(|v| v == "1")
+            && !route_uniform_on()
+            && !route_1t_on()
             && *SMALL_PLAN_ON.get_or_init(|| !std::env::var("SHADOWZERO_RES_SMALL_PLAN").is_ok_and(|v| v == "0"));
         let g = if small_plan { m * k } else { (m * k).min(ne + (m * k).div_ceil(chunk_n)).max(1) };
         let rec = 4 * (1 + 2 * chunk_n);
@@ -9800,7 +9944,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if self.sp.is_some() && m > MAX_VERIFY && !cpu_pending && (infos[0].ty.exl3().is_none() || exl3_groups_on()) {
             let t_pre = t_woke.elapsed();
             self.moe_staged(l, m, Some(&tops), infos, sizes, names);
-            if m >= 2048 && std::env::var("SHADOWZERO_STAGE_TIME").is_ok_and(|v| v == "1") {
+            if m >= 2048 && stage_time_level() == 1 {
                 eprintln!("HOST L{l} m={m}: after the logits arrived: conversion {:.1} ms, route+bookkeeping+plan prep {:.1} ms, moe_staged {:.1} ms (GPU has only the shared expert meanwhile)",
                           t_routed0.as_secs_f64() * 1e3, (t_pre - t_routed0).as_secs_f64() * 1e3, (t_woke.elapsed() - t_pre).as_secs_f64() * 1e3);
             }
@@ -10456,6 +10600,20 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.k1("ple_conv_step", ch, &[Arg::Ptr(b.gvn.ptr), Arg::Ptr(self.ple_state.ptr),
                                       Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))), Arg::Ptr(b.gv.ptr), Arg::U32(ch as u32),
                                       Arg::U32(c.ple_conv_k as u32), Arg::U32(c.ple_ngram as u32)]);
+    }
+}
+
+impl GpuSession<'_, '_> {
+    /// Combines routing counts across this session and any peer GPU stages without double-counting `tokens`.
+    pub fn routing_merged(&self) -> RoutingCounts {
+        let mut out = self.routing.clone();
+        if let Some(p) = self.peer.as_deref() {
+            let pr = p.routing_merged();
+            for (dst, src) in out.count.iter_mut().zip(&pr.count) {
+                *dst += *src;
+            }
+        }
+        out
     }
 }
 

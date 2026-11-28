@@ -163,7 +163,7 @@ fn read_state_header(path: &Path, model_id: u64) -> Option<(Vec<u32>, Vec<Piece>
     }
     let mut t = vec![0u8; n * 4];
     f.read_exact(&mut t).ok()?;
-    let tokens: Vec<u32> = t.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let tokens: Vec<u32> = t.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let np = rd_u64(&mut f)? as usize;
     if np > (1 << 20) {
         return None;
@@ -218,8 +218,9 @@ impl ConvDisk {
         let lock = Self::lock(&dir, lock_wait)?;
         Self::tidy_root(root, model_id);
         // everything this directory holds: whole files are indexed, the rest goes
+        type CstEntry = (PathBuf, Vec<u32>, Vec<Piece>, u64, u64);
         let mut index = Index::default();
-        let mut states: Vec<(PathBuf, Vec<u32>, Vec<Piece>, u64, u64)> = vec![];
+        let mut states: Vec<CstEntry> = vec![];
         for e in std::fs::read_dir(&dir).ok()?.flatten() {
             let p = e.path();
             let Ok(md) = e.metadata() else { continue };

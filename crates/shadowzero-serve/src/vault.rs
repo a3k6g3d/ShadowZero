@@ -117,7 +117,7 @@ pub fn with_project<R>(project: Option<String>, f: impl FnOnce() -> R) -> R {
 
 /// The vault folder of a project: its name made safe for a folder, or `General`.
 pub fn folder_for_project(name: Option<&str>) -> String {
-    name.and_then(|n| clean_name(n)).unwrap_or_else(|| DEFAULT_FOLDER.to_string())
+    name.and_then(clean_name).unwrap_or_else(|| DEFAULT_FOLDER.to_string())
 }
 
 // ---- names

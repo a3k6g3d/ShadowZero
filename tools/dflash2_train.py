@@ -42,6 +42,9 @@ ap.add_argument("--eval-only", action="store_true")
 ap.add_argument("--eval-all", action="store_true", help="with --eval-only: every conversation, not the last tenth")
 ap.add_argument("--cpu", action="store_true")
 ap.add_argument("--max-seqs", type=int, default=0)
+ap.add_argument("--val-data", default=None, help="optional comma-separated dirs for held-out validation")
+ap.add_argument("--eval-every", type=int, default=250)
+ap.add_argument("--domain-weight", type=float, default=0.5, help="sampling probability for first dir in --data when --val-data is set and multiple dirs are given")
 args = ap.parse_args()
 dev = "cpu" if args.cpu or not torch.cuda.is_available() else "cuda"
 wdt = torch.float32 if dev == "cpu" else torch.bfloat16
@@ -260,7 +263,7 @@ def load_table(path, rows=248320):
     out = torch.empty(rows, H, dtype=wdt, device=dev)
     mm = np.memmap(path, dtype="<f4", mode="r", shape=(rows, H))
     for s in range(0, rows, 16384):
-        out[s:s + 16384] = torch.from_numpy(np.asarray(mm[s:s + 16384])).to(dev, wdt)
+        out[s:s + 16384] = torch.from_numpy(np.array(mm[s:s + 16384], copy=True)).to(dev, wdt)
     return out
 
 
@@ -341,6 +344,13 @@ def evaluate(model, emb_table, head, data, n_per_seq=24, seqs=None):
     return model_acc / total, slot_hit / slot_n
 
 
+def snapshot_lora(model):
+    return {
+        k: (A.detach().cpu().clone(), B.detach().cpu().clone())
+        for k, (A, B) in model.lora.items()
+    }
+
+
 def merge(model, path_in, path_out):
     out = {}
     with safe_open(path_in, "pt") as f:
@@ -355,14 +365,36 @@ def merge(model, path_in, path_out):
 
 def main():
     t0 = time.time()
-    data = load_sequences(args.data, args.max_seqs, args.maxlen)
+    data_dirs = [d.strip() for d in args.data.split(",") if d.strip()]
+    domain_seqs = None
+    general_seqs = None
+    if args.val_data:
+        val = load_sequences(args.val_data, 0, args.maxlen)
+        if len(data_dirs) > 1 and 0.0 < args.domain_weight < 1.0:
+            domain_seqs = load_sequences(data_dirs[0], 0, args.maxlen)
+            general_seqs = load_sequences(",".join(data_dirs[1:]), args.max_seqs, args.maxlen)
+            train = domain_seqs + general_seqs
+        else:
+            train = load_sequences(args.data, args.max_seqs, args.maxlen)
+        data = train + val
+    else:
+        data = load_sequences(args.data, args.max_seqs, args.maxlen)
+        nval = max(4, len(data) // 10)
+        train, val = data[:-nval], data[-nval:]
+        if args.eval_all:
+            val = data
+    if args.val_data and args.eval_only and args.eval_all:
+        val = load_sequences(args.val_data, 0, args.maxlen)
     tot = sum(len(t) for t, _, _ in data)
-    print(f"{len(data)} conversations, {tot} tokens ({time.time() - t0:.0f} s)", flush=True)
-    nval = max(4, len(data) // 10)
-    train, val = data[:-nval], data[-nval:]
-    if args.eval_all:
-        val = data
-    tdir = args.tables or args.data
+    if domain_seqs is not None:
+        print(
+            f"{len(train)} train ({len(domain_seqs)} domain @ w={args.domain_weight:.2f}, "
+            f"{len(general_seqs)} general) + {len(val)} val conversations, {tot} tokens ({time.time() - t0:.0f} s)",
+            flush=True,
+        )
+    else:
+        print(f"{len(data)} conversations, {tot} tokens ({time.time() - t0:.0f} s)", flush=True)
+    tdir = args.tables or data_dirs[0]
     emb_table = load_table(f"{tdir}/token_embd.f32")
     head = load_table(f"{tdir}/output.f32")
     model = Drafter(f"{args.model}/model.safetensors", args.rank)
@@ -380,7 +412,11 @@ def main():
             g_["lr"] = args.lr * sched(step)
         lc = ls = 0.0
         for _ in range(args.accum):
-            tok_np, feat_np, gen_np = train[np.random.randint(len(train))]
+            if domain_seqs is not None and general_seqs:
+                pool = domain_seqs if np.random.random() < args.domain_weight else general_seqs
+            else:
+                pool = train
+            tok_np, feat_np, gen_np = pool[np.random.randint(len(pool))]
             L = min(len(tok_np), args.maxlen)
             tok = torch.from_numpy(tok_np[:L]).to(dev)
             feats = torch.from_numpy(feat_np[:L].astype(np.float32)).to(dev).to(wdt)
@@ -398,9 +434,25 @@ def main():
         opt.zero_grad(set_to_none=True)
         if step % 25 == 0:
             print(f"step {step}: ce {lc:.3f} selector {ls:.3f} ({time.time() - t0:.0f} s)", flush=True)
-        if (step + 1) % 250 == 0 or step + 1 == args.steps:
+        if (step + 1) % args.eval_every == 0 or step + 1 == args.steps:
             r = evaluate(model, emb_table, head, val)
-            print(f"  eval at {step + 1}: accepted prefix {r[0]:.3f} (baseline {base[0]:.3f}); slot hits {np.round(r[1], 3)}", flush=True)
+            tag = ""
+            if r[0] > best[0]:
+                best = (r[0], snapshot_lora(model))
+                tag = " [new best]"
+            print(
+                f"  eval at {step + 1}: accepted prefix {r[0]:.3f} (baseline {base[0]:.3f}); slot hits {np.round(r[1], 3)}{tag}",
+                flush=True,
+            )
+    if best[1] is not None:
+        print(
+            f"restoring best checkpoint (accepted prefix {best[0]:.3f} vs baseline {base[0]:.3f})",
+            flush=True,
+        )
+        for k, (a, b) in best[1].items():
+            A, B = model.lora[k]
+            A.data.copy_(a.to(dev))
+            B.data.copy_(b.to(dev))
     os.makedirs(args.out, exist_ok=True)
     merge(model, f"{args.model}/model.safetensors", f"{args.out}/model.safetensors")
     shutil.copy(f"{args.model}/config.json", f"{args.out}/config.json")

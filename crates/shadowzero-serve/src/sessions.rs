@@ -598,7 +598,7 @@ fn archive_older_in_project_in(
         })
         .collect();
     // Newest to oldest
-    active.sort_by(|a, b| b.1.cmp(&a.1));
+    active.sort_by_key(|a| std::cmp::Reverse(a.1));
     if active.len() <= keep_newest {
         return Ok(0);
     }
