@@ -227,6 +227,22 @@ fun findUnknownCallSpans(text: String): List<ParsedCall> {
     return out
 }
 
+private fun unclosedNextParam(body: String, vStart: Int): Pair<Int, String>? {
+    val nextPos = skipWs(body, vStart)
+    if (!body.startsWith(P_OPEN, nextPos)) return null
+    val kStart = nextPos + P_OPEN.length
+    val nl = body.indexOf('\n', kStart)
+    val lineEnd = if (nl == -1) body.length else nl
+    val gt = body.indexOf('>', kStart)
+    if (gt == -1 || gt >= lineEnd) return null
+    val nextKey = body.substring(kStart, gt).trim()
+    if (nextKey.isEmpty() || nextKey.contains('<') || nextKey.any { it.isWhitespace() }) return null
+    val pe = body.indexOf(P_CLOSE, gt + 1)
+    if (pe == -1) return null
+    val afterPe = body.substring(pe + P_CLOSE.length).trimStart()
+    return if (afterPe.isEmpty() || afterPe.startsWith(P_OPEN)) nextPos to nextKey else null
+}
+
 private fun parseParams(body: String): List<Pair<String, String>> {
     val args = ArrayList<Pair<String, String>>()
     var pos = 0
@@ -237,6 +253,12 @@ private fun parseParams(body: String): List<Pair<String, String>> {
         if (gt == -1) break
         val key = body.substring(po + P_OPEN.length, gt).trim()
         val vStart = gt + 1
+        val unclosed = unclosedNextParam(body, vStart)
+        if (unclosed != null) {
+            if (unclosed.second != key) args.add(key to "")
+            pos = unclosed.first
+            continue
+        }
         var search = vStart
         var pe = -1
         while (search < body.length) {
@@ -248,7 +270,13 @@ private fun parseParams(body: String): List<Pair<String, String>> {
         }
         if (pe == -1) pe = body.indexOf(P_CLOSE, vStart)
         if (pe == -1) break
-        args.add(key to body.substring(vStart, pe).trim())
+        var value = body.substring(vStart, pe).trim()
+        if (value.startsWith(P_OPEN)) {
+            val nl = value.indexOf('\n')
+            val firstLine = if (nl == -1) value.substring(P_OPEN.length) else value.substring(P_OPEN.length, nl)
+            if (!firstLine.contains('>')) value = value.substring(P_OPEN.length).trimStart()
+        }
+        args.add(key to value)
         pos = pe + P_CLOSE.length
     }
     return args

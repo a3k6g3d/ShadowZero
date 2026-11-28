@@ -279,9 +279,39 @@ fn find_tool_call_close(text: &str, body_start: usize) -> Option<(usize, usize)>
     fallback
 }
 
+const P_OPEN: &str = "<parameter=";
+const P_CLOSE: &str = "</parameter>";
+
+/// Detects a stuttered (`<parameter=k>\n<parameter=k>...`) or unclosed (`<parameter=force>\n<parameter=text>...`)
+/// open tag directly after `val_start` when the next `</parameter>` closes that inner tag rather than an outer
+/// wrapper, leaving legitimate nested `<parameter=...>` XML inside e.g. `write_file` `content` untouched.
+fn unclosed_next_param(inner: &str, val_start: usize) -> Option<(usize, &str)> {
+    let ws_len = inner[val_start..].len() - inner[val_start..].trim_start().len();
+    let next_pos = val_start + ws_len;
+    let rest = inner.get(next_pos..)?;
+    if !rest.starts_with(P_OPEN) {
+        return None;
+    }
+    let key_start = next_pos + P_OPEN.len();
+    let line_end = inner[key_start..].find('\n').map_or(inner.len(), |r| key_start + r);
+    let gt_rel = inner[key_start..line_end].find('>')?;
+    let next_key = inner[key_start..key_start + gt_rel].trim();
+    if next_key.is_empty()
+        || next_key.contains('<')
+        || next_key.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let pe_rel = inner[key_start + gt_rel + 1..].find(P_CLOSE)?;
+    let after_pe = inner[key_start + gt_rel + 1 + pe_rel + P_CLOSE.len()..].trim_start();
+    if after_pe.is_empty() || after_pe.starts_with(P_OPEN) {
+        Some((next_pos, next_key))
+    } else {
+        None
+    }
+}
+
 fn parse_tool_params(inner: &str) -> Vec<(String, String)> {
-    const P_OPEN: &str = "<parameter=";
-    const P_CLOSE: &str = "</parameter>";
     let mut arguments = Vec::new();
     let mut pos = 0;
     while let Some(rel) = inner[pos..].find(P_OPEN) {
@@ -289,6 +319,13 @@ fn parse_tool_params(inner: &str) -> Vec<(String, String)> {
         let Some(pgt) = inner[after_p..].find('>') else { break };
         let key = inner[after_p..after_p + pgt].trim().to_string();
         let val_start = after_p + pgt + 1;
+        if let Some((next_pos, next_key)) = unclosed_next_param(inner, val_start) {
+            if next_key != key {
+                arguments.push((key, String::new()));
+            }
+            pos = next_pos;
+            continue;
+        }
         // Find the `</parameter>` followed by whitespace + next `<parameter=` or end of function body.
         let mut search = val_start;
         let mut matched_end: Option<usize> = None;
@@ -307,6 +344,12 @@ fn parse_tool_params(inner: &str) -> Vec<(String, String)> {
         let mut val = &inner[val_start..pe];
         val = val.strip_prefix("\r\n").or_else(|| val.strip_prefix('\n')).unwrap_or(val);
         val = val.strip_suffix("\r\n").or_else(|| val.strip_suffix('\n')).unwrap_or(val);
+        if let Some(after_broken) = val.strip_prefix(P_OPEN) {
+            let first_line = after_broken.split('\n').next().unwrap_or("");
+            if !first_line.contains('>') {
+                val = after_broken.trim_start();
+            }
+        }
         arguments.push((key, val.to_string()));
         pos = pe + P_CLOSE.len();
     }
@@ -399,5 +442,25 @@ mod tests {
             calls[0].arguments[1],
             ("content".into(), "val re = Regex(\"<tool_call>[\\\\s\\\\S]*?</tool_call>\")".into())
         );
+    }
+
+    #[test]
+    fn parse_tool_calls_recovers_stuttered_and_unclosed_parameter_tags() {
+        let stuttered = "<tool_call>\n<function=notes>\n<parameter=replace>\n<parameter=replace>\nold line\n</parameter>\n<parameter=with>\nnew line\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_tool_calls(stuttered);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, vec![("replace".into(), "old line".into()), ("with".into(), "new line".into())]);
+
+        let bare_flag = "<tool_call>\n<function=notes>\n<parameter=force>\n<parameter=text>\nhello\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_tool_calls(bare_flag);
+        assert_eq!(calls[0].arguments, vec![("force".into(), "".into()), ("text".into(), "hello".into())]);
+
+        let broken_flag = "<tool_call>\n<function=notes>\n<parameter=force>\n<parameter=true\n</parameter>\n<parameter=text>\nhello\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_tool_calls(broken_flag);
+        assert_eq!(calls[0].arguments, vec![("force".into(), "true".into()), ("text".into(), "hello".into())]);
+
+        let nested_xml = "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\n<parameter=x>\n1\n</parameter>\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_tool_calls(nested_xml);
+        assert_eq!(calls[0].arguments, vec![("path".into(), "a.txt".into()), ("content".into(), "<parameter=x>\n1\n</parameter>".into())]);
     }
 }

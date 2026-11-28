@@ -2,6 +2,13 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.88] — 2026-11-28
+### Fixed
+- **Malformed `<parameter=...>` Recovery in Tool-Call Parsers ([`crates/shadowzero-model/src/chat.rs`](crates/shadowzero-model/src/chat.rs), [`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs), [`clients/android/.../ChatRender.kt`](clients/android/app/src/main/java/com/shadowzero/remote/ChatRender.kt)):**
+  - Recovered stuttered duplicate `<parameter=k>\n<parameter=k>...` tags, unclosed empty flag/action tags (`<parameter=force>\n<parameter=text>...`, `<parameter=replace>\n<parameter=remove>...`), and truncated `<parameter=true\n</parameter>` flags while preserving legitimate nested `<parameter=...>` XML inside file-write contents.
+- **Boolean Flag & `notes` Robustness ([`crates/shadowzero-serve/src/lib.rs`](crates/shadowzero-serve/src/lib.rs), [`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs)):**
+  - Coerced bare/empty `"boolean"` schema parameters to `true` in `arg_to_json` and `notesChange`, normalized `\r\n` line endings, added `oldText`/`find`/`newText` aliases, and skipped empty stale action keys when another non-empty `notes` action is present.
+
 ## [0.1.87] — 2026-11-28
 ### Added / Measured
 - **DFlash 2 Training Pipeline Upgrades ([`tools/dflash2_train.py`](tools/dflash2_train.py)):**

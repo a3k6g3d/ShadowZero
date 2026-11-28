@@ -2288,8 +2288,20 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     };
     // a change to the notes as text in, text out (no page state, so it can be tested on its own): {next, output, error}
     function notesChange(old, a, prev, max) {
-      // the model's calls arrive as text (<parameter=force>true</parameter>), so a yes is true or "true"
-      const yes = v => v === true || String(v).trim().toLowerCase() === 'true';
+      old = String(old || '').replace(/\r\n/g, '\n');
+      const args = { ...(a || {}) };
+      const norm = v => (typeof v === 'string' ? v.replace(/\r\n/g, '\n') : v);
+      if ((typeof args.replace !== 'string' || !args.replace) && typeof (args.oldText ?? args.old_text ?? args.find) === 'string') {
+        args.replace = args.oldText ?? args.old_text ?? args.find;
+      }
+      if (typeof args.with !== 'string' && typeof (args.newText ?? args.new_text) === 'string') {
+        args.with = args.newText ?? args.new_text;
+      }
+      for (const k of ['replace', 'with', 'remove', 'text', 'append']) {
+        if (typeof args[k] === 'string') args[k] = norm(args[k]);
+      }
+      // the model's calls arrive as text (<parameter=force>true</parameter> or bare <parameter=force>); an empty string on a boolean flag counts as true
+      const yes = v => v === true || (typeof v === 'string' && (v.trim() === '' || v.trim().toLowerCase() === 'true'));
       const quote = s => { const t = String(s).replace(/\s+/g, ' ').trim(); return '"' + (t.length > 120 ? t.slice(0, 117) + '...' : t) + '"'; };
       const once = (find, what) => {
         if (!find) return `error: nothing was saved: ${what} is empty.`;
@@ -2298,35 +2310,36 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           (n ? '(add more of the line around it).' : '(read them with notes and copy the text exactly).');
       };
       let next;
-      if (yes(a.restore)) {
+      const hasNonEmpty = k => typeof args[k] === 'string' && args[k].trim().length > 0;
+      if (yes(args.restore)) {
         if (!prev) return { error: 'error: there is no earlier version of the notes to restore.' };
-        next = prev;
-      } else if (typeof a.replace === 'string') {
-        const bad = once(a.replace, 'replace');
+        next = norm(prev);
+      } else if (hasNonEmpty('replace') || (typeof args.replace === 'string' && !hasNonEmpty('remove') && typeof args.text !== 'string' && !hasNonEmpty('append'))) {
+        const bad = once(args.replace, 'replace');
         if (bad) return { error: bad };
-        next = old.replace(a.replace, () => typeof a.with === 'string' ? a.with : '');
-      } else if (typeof a.remove === 'string') {
-        const bad = once(a.remove, 'remove');
+        next = old.replace(args.replace, () => typeof args.with === 'string' ? args.with : '');
+      } else if (hasNonEmpty('remove') || (typeof args.remove === 'string' && typeof args.text !== 'string' && !hasNonEmpty('append'))) {
+        const bad = once(args.remove, 'remove');
         if (bad) return { error: bad };
-        next = old.replace(a.remove, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
-      } else if (typeof a.text === 'string') {
-        next = a.text;
+        next = old.replace(args.remove, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+      } else if (typeof args.text === 'string') {
+        next = args.text;
         // a rewrite that loses much of the notes is the way they were lost (STATUS 228): it goes through only when the model says so
         const kept = new Set(next.split('\n').map(l => l.trim()).filter(Boolean));
         const lost = old.split('\n').map(l => l.trim()).filter(l => l && !kept.has(l) && !next.includes(l));
         const lostChars = lost.reduce((n, l) => n + l.length, 0);
-        if (!yes(a.force) && old.length >= 200 && lostChars > old.length / 3) {
+        if (!yes(args.force) && old.length >= 200 && lostChars > old.length / 3) {
           return { error: `error: nothing was saved: this rewrite would drop ${lost.length} line(s) of the notes (${lostChars} of ${old.length} characters), including: ` +
             lost.slice(0, 8).map(quote).join('; ') + (lost.length > 8 ? '; ...' : '') + '. To change a part, use replace / remove; to add, use append. ' +
             'If dropping them is what you mean, send the same text again with force: true.' };
         }
-      } else if (typeof a.append === 'string' && a.append.trim()) {
-        next = old ? old.replace(/\s+$/, '') + '\n' + a.append : a.append;
+      } else if (typeof args.append === 'string' && args.append.trim()) {
+        next = old ? old.replace(/\s+$/, '') + '\n' + args.append : args.append;
       } else {
         return { output: old ? `Your notes (${old.length} characters):\n${old}` : 'Your notes are empty.' };
       }
       if (next.length > max) return { overflow: next.length };
-      return { next, output: `Notes saved (${next.length} of ${max} characters).` + (yes(a.restore) ? ' The notes before the last change are back.' : '') };
+      return { next, output: `Notes saved (${next.length} of ${max} characters).` + (yes(args.restore) ? ' The notes before the last change are back.' : '') };
     }
     // ---- Project memory (STATUS 203): rules, decisions and facts that hold for every chat of a project, kept with the project (projects.json `memory`), put in the
     // system prompt of each of its chats and changed by the model with project_memory or by the user in the project's Edit dialog.  A chat keeps the copy it started
@@ -3698,6 +3711,24 @@ void main() {
       return spans;
     }
 
+    function unclosedNextParam(inner, vStart, pOpen, pClose) {
+      let nextPos = vStart;
+      while (nextPos < inner.length && /\s/.test(inner[nextPos])) nextPos++;
+      if (!inner.startsWith(pOpen, nextPos)) return null;
+      const kStart = nextPos + pOpen.length;
+      const nl = inner.indexOf('\n', kStart);
+      const lineEnd = nl === -1 ? inner.length : nl;
+      const gt = inner.indexOf('>', kStart);
+      if (gt === -1 || gt >= lineEnd) return null;
+      const nextKey = inner.slice(kStart, gt).trim();
+      if (!nextKey || nextKey.includes('<') || /\s/.test(nextKey)) return null;
+      const pe = inner.indexOf(pClose, gt + 1);
+      if (pe === -1) return null;
+      const afterPe = inner.slice(pe + pClose.length).trimStart();
+      if (!afterPe || afterPe.startsWith(pOpen)) return { nextPos, nextKey };
+      return null;
+    }
+
     function parseToolCallsFromText(text) {
       const spans = findToolCallSpans(text);
       const calls = [];
@@ -3715,6 +3746,12 @@ void main() {
           if (gt === -1) break;
           const key = inner.slice(kStart, gt).trim();
           const vStart = gt + 1;
+          const unclosed = unclosedNextParam(inner, vStart, pOpen, pClose);
+          if (unclosed) {
+            if (unclosed.nextKey !== key) args[key] = '';
+            pos = unclosed.nextPos;
+            continue;
+          }
           let search = vStart;
           let pe = -1;
           while (search < inner.length) {
@@ -3729,7 +3766,13 @@ void main() {
           }
           if (pe === -1) pe = inner.indexOf(pClose, vStart);
           if (pe === -1) break;
-          args[key] = inner.slice(vStart, pe).trim();
+          let val = inner.slice(vStart, pe).trim();
+          if (val.startsWith(pOpen)) {
+            const nl = val.indexOf('\n');
+            const firstLine = nl === -1 ? val.slice(pOpen.length) : val.slice(pOpen.length, nl);
+            if (!firstLine.includes('>')) val = val.slice(pOpen.length).trimStart();
+          }
+          args[key] = val;
           pos = pe + pClose.length;
         }
         calls.push({ name: sp.fnName, arguments: args, fullXml: String(text).slice(sp.start, sp.end) });

@@ -905,7 +905,15 @@ fn arg_to_json(tools: Option<&Vec<Value>>, fn_name: &str, key: &str, val: &str) 
     });
     match prop_type {
         Some("string") => Value::String(val.to_string()),
-        Some("integer") | Some("number") | Some("boolean") | Some("array") | Some("object") => {
+        Some("boolean") => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                Value::Bool(true)
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(val.to_string()))
+            }
+        }
+        Some("integer") | Some("number") | Some("array") | Some("object") => {
             serde_json::from_str(val.trim()).unwrap_or_else(|_| Value::String(val.to_string()))
         }
         _ => match serde_json::from_str::<Value>(val.trim()) {
@@ -2029,6 +2037,23 @@ mod tests {
         assert_eq!(m[1].content.matches("<|image_pad|>").count(), 1);
         assert_eq!(m[1].content.matches(IMAGE_MARK).count(), 1);
         assert_eq!(parse_images(&b).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_boolean_parameter_coerces_to_true() {
+        let tools = vec![json!({
+            "name": "notes",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "force": { "type": "boolean" },
+                    "text": { "type": "string" }
+                }
+            }
+        })];
+        assert_eq!(arg_to_json(Some(&tools), "notes", "force", ""), json!(true));
+        assert_eq!(arg_to_json(Some(&tools), "notes", "force", "false"), json!(false));
+        assert_eq!(arg_to_json(Some(&tools), "notes", "force", "true"), json!(true));
     }
 
     #[test]
