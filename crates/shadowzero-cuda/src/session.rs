@@ -1862,7 +1862,10 @@ impl<'c> Saved<'c> {
     fn take(ctx: &'c Context, b: &DeviceBuffer<'c>, bytes: usize, host: bool) -> Result<Saved<'c>, String> {
         let e = |x: crate::driver::CudaError| x.to_string();
         if host {
-            let mut v = vec![0u8; bytes];
+            let mut v = Vec::new();
+            v.try_reserve_exact(bytes)
+                .map_err(|e| format!("host snapshot allocation of {:.1} MiB failed: {e}", bytes as f64 / 1_048_576.0))?;
+            v.resize(bytes, 0);
             if bytes > 0 {
                 b.download(&mut v).map_err(e)?;
             }

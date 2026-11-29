@@ -143,23 +143,48 @@ mod win {
     }
 }
 
+#[cfg(windows)]
+fn memory_status() -> Option<win::MemoryStatusEx> {
+    let mut s = win::MemoryStatusEx {
+        length: std::mem::size_of::<win::MemoryStatusEx>() as u32,
+        load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: a correctly sized, length-stamped out-structure.
+    (unsafe { win::GlobalMemoryStatusEx(&mut s) } != 0).then_some(s)
+}
+
 /// Physical RAM available right now, in bytes (what Task Manager calls Available).
 #[cfg(windows)]
 pub fn available_ram() -> u64 {
-    let mut s = win::MemoryStatusEx {
-        length: std::mem::size_of::<win::MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0,
-        total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended_virtual: 0,
-    };
-    // SAFETY: a correctly sized, length-stamped out-structure.
-    if unsafe { win::GlobalMemoryStatusEx(&mut s) } == 0 {
-        return 0; // unknown counts as none: nothing gets pinned
-    }
-    s.avail_phys
+    memory_status().map_or(0, |s| s.avail_phys)
 }
 
 #[cfg(not(windows))]
 pub fn available_ram() -> u64 {
     0
+}
+
+/// Remaining Windows virtual commit charge before the pagefile/commit limit is exhausted, in bytes.
+#[cfg(windows)]
+pub fn available_commit() -> u64 {
+    memory_status().map_or(0, |s| s.avail_page_file)
+}
+
+#[cfg(not(windows))]
+pub fn available_commit() -> u64 {
+    0
+}
+
+/// Effective host memory headroom for large allocations: minimum of physical available RAM and remaining commit charge.
+pub fn available_headroom() -> u64 {
+    available_ram().min(available_commit())
 }
 
 /// This process's working set and private bytes (committed memory only it uses), in bytes; (0, 0) when unknown.
@@ -544,6 +569,8 @@ mod tests {
     fn this_process_reports_its_memory() {
         let (ws, private) = process_memory();
         assert!(ws > (1 << 20) && private > (1 << 20), "{ws} {private}");
+        let headroom = available_headroom();
+        assert!(headroom <= available_ram() && headroom <= available_commit());
     }
 
     #[test]

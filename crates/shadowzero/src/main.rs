@@ -78,6 +78,9 @@ fn main() -> ExitCode {
 /// tensor's first ggml dimension, so a `[in, out]` matrix comes out as `out` rows of `in` weights: the layout PyTorch's
 /// `nn.Linear.weight` has.  This is how the reference is run on ShadowZero's own (dequantized) weights.
 fn dump(path: &std::path::Path, name: &str, out: &std::path::Path, rest: &[String]) -> ExitCode {
+    if path.is_dir() {
+        return dump_exl3(path, name, out);
+    }
     use shadowzero_model::quant::dequantize;
     use std::io::{Read, Seek, SeekFrom, Write};
     let g = match Gguf::open(path) {
@@ -139,6 +142,131 @@ fn dump(path: &std::path::Path, name: &str, out: &std::path::Path, rest: &[Strin
     o.flush().unwrap();
     println!("{rows} {cols}");
     ExitCode::SUCCESS
+}
+
+/// Dumps `token_embd.weight` or `output.weight` (EXL3 `lm_head` reconstructed to `[out, in]`) from a SafeTensors / EXL3
+/// directory as little-endian `f32` row-major `[rows, cols]`.
+fn dump_exl3(dir: &std::path::Path, name: &str, out: &std::path::Path) -> ExitCode {
+    use shadowzero_model::{exl3_model::load_linear, safetensors::SafeTensors};
+    use std::io::Write;
+    let st = match SafeTensors::open_dir(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("shadowzero dump: {}: {}", dir.display(), e.0);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("shadowzero dump: create dir {}: {e}", parent.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    let write_f32s = |rows: usize, cols: usize, vals: &[f32]| -> ExitCode {
+        let f = match std::fs::File::create(out) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("shadowzero dump: create {}: {e}", out.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut o = std::io::BufWriter::new(f);
+        for v in vals {
+            if let Err(e) = o.write_all(&v.to_le_bytes()) {
+                eprintln!("shadowzero dump: write {}: {e}", out.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Err(e) = o.flush() {
+            eprintln!("shadowzero dump: flush {}: {e}", out.display());
+            return ExitCode::FAILURE;
+        }
+        println!("{rows} {cols}");
+        ExitCode::SUCCESS
+    };
+    match name {
+        "token_embd.weight" => {
+            let st_name = if st.get("model.language_model.embed_tokens.weight").is_some() {
+                "model.language_model.embed_tokens.weight"
+            } else {
+                "model.embed_tokens.weight"
+            };
+            let Some(t) = st.get(st_name) else {
+                eprintln!("shadowzero dump: no {st_name} in {}", dir.display());
+                return ExitCode::FAILURE;
+            };
+            let (rows, cols) = (t.shape.first().copied().unwrap_or(0), t.shape.get(1).copied().unwrap_or(1));
+            match st.read_f32(st_name) {
+                Ok(v) => write_f32s(rows, cols, &v),
+                Err(e) => {
+                    eprintln!("shadowzero dump: {st_name}: {}", e.0);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "output.weight" => {
+            if st.get("lm_head.trellis").is_some() {
+                let lin = match load_linear(&st, "lm_head") {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("shadowzero dump: lm_head: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let (ni, no) = (lin.in_features, lin.out_features);
+                let w = lin.reconstruct();
+                let f = match std::fs::File::create(out) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("shadowzero dump: create {}: {e}", out.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mut o = std::io::BufWriter::new(f);
+                // `reconstruct()` returns W[in][out]; transpose to [out, in] to match PyTorch Linear & GGUF dumps.
+                for r in 0..no {
+                    for c in 0..ni {
+                        if let Err(e) = o.write_all(&w[c * no + r].to_le_bytes()) {
+                            eprintln!("shadowzero dump: write {}: {e}", out.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                if let Err(e) = o.flush() {
+                    eprintln!("shadowzero dump: flush {}: {e}", out.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("{no} {ni}");
+                ExitCode::SUCCESS
+            } else if let Some(t) = st.get("lm_head.weight") {
+                let (rows, cols) = (t.shape.first().copied().unwrap_or(0), t.shape.get(1).copied().unwrap_or(1));
+                match st.read_f32("lm_head.weight") {
+                    Ok(v) => write_f32s(rows, cols, &v),
+                    Err(e) => {
+                        eprintln!("shadowzero dump: lm_head.weight: {}", e.0);
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                eprintln!("shadowzero dump: no lm_head found in {}", dir.display());
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            let Some(t) = st.get(name) else {
+                eprintln!("shadowzero dump: no tensor {name} in {}", dir.display());
+                return ExitCode::FAILURE;
+            };
+            let (rows, cols) = (t.shape.first().copied().unwrap_or(0), t.shape.get(1).copied().unwrap_or(1));
+            match st.read_f32(name) {
+                Ok(v) => write_f32s(rows, cols, &v),
+                Err(e) => {
+                    eprintln!("shadowzero dump: {name}: {}", e.0);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }
 
 /// Where a forward pass runs: the CPU reference, the CPU with its matrix-vector products on the GPU (`--gpu-matvec`),

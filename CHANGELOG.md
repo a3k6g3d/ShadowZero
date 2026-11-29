@@ -2,6 +2,35 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.92] — 2026-11-29
+### Fixed
+- **Cold-Warmup / Outlier Guard in [`SurvivalCalibrator::observe`](crates/shadowzero-serve/src/engine.rs):**
+  - Skips cost recording on round 1 (`self.rounds > 1`) and guards unsettled cost buckets (`cost_n[t] < 2`) against cold JIT/warmup spikes: rejects outliers outside `[0.4, 1.8] × anchor_cost_ms(t)` once any other bucket is settled, replaces a slow cold initial sample (`round_ms < 0.6 × cost[t]`) without prematurely settling, and clamps isolated second-sample stalls (`round_ms > 1.8 × cost[t]`). Prevents a single cold pass (such as the `177 ms` `t=6` warmup spike seen in `v0.1.91`) from locking `SurvivalMode::Cost` out of `k=5`.
+- **Clean A-B-B-A Verification (`mixD18`, `--ctx 65536 --gpus 0,1 --ram-tier-gib 16 --ram-floor-gib 3.5 --placement profiles/routing-code-agent.shrc`, 3 coding/debug prompts × 2 modes per arm):**
+  - **`cost_ms` stability:** Across all 4 arms (`A1`, `B1`, `B2`, `A2`), `cost_ms` settled cleanly from request 1 at `[t1:25.9–28.4 t2:27.6–33.4 t3:31.1–36.1 t4:34.3–37.6 t5:38.4–42.3 t6:42.0–45.3]` ms with zero cold-warmup lock-outs (every arm immediately allowed `k=5`).
+  - **Greedy (`T=0`, `384` tok × 3):** Stock `models/dflash2` `A1=86.10, A2=83.07` (mean **`84.58 tok/s`**, `358`/`373` passes, `2.22`/`2.09` acc/pass) vs `models/dflash2-mixd18-ft` `B1=81.41, B2=77.97` (mean **`79.69 tok/s`**, **`-5.79%`**, `387`/`409` passes, `1.98`/`1.81` acc/pass).
+  - **Focused (`T=0.6`, thinking on, `512` tok × 3):** Stock `models/dflash2` `A1=69.02, A2=66.20` (mean **`67.61 tok/s`**, `602`/`643` passes) vs `models/dflash2-mixd18-ft` `B1=67.13, B2=71.21` (mean **`69.17 tok/s`**, **`+2.30%`**, `620`/`594` passes). Kept `models/dflash2` as default.
+
+## [0.1.91] — 2026-11-29
+### Added / Measured
+- **EXL3 Weight Dumping in [`shadowzero dump`](crates/shadowzero/src/main.rs):** Added `dump_exl3` support so `shadowzero dump <EXL3_DIR> token_embd.weight|output.weight <OUT.f32>` extracts `model.language_model.embed_tokens.weight` and reconstructs + transposes the EXL3 `lm_head` directly to little-endian `f32` `[out, in]` (`248,320 × 2,560`, `2.54 GB` each). Verified `mixD18`'s exported `output.f32` (`cos = 0.9990` vs `10/29` GGUF head).
+- **Prebuilt & `mixD18`-Matched DFlash 2 Drafter Evaluation (`mixD18`, `--ctx 65536 --gpus 0,1 --ram-tier-gib 16 --ram-floor-gib 3.5 --placement profiles/routing-code-agent.shrc`):**
+  - **`san-digital/Qwen3.8-Flash-Next-DFlash2` (`models/dflash2-sandigital`):** Held-out `code_agent_val` `3.125` vs stock `models/dflash2` `3.120` (on `mixD18` tables). Live A-B-B-A benchmark: Greedy `85.58` vs `81.74 tok/s` (`-4.48%`); Focused (`T=0.6`, thinking on) `61.29` vs `58.29 tok/s` (`-4.90%`) -> rejected.
+  - **`models/dflash2-mixd18-ft` (LoRA rank `32`, `1,200` steps, `lr=1e-4` on `73` authentic `mixD18` conversations against `mixD18` real tables):**
+    - Offline `code_agent_val`: `3.120` → **`4.347` of `7`** (**`+39.3%`**, slot hits `[0.889 0.787 0.713 0.653 0.616 0.597 0.477]`); general-text `bench/dfdata/nothink` (`40` seqs): `3.024` vs `2.965` (`slot0` `0.797 -> 0.802`).
+    - Live A-B-B-A benchmark vs stock `models/dflash2`: **Focused (`T=0.6`, thinking on)** `A1=60.19 B1=60.83 (+1.07%)`, `A2=59.83 B2=60.18 (+0.59%)`, mean **`60.01 → 60.51 tok/s (+0.83%)`**; **Greedy (`T=0`)** `A1=81.99 B1=76.45` (cold warmup `t6=177ms` capped `B1` at `k=4`), `A2=80.52 B2=85.02 (+5.59%, 260 vs 286 passes)`, mean `81.25` vs `80.73 tok/s` (`-0.64%`). Kept `models/dflash2` as default in [`fastest_defaults`](crates/shadowzero/src/main.rs) (tie overall), with `models/dflash2-mixd18-ft` saved on disk for `--dflash models/dflash2-mixd18-ft`.
+
+## [0.1.90] — 2026-11-28
+### Fixed
+- **Prevent Host Snapshot Commit-Limit OOM Crash ([`crates/shadowzero-cuda/src/pinned.rs`](crates/shadowzero-cuda/src/pinned.rs), [`crates/shadowzero-cuda/src/session.rs`](crates/shadowzero-cuda/src/session.rs), [`crates/shadowzero-serve/src/engine.rs`](crates/shadowzero-serve/src/engine.rs)):**
+  - Added `available_commit()` (`GlobalMemoryStatusEx::avail_page_file`) and `available_headroom()` (`available_ram().min(available_commit())`), and gated both prefix and conversation host snapshots in `engine.rs` on `available_headroom()` so low virtual commit skips optional snapshots before exhausting the Windows commit limit.
+  - Switched `Saved::take` host buffer allocation from infallible `vec![0u8; bytes]` to `Vec::try_reserve_exact` so any allocation failure returns a recoverable `Err(...)` instead of aborting `shadowzero.exe` (`std::alloc::rust_oom`).
+
+## [0.1.89] — 2026-11-28
+### Fixed
+- **Auto-Continue Nudge Masked by Echoed `[spans: ...]` Metadata ([`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs)):**
+  - Updated `unfinishedTurnNudge` to strip trailing echoed harness-metadata lines (`[spans: ...]`, `(spans: ...)`, `[m123 · ...]`, `# N tool calls`) before checking trailing colons, `let me ...` / `I'll ...`, and mid-task gerunds, so dropped tool calls followed by echoed collapse span annotations still auto-nudge instead of stopping early.
+
 ## [0.1.88] — 2026-11-28
 ### Fixed
 - **Malformed `<parameter=...>` Recovery in Tool-Call Parsers ([`crates/shadowzero-model/src/chat.rs`](crates/shadowzero-model/src/chat.rs), [`crates/shadowzero-serve/src/ui.rs`](crates/shadowzero-serve/src/ui.rs), [`clients/android/.../ChatRender.kt`](clients/android/app/src/main/java/com/shadowzero/remote/ChatRender.kt)):**

@@ -4653,7 +4653,9 @@ void main() {
       {
         const rawTail = String(cleanFinal || '').trim();
         const hasFakeToolHeading = /(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i.test(rawTail);
-        const tail = rawTail.replace(/(?:^|\n)\s*#{1,6}\s*\d+\s+tool\s+calls?\s*$/i, '').trim();
+        const tail = rawTail
+          .replace(/(?:(?:^|\n)[ \t]*(?:#{1,6}\s*\d+\s+tool\s+calls?|\[(?:spans:|m\d+\s*[·•])[^\n\]]*\]|\(spans:[^\n)]*\))[ \t]*)+$/gi, '')
+          .trim();
         const endsWithHandoff = /(?:let me know|say the word|waiting for your|shall i|would you like|want me to|ready for your|over to you|your call)[^\n]{0,160}$/i.test(tail);
         const midTaskGerund = (o.loopTurns || 1) > 1 && tail.length <= 320 && !/\?\s*$/.test(tail) &&
           /\b(?:collapsing|recalling|reading|checking|inspecting|editing|writing|running|searching|grepping|updating|verifying|testing|compiling|building|rebuilding|comparing|fixing|removing|creating|continuing|switching to|moving on to|going to\s+(?:read|check|inspect|edit|write|run|search|grep|update|verify|test|compile|build|collapse|recall|fix|compare|continue))\b/i.test(tail);

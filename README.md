@@ -1,41 +1,94 @@
 # ShadowZero
 
-An engine for running Qwen3.8-Flash-Next mixture-of-experts models, built mainly in Rust.
+> **A personal, sovereign, bare-metal AI workstation** — built from custom Rust + runtime-compiled CUDA kernels up to a desktop workbench, persistent knowledge vault, 3D CAD viewer, and Android remote.
 
-**Based on [Strata](https://github.com/Niko1221/strata)** by Niko1221 and the Strata contributors, MIT licensed —
-see [LICENSE](LICENSE) and [NOTICE](NOTICE). ShadowZero keeps that license and the upstream notice. It is not a copy
-of Strata: its engine is its own. It does borrow parts, from Strata and from other projects, where they make ShadowZero
-better, faster or more efficient, and [NOTICE](NOTICE) lists each one and where it came from.
+ShadowZero is not a generic chat wrapper over someone else's runtime. It is a single, vertical stack built around one goal: **making a frontier-class sparse Mixture-of-Experts model (`Qwen3.8-Flash-Next`, 48 layers / 512 experts) fast, grounded, and reliable enough to do real multi-hour systems and CAD engineering on consumer hardware.**
 
-## What it is
+On a pair of midrange Blackwell desktop cards (RTX 5070 12 GiB + RTX 5060 Ti 16 GiB, Windows 11), ShadowZero reaches **`82.70 tok/s` mean decode (`84+ tok/s` peak)** at `64K` context with lossless expert placement and speculative decoding — while staying 100% local, inspectable, and zero-cloud.
 
-The plan is in [docs/SHADOW_PLAN.md](docs/SHADOW_PLAN.md), rewritten 2026-10-26. The short version:
+> **Upstream attribution:** Based on **[Strata](https://github.com/Niko1221/strata)** by Niko1221 and the Strata contributors (MIT licensed — see [LICENSE](LICENSE) and [NOTICE](NOTICE)). ShadowZero keeps the MIT license and upstream notice, writes its own Rust/CUDA engine from scratch, and credits every borrowed component in [NOTICE](NOTICE).
 
-- **ShadowZero is its own engine, start to finish.** A Rust host and CUDA kernels we write ourselves; the engine is not
-  Strata's. Borrowed parts are welcome when they earn their place (the optional MTP draft head is one), and each is
-  credited in NOTICE. The only required input is the GGUF.
-- **The kernels are CUDA C++ source in this repo, compiled at run time by NVRTC** for whatever GPU is present, cached
-  as CUBIN, and launched through the CUDA driver API (`nvcuda.dll`), hand-bound with no bindgen and no bindings
-  crate. `cargo build` is the whole build: no nvcc, no CMake, no CUDA toolkit needed to compile ShadowZero.
-- **The drive is the bound, not the language.** One process, 4 threads, queue depth 256: ~155k reads/s, and more
-  threads or processes never add up to more. ShadowZero's ceiling on this PC is the same as any engine's. What it buys
-  is an engine we own, safe by construction where Rust can make it so, with scheduling we can change.
-- **Correctness before speed.** The stages each end in tokens: a scalar CPU reference first, the GPU dense path
-  checked against it, then the memory tiers, the server, and only then speed, one lever at a time.
+---
 
-## Speed
+## Architecture at a Glance
 
-Measured on the project test box (RTX 5070 12 GiB @ 200W + RTX 5060 Ti 16 GiB @ 150W, i7-11700K, 64 GB RAM, NVMe, Windows 11, `--ctx 24576`) running mixed EXL3 Qwen3.8-Flash-Next (`mixD18`), greedy decoding, with DFlash 2 speculation (`--spec 3`):
+ShadowZero owns every layer between the prompt box on your phone or desktop and the raw PCIe DMA copies feeding your GPUs:
 
-| setup | varied36 decode (warm median / aggregate) | short prompts | 3.0k prompt | 9.6k prompt | 15.0k prompt | resident EXL3 experts |
-|---|---|---|---|---|---|---|
-| Pair (`--gpus 0,1`, v0.1.63 baseline) | 62.57 / 66.88 tok/s | 124.9 tok/s | 978.5 tok/s | 1429.0 tok/s | 1424.6 tok/s | 11,669 slots |
-| **Pair (`--gpus 0,1`, v0.1.69)** | **73.10 / 77.34 tok/s** | **134.5 tok/s** | **1001.8 tok/s** | **1461.8 tok/s** | **1457.4 tok/s** | **12,509 slots (+840)** |
-| Single (`--gpus 0`, v0.1.63 baseline) | 65.10 / 72.41 tok/s | 88.2 tok/s | 927.4 tok/s | 1266.0 tok/s | 1312.5 tok/s | 2,880 slots |
-| **Single (`--gpus 0`, v0.1.69)** | **74.98 / 78.94 tok/s** | **124.7 tok/s** | **944.0 tok/s** | **1289.7 tok/s** | **1337.1 tok/s** | **4,009 slots (+39.2%)** |
+```mermaid
+flowchart LR
+    subgraph Clients["1 · Multi-Device Workbench"]
+        UI["Desktop Tauri UI (shadowzero-ui)"]
+        AND["Android Remote (Tailscale / LAN)"]
+    end
 
-- **One GPU vs. two GPUs on this board:** Because the second PCIe slot on this motherboard is chipset-wired PCIe 3.0 x4 (`~3.4 GB/s` vs `27.4 GB/s` on the main slot) and WDDM disables P2P, single-card RTX 5070 keeps a ~2–3% decode edge while **two cards load faster (`39.6s` vs `45.6s`) and pull well ahead on prompts** (+14.0% at 15.0k, +13.3% at 9.6k) because layers `0..16` stay 100% resident on the 5060 Ti. In `v0.1.53`, async PLE prompt prefetch, `m4s4` EXL3 / `O(1)` bitmask routing, `<=4`-chunk single-pass handoff, and zero-alloc MoE planning improved dual-GPU `mixD18` prompt ingestion by **+2.6% to +6.5%** across `2.1k..15k` tokens ([docs/STATUS.md](docs/STATUS.md) 170–173). In `v0.1.64–v0.1.73`, EXL3 `K=2` coalescing / `sk4_m4` / pre-rotated `lm_head`, packed per-32 **`Q8_KV` cache** (`SHADOWZERO_KV_Q8=0` off), packed per-32 **`Q8` hyper-connections (`hc8`, `SHADOWZERO_HC_Q8=0` off)**, the 2-bit **`Q2_P` `lm_head` proxy + sparse EXL3 rescore** (`SHADOWZERO_HEAD_PROXY=0` off, `2.16x–2.35x` `lm_head + top-K` speedup), **Blackwell Programmatic Dependent Launch (`PDL`, `SHADOWZERO_PDL=0` off)**, the 4-way trigram **`SuffixDrafter` + `propose_after` lookup chaining + cost-per-ms `DraftPolicy`** (`SHADOWZERO_SUFFIX_DRAFT=0` / `SHADOWZERO_DRAFT_POLICY=0` off), warp-register FP32 device/host MoE routing (`route_topk_rows_f32` `23.12x` at `m=2048`, `route_plan_res_small_f32` `3.95x` at `m=4`, `route_fast_into` `51.2x` fewer host `exp()` calls, `SHADOWZERO_ROUTE_F32=0` off), FP32 DFlash norms / 3-barrier `df_attention` (`-30.5%` drafting time: `5.1 -> 3.54 ms/pass`), batched `cuMemcpyBatchAsync` expert DMA with immediate WDDM `cuStreamQuery` flushes, reclaiming the idle `--slots 2` buffer + lifting the `.min(15)` first-stage cap (`--slots 1` default, `auto_split_first` placing `0..16` on the 5060 Ti = `12,510` expert cache slots), and FP32 verify conv + post-attention FFN CUDA graphs + **12.40x** faster CUDA-graphed state-only rollback replay (`0.99 -> 0.06 ms/pass`, `SHADOWZERO_REPLAY_FAST=0` / `SHADOWZERO_ATTN_FFN_GRAPHS=0` / `SHADOWZERO_CONV_F32=0` off) lifted dual-GPU `--ctx 65536` `mixD18` decode from **`51.45` (`v0.1.69` STATUS 213) to `61.15 tok/s` long-ctx / `72.65 tok/s` short-ctx (`74.4 tok/s` peak, `66.67 tok/s` aggregate, `1,279 tok/s` prompt prefill)** alongside `--ctx 24576` `varied36` warm median decode at **74.98 tok/s single / 73.10 tok/s dual** ([docs/STATUS.md](docs/STATUS.md) 174–179, 217–222).
-- **Earlier IQ3_S GGUF baseline vs. Strata:** On single-card IQ3_S (`v0.1.35–v0.1.36`), ShadowZero hit **55.7 tok/s** decode against Strata's **49.5 tok/s** (`+12.5%`, [docs/COMPARISON_STRATA_2026-11-11.md](docs/COMPARISON_STRATA_2026-11-11.md)) and up to **1,764 tok/s** on 15k prompts (`+16%`). Exact mode (`--exact`) turns off speculation and fast approximations (~20 tok/s on IQ3_S) to match the scalar reference bit for bit.
+    subgraph Harness["2 · Stateful Agent Harness (shadowzero-serve)"]
+        TOOLS["Native Tools & Post-Edit Syntax Checks"]
+        CTX["Pinned Notes, Self-Collapse & Recall"]
+        VAULT["Obsidian Vault & Hybrid BM25 + Embedding Search"]
+        VIEW3D["WebGL2 3D Viewer (.stl / .obj / .step) + Local Media MCP"]
+    end
+
+    subgraph Engine["3 · Bare-Metal MoE CUDA Engine (shadowzero-cuda / model)"]
+        NVRTC["Runtime NVRTC Kernels (No nvcc Required)"]
+        TIER["3-Tier Expert Cache: VRAM -> Pinned RAM -> NVMe"]
+        DFLASH["CUDA-Graphed DFlash 2 + Lossless Rejection Sampling"]
+        SURV["SurvivalCalibrator & Workload Placement (.shrc)"]
+    end
+
+    UI --> TOOLS
+    AND --> TOOLS
+    TOOLS --> CTX
+    CTX --> NVRTC
+    VAULT --> CTX
+    VIEW3D --> UI
+    NVRTC --> TIER
+    DFLASH --> SURV
+    SURV --> TIER
+```
+
+---
+
+## Why It Exists (and Why It's Built Like This)
+
+- **Zero-toolkit builds (`cargo build` is the whole build):** CUDA C++ kernels live in [`kernels/`](kernels/) as plain source, compiled at runtime via **NVRTC**, cached as CUBINs, and driven directly through hand-bound `nvcuda.dll` Driver API calls — **no `nvcc`, no CMake, no CUDA toolkit installation needed** to compile ShadowZero.
+- **Built around the real hardware bottleneck:** When a 512-expert MoE spills out of 28 GiB of consumer VRAM onto PCIe and NVMe, your drive and host-to-device bus are the ceiling (`~155k` reads/s per process). Every scheduling decision — 3-tier expert caching, pinned host tiers, batched `cuMemcpyBatchAsync` DMA with WDDM flushes, and greedy workload placement — targets that boundary directly.
+- **Correctness before speed:** Every feature starts as a scalar CPU reference, verifies the dense GPU path bit-for-bit (`--exact`), and only ships an optimization or drafter if it beats a controlled **A-B-B-A** benchmark and a quality gate (bits-per-char / behavioral probes). Failed ideas stay documented in [docs/STATUS.md](docs/STATUS.md) so the project compounds instead of drifting.
+
+---
+
+## Speed & Engineering Progression
+
+Measured on the project test rig (**RTX 5070 12 GiB @ 200W + RTX 5060 Ti 16 GiB @ 150W**, i7-11700K, 64 GB RAM, NVMe, Windows 11) running **mixed EXL3 `Qwen3.8-Flash-Next` (`mixD18`)**:
+
+```mermaid
+xychart-beta
+    title "Verified Decode Throughput Progression (tok/s)"
+    x-axis ["IQ3_S v0.1.35", "EXL3 v0.1.63", "EXL3 v0.1.69 (24K)", "64K Short v0.1.73", "64K Code/Agent v0.1.85"]
+    y-axis "Tokens / sec" 40 --> 90
+    bar [55.7, 62.6, 73.1, 72.7, 82.7]
+    line [55.7, 62.6, 73.1, 72.7, 82.7]
+```
+
+### Benchmark Snapshots
+
+| Configuration / Release | Workload & Context | Decode Speed | Prefill / Notes |
+|---|---|---|---|
+| **Pair `--gpus 0,1` (`v0.1.85`, default)** | `mixD18`, `--ctx 65536`, `T=0`, coding/agent A-B-B-A (`routing-code-agent.shrc`) | **`82.70 tok/s`** mean (`+2.47%` vs `varied300`) | Lossless expert placement (`5,632` routed tokens) |
+| **Pair `--gpus 0,1` (`v0.1.78`)** | `mixD18`, `--ctx 65536`, **`T=1.0`** (`top_k=20`, `top_p=0.95`) + rejection sampling | **`65.22 tok/s`** agg (**`73.60`** short, `+10.3%`) | Zero-overhead probabilistic DFlash + exact rejection sampling |
+| **Pair `--gpus 0,1` (`v0.1.73`)** | `mixD18`, `--ctx 65536`, `--slots 1`, CUDA-graphed verify + rollback | **`66.67 tok/s`** agg (**`72.65`** short / `74.4` peak) | `1,279 tok/s` prefill; `12,510` resident expert slots |
+| **Pair `--gpus 0,1` (`v0.1.69`)** | `mixD18`, `--ctx 24576`, `varied36` warm median / aggregate | **`73.10 / 77.34 tok/s`** | `1,461.8 tok/s` at 9.6k, `1,457.4 tok/s` at 15.0k |
+| **Single `--gpus 0` (`v0.1.69`)** | `mixD18`, `--ctx 24576`, `varied36` warm median / aggregate | **`74.98 / 78.94 tok/s`** | `+39.2%` resident experts (`4,009` slots) |
+| **Single `--gpus 0` (`v0.1.35`, IQ3_S)** | First EXL3-precursor GGUF baseline vs. Strata (`49.5 tok/s`) | **`55.7 tok/s`** (`+12.5%`) | Up to `1,764 tok/s` on 15k prompts (`+16%`) |
+
+### What Makes It Fast
+
+- **CUDA-Graphed DFlash 2 Block Speculation + Lossless Rejection Sampling:** Single-pass 5-layer block-diffusion drafting (`~2.2–2.8 ms`/round) paired with exact `min(1, p/q)` rejection verification (`SHADOWZERO_SPEC_SAMPLE=1`), a 4-way trigram `SuffixDrafter`, single-transfer `draft_pack` D2H downloads, and `SurvivalCalibrator` (DSpine-inspired adaptive chain length with monotone PAVA cost curves).
+- **Tight Quantized State & Sparse Head Rescoring:** Packed per-32 `Q8_KV` cache, packed `Q8` hyper-connections (`hc8`), and a 2-bit `Q2_P` `lm_head` proxy + sparse EXL3 rescore (`2.16x–2.35x` `lm_head + top-K` speedup).
+- **Blackwell + Split-GPU Hardware Tuning:** Programmatic Dependent Launch (`PDL`), warp-register FP32 MoE routing (`23.12x` at `m=2048`), batched `cuMemcpyBatchAsync` DMA, **12.40x** faster graphed state-only rollback replay (`0.99 -> 0.06 ms/pass`), and asymmetric dual-card layer splits placing `0..16` on the 16 GiB 5060 Ti.
+- **Data-Driven Placement & Gates:** Hot-expert placement (`profiles/routing-code-agent.shrc`), an A/B Shannon bits-per-char regression gate ([`tools/shannon_gate.py`](tools/shannon_gate.py)), and `SHADOWZERO_STEER` residual tracing/steering kept strictly opt-in unless calibrated edits pass both BPC and behavioral checks.
+
+<details>
+<summary>More benchmark charts (v0.1.37–v0.1.69 progression, prompt scaling, dual-GPU split sweeps)</summary>
 
 ![EXL3 Basalt + HotRod optimization progression from v0.1.63 to v0.1.69](docs/charts/basalt-exl3-optimizations-v0163-to-v0169.svg)
 
@@ -45,7 +98,29 @@ Measured on the project test box (RTX 5070 12 GiB @ 200W + RTX 5060 Ti 16 GiB @ 
 
 ![Dual-GPU layout and layer split sweep](docs/charts/dual-gpu-split-and-pipeline.svg)
 
-## Quick start
+</details>
+
+---
+
+## Not Just an Engine: The Full Agent Workbench
+
+Running fast tokens isn't enough for real work — the agent harness needs to keep long tool loops from drifting, corrupting edits, or overflowing context:
+
+- **Smarter Tool Loop (`crates/shadowzero-serve/src/orchestrator.rs`):**
+  - Native Windows `cmd` / `powershell`, `read_file`, `write_file`, `edit_file` (with automatic Windows `\r\n` fallback preserving CRLF files), `replace_lines` (with `expect` stale-line protection), `glob`, `grep`, `search`, `recall`, and `finish`.
+  - **Automatic Post-Edit Syntax Verification:** `write_file`, `edit_file`, and `replace_lines` immediately validate `.json` (in-process parse), `.py` (`ast.parse`), and `.js`/`.mjs`/`.cjs` (`node --check`) with a 4s cap, feeding syntax errors right back in the tool response so bugs get fixed on the very next turn (`SHADOWZERO_POST_EDIT_CHECK=0` to disable).
+  - **Model-Fault Recovery:** Automatically recovers stuttered/unclosed `<parameter=...>` XML tags, coerces bare boolean flags, and auto-nudges dropped tool calls (even when followed by echoed `[spans: ...]` annotations).
+- **Obsidian Vault, Project Memory & Long-Run Context Management:**
+  - Plain-markdown **Notes Vault** (`note_write`, `note_read`, `note_search`) synced atomically on disk with Obsidian `[[wikilinks]]` and instant hybrid BM25 + semantic indexing ([vault.rs](crates/shadowzero-serve/src/vault.rs), [semsearch.rs](crates/shadowzero-serve/src/semsearch.rs)).
+  - **12,000-char Pinned Notes** with safe in-place `replace`/`remove` edits and `restore`, **per-project memory** (`project_memory`), disk-backed long output logs (`recall`), and experimental model-driven **`collapse`** compaction.
+- **Desktop App (`shadowzero-ui.exe`), 3D CAD Viewer & Android Remote ([`clients/android`](clients/android/)):**
+  - Tauri 2 desktop launcher (plus headless tray mode `--headless`), `rAF`-coalesced timeline UI, Chats/Projects organization, live multi-GPU telemetry dashboard (`#dash`), and an inline **WebGL2 3D viewer** for `.stl`, `.obj`, and `.step` assemblies (with smooth creasing, section cuts, and 3200px PNG export).
+  - **Paired Android Remote (`0.2.3+`):** Tailscale/LAN remote client with PIN + SHA-256 bearer auth, live streaming thinking/replies, software-rendered `.stl`/`.obj` thumbnails, synced WebGL2 3D viewer, vault/memory screens, and cancellable event watchers.
+  - **Local Media MCP & Opt-In PC Control:** Park/resume dual-GPU LLM VRAM cleanly (`POST /v1/engine/park` & `/resume`) to run local HD image/video/4K upscale pipelines, plus loopback-only GUI control with `Ctrl+Alt+Esc` kill-switch.
+
+---
+
+## Quick Start
 
 ```bash
 cargo build --release
@@ -54,9 +129,11 @@ shadowzero serve path/to/model --gpus 0        # single GPU, fastest defaults (a
 shadowzero serve path/to/model --gpus 0,1      # dual GPU, auto-splits layers across both cards
 ```
 
-That opens the web chat UI at `http://127.0.0.1:8081/` (with a live multi-GPU Dashboard at `/#dash`) and an OpenAI-compatible API at `/v1/chat/completions`.
+That opens the web chat UI at `http://127.0.0.1:8081/` (live Dashboard at `/#dash`) and an OpenAI-compatible API at `/v1/chat/completions`.
 
-What every flag and environment switch does is in [docs/USAGE.md](docs/USAGE.md). ShadowZero keeps at least 4 GiB of system RAM free when sizing the pinned host expert tier, so on smaller machines pass `--ram-tier-gib` explicitly.
+What every flag and environment switch does is in [docs/USAGE.md](docs/USAGE.md). ShadowZero keeps at least 4 GiB of system RAM free by default when sizing the pinned host expert tier, so on smaller machines pass `--ram-tier-gib` explicitly.
+
+> **Model Scope:** ShadowZero targets **`Qwen3.8-Flash-Next`** (GGUF / EXL3). It is intentionally specialized rather than a general-purpose runner — dense Llama or plain Qwen3 GGUFs do not have a forward pass here.
 
 ## Examples
 
@@ -69,72 +146,41 @@ Standalone, zero-dependency examples live in [`examples/`](examples/README.md):
 
 ## Documentation
 
-| | |
+| Document | Covers |
 |---|---|
-| [docs/USAGE.md](docs/USAGE.md) | requirements, build, run, flags, environment variables, the API |
-| [docs/SPECULATION.md](docs/SPECULATION.md) | the verify pass, the drafters (prompt lookup, MTP, DFlash 2), AcceptMoE, what did not work |
-| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | the protocol, total-throughput scoring, resource charts, comparing with another engine, autotune, pitfalls |
-| [docs/TOOLS.md](docs/TOOLS.md) | every tool and binary |
-| [docs/STATUS.md](docs/STATUS.md) | what is measured, in order, including the wrong turns |
-| [docs/ARCH.md](docs/ARCH.md) | the model as math, from the file and the reference |
-| [docs/SHADOW_PLAN.md](docs/SHADOW_PLAN.md), [docs/HANDOFF.md](docs/HANDOFF.md) | the plan and the state handed over |
-| [CHANGELOG.md](CHANGELOG.md) | release notes |
+| [docs/USAGE.md](docs/USAGE.md) | Requirements, build, run, flags, environment variables, and HTTP API |
+| [docs/SPECULATION.md](docs/SPECULATION.md) | Verify pass, lookup/MTP/DFlash 2 drafters, AcceptMoE, and what lost |
+| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | A-B-B-A protocol, resource charts, autotune, and measurement pitfalls |
+| [docs/TOOLS.md](docs/TOOLS.md) | Developer scripts, trace capture, training, and CLI binaries |
+| [docs/STATUS.md](docs/STATUS.md) | Chronological engineering log of everything measured, including dead ends |
+| [docs/ARCH.md](docs/ARCH.md) | Model math and layer structure from weights and reference |
+| [docs/RESEARCH_WEIGHT_EDITING.md](docs/RESEARCH_WEIGHT_EDITING.md) | Direct weight/fact editing synthesis (`larql-cert`, `wsp-kit`, steering/BPC gates) |
+| [docs/SHADOW_PLAN.md](docs/SHADOW_PLAN.md), [docs/HANDOFF.md](docs/HANDOFF.md) | Architecture plan and engineering handoff notes |
+| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` through `v0.1.89`) |
 
-ShadowZero runs one model family: Qwen3.8-Flash-Next (everything above). Flint (`RecursiveSI/flint`, NVFP4) was removed from this
-build on 2026-11-07 (it stays in git history, tag `pre-flint-removal`; it will be tested on tandem.cpp later), and a Flint file
-is refused with a clear message. It is not a general LLM runner: a dense Llama or Qwen3 GGUF has no forward pass here.
+## Repository Layout
 
-## Server & Web UI
+```text
+crates/      Core engine & server (shadowzero-model, shadowzero-cuda, shadowzero-serve, shadowzero, shadowzero-ui, shadowzero-bench, shadowzero-eval)
+kernels/     Runtime-compiled CUDA C++ kernels (NVRTC)
+clients/     Android remote app (Jetpack Compose, Tailscale/LAN, shared WebGL2 3D viewer)
+examples/    Zero-dep PowerShell & Python API/telemetry examples
+docs/        USAGE, SPECULATION, BENCHMARKING, TOOLS, STATUS, ARCH, research notes, and SVG charts
+bench/       Controlled A/B harnesses and benchmark logs
+profiles/    Workload-tuned expert routing placement profiles (.shrc)
+tools/       DFlash 2 training, Shannon BPC gate, steering CLI, memory/benchmark utilities
+eval/        Frozen 14-case retrieval/answer benchmark (cases.jsonl, baseline.jsonl)
+memory/      Committed project memory store (indexed by bge-small-en-v1.5-q8_0)
+```
 
-* **Desktop app (`shadowzero-ui.exe`)**: Windows launcher built with Tauri 2 (and headless server-only tray mode via `shadowzero-ui.exe --headless`), pointing at `http://127.0.0.1:8081`.
-* **Chat UI & Dashboard**: Borderless timeline chat with a **Chats | Projects** sidebar (create jobs/projects, keep conversations ordered newest to oldest, assign chats across projects, and archive/restore older conversations), inline collapsible thinking traces, visible mid-task narration and uncollapsed tool steps (with an optional auto-collapse toggle in **Settings > Display**), reasoning-effort control, command palette (`Ctrl+Shift+P`), chat/project search (`Ctrl+K`), live context-window usage indicator, cancellable mid-reply message steering, inline generated photo (`<img>`) and playable video (`<video controls>`) cards, and local file/command/MCP tools. Rolling context compaction and optional auto-rollover (carrying pinned `Notes`) keep long agent sessions inside your VRAM budget, while the Dashboard (`/monitor` or `#dash`) tracks CPU, per-GPU load/VRAM/temps across both cards, expert-cache hit rates, and RAM/disk tier activity.
-* **Local Media MCP (`media` in `mcp.json`)**: Optional isolated Python stdio MCP server (`tools/media_mcp.py`, setup via `F:\ShadowMedia\venv` and `I:\ShadowMediaModels`) exposing `generate_photo` (HD `Z-Image-Turbo`), `generate_video` (HD `Wan2.2-TI2V-5B` T2V/I2V), and `upscale_media` (4K `3840x2160` `Real-ESRGAN` + NVENC/x264) by temporarily parking dual-GPU LLM VRAM (`POST /v1/engine/park`), running on the highest-VRAM GPU in a clean child worker, saving outputs under `outputs/`, and reloading the engine (`POST /v1/engine/resume`).
-* **API**: `POST /v1/chat/completions` (streaming or non-streaming), `GET /v1/models`, `/health`, `/metrics` (Prometheus), `/v1/status`, `/v1/telemetry`, `/v1/tools`, `/v1/tools/execute`, `GET`/`POST /v1/pc-control` (loopback-only opt-in Windows PC Control with always-on-top takeover banner, glowing screen border, and `Ctrl+Alt+Esc` emergency kill-switch), `GET`/`HEAD /v1/media/<file>` (with `Range` byte requests for video), and loopback-only `POST /v1/engine/park` & `POST /v1/engine/resume`.
+## The Frozen Yardstick (`shadowzero-eval`)
 
-## Layout
+`eval/cases.jsonl` holds 14 real engineering questions this project ran into, paired with the records that answer them. It stays **frozen** so self-improvement loops (editing prompts, skills, or search ranking) can measure real gains without grading on a shifting curve:
 
-    crates/          the engine (shadowzero-model, shadowzero-cuda, shadowzero-serve, shadow), shadowzero-bench, shadowzero-eval
-    kernels/         the CUDA C++ compiled at run time with NVRTC
-    examples/        quick PowerShell & Python examples (chat, streaming, tools, live GPU telemetry)
-    docs/            USAGE, SPECULATION, BENCHMARKING, TOOLS, STATUS, plans, and docs/charts/ SVGs
-    bench/           shadowzero-bench runs, one directory per comparison
-    profiles/        routing profiles for the RAM tier's placement
-    tools/           the harness and shadowzero_memory.py
-    bin/ models/     the embedder the memory tool drives
-    memory/          the store — committed, so it travels with the repo
-    eval/            the frozen yardstick: cases.jsonl, baseline.jsonl, prompts/, answers/
-
-`tools/shadowzero_memory.py` is stdlib-only: `add`, `index`, `search`, `stats`. Embedding is not done in Python —
-the tool shells out to `bin/llama-embedding.exe` with `models/bge-small-en-v1.5-q8_0.gguf` (384 dims). Search
-is cosine over the whole store, no ANN, since the store is a few thousand records at most.
-
-## The yardstick
-
-`eval/cases.jsonl` is 14 questions this project actually asked, each with the record that should answer it. It is
-**frozen**: a self-improvement loop may edit its skills, its prompts and its index parameters, but not this file —
-a ruler the measured thing is allowed to move stops being a ruler. Grading is substring matching, not an LLM
-judge, because a judge inside the loop is slow and gets gameable the moment the loop learns what it likes.
-
-The tool is `crates/shadowzero-eval` — Rust, because the project is Rust. Two arms, split on purpose:
-
-- **`cargo run -p shadowzero-eval -- rank`** — retrieval only. It touches no model, so it is deterministic and it can be
-  run from inside the session being improved. Baseline 2026-10-26, 16 records: **12/14 top-1, MRR 0.911**, recorded
-  in `eval/baseline.jsonl`; `verify` re-ranks and fails loudly if it has moved.
-- **`cargo run -p shadowzero-eval -- run`** — the answer arm. It needs a live model, and it spawns a **fresh** harness
-  session per case (one call, no tools, no skills) so the answer comes from the retrieved notes alone. Baseline, same
-  day: **14/14**, graded with `answers`. Two of the fourteen are answered correctly *despite* the retriever ranking
-  them 2nd and 4th — the answer arm passes where the rank arm does not, which is the honest reason to keep both arms
-  and not just the convenient one.
-
-The rank arm reproduces exactly; the answer arm does not, because it is a live model — re-running it reproduces the
-verdict, not the wording. That is the whole reason the deterministic arm is the one with a recorded baseline.
-
-The loop this enables is one edit at a time — a skill file, a prompt, an index parameter — re-scored, kept only if
-it beats baseline by more than the noise floor in [BENCH_NOISE.md](docs/BENCH_NOISE.md), and reverted otherwise.
-The model's weights are frozen, so every gain has to land as an artifact: a skill, a record, a tool. That is
-accumulation with a keep/revert gate, and it compounds; it is not the weights getting smarter, and it is not
-recursive past the point where the evaluator is fixed.
+- **`cargo run -p shadowzero-eval -- rank`** — deterministic retrieval-only check (`12/14 top-1, MRR 0.911` baseline in `eval/baseline.jsonl`).
+- **`cargo run -p shadowzero-eval -- run`** — end-to-end answer check spawning a clean single-turn session per case (`14/14` baseline).
+- Changes are kept only when they clear the noise floor documented in [docs/BENCH_NOISE.md](docs/BENCH_NOISE.md).
 
 ## License
 
-MIT, with both copyright holders. [NOTICE](NOTICE) says which parts came from where.
+MIT, with both copyright holders. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

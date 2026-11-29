@@ -1822,18 +1822,39 @@ impl SurvivalCalibrator {
                 break;
             }
         }
-        if record_cost && round_ms > 0.0 {
+        if record_cost && round_ms > 0.0 && self.rounds > 1 {
             let t = t_neural.clamp(1, DP_MAX_T);
             if self.cost_n[t] >= 2.0 {
                 let sample = round_ms.clamp(self.cost[t] * 0.5, self.cost[t] * 1.8);
                 self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * sample;
-            } else if self.cost_n[t] > 0.0 {
-                self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * round_ms;
+                self.cost_n[t] += 1.0;
+                self.cost_last[t] = self.rounds;
             } else {
-                self.cost[t] = round_ms;
+                let has_anchor = (1..=DP_MAX_T).any(|u| u != t && self.cost_n[u] >= 2.0);
+                let extreme_vs_anchor = has_anchor && {
+                    let a = self.anchor_cost_ms(t);
+                    round_ms > a * 1.8 || round_ms < a * 0.4
+                };
+                if !extreme_vs_anchor {
+                    if self.cost_n[t] > 0.0 {
+                        if round_ms < self.cost[t] * 0.6 {
+                            // First sample was a cold warmup spike (>1.67x slower than this warm sample); replace it without promoting to settled.
+                            self.cost[t] = round_ms;
+                        } else if round_ms > self.cost[t] * 1.8 {
+                            // Second sample was an isolated stall; clamp gently and keep bucket unsettled.
+                            let clamped = self.cost[t] * 1.8;
+                            self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * clamped;
+                        } else {
+                            self.cost[t] = 0.5 * self.cost[t] + 0.5 * round_ms;
+                            self.cost_n[t] += 1.0;
+                        }
+                    } else {
+                        self.cost[t] = round_ms;
+                        self.cost_n[t] = 1.0;
+                    }
+                    self.cost_last[t] = self.rounds;
+                }
             }
-            self.cost_n[t] += 1.0;
-            self.cost_last[t] = self.rounds;
         }
     }
 }
@@ -2549,9 +2570,12 @@ fn answer<'c>(
         i = end;
         PREFILL.0.store(i, Relaxed);
         if snap_at == Some(sess.tokens().len()) {
-            match sess.snapshot_to(true, true) {
-                Ok(s) => prefix.snap = Some(s),
-                Err(e) => eprintln!("shadowzero serve: prefix snapshot failed ({e})"),
+            let floor = shadowzero_cuda::pinned::ram_floor();
+            if shadowzero_cuda::pinned::available_headroom() > floor + (512 << 20) {
+                match sess.snapshot_to(true, true) {
+                    Ok(s) => prefix.snap = Some(s),
+                    Err(e) => eprintln!("shadowzero serve: prefix snapshot failed ({e})"),
+                }
             }
         }
     }
@@ -2578,7 +2602,7 @@ fn answer<'c>(
         }
         let floor = shadowzero_cuda::pinned::ram_floor();
         if (est <= budget || prefix.disk.is_some())
-            && shadowzero_cuda::pinned::available_ram() > floor + est as u64
+            && shadowzero_cuda::pinned::available_headroom() > floor + est as u64
         {
             let t1 = Instant::now();
             match sess.snapshot_to(true, true) {
@@ -3754,6 +3778,56 @@ OUTPUT{k} {}
         let aged = stale.monotone_costs();
         assert!(aged[6] < 50.0, "stale t3..t5 must not drag fresh t6 upward: {aged:?}");
         assert!(aged[4] < 45.0, "stale t4 should decay toward fresh anchor: {aged:?}");
+    }
+
+    #[test]
+    fn survival_calibrator_guards_cold_warmup_outliers() {
+        let high_probs = [0.97f32, 0.96, 0.95, 0.94, 0.92];
+
+        // 1. Round 1 cold warmup pass must not record cost; two subsequent warm passes settle cleanly.
+        let mut r1 = SurvivalCalibrator::new();
+        r1.observe(&high_probs, 5, 6, 177.0, true);
+        assert_eq!(r1.cost_n[6], 0.0, "round 1 must skip cost recording");
+        r1.observe(&high_probs, 5, 6, 46.0, true);
+        r1.observe(&high_probs, 5, 6, 48.0, true);
+        assert_eq!(r1.cost_n[6], 2.0);
+        assert!((r1.cost[6] - 47.0).abs() < 1e-6, "expected settled 47.0 ms, got {}", r1.cost[6]);
+
+        // 2. Cold first sample after round 1 (no settled anchor) gets replaced by warm samples and does not lock out k=5.
+        let mut cold_first = SurvivalCalibrator::new();
+        cold_first.rounds = 1;
+        cold_first.observe(&high_probs, 5, 6, 177.0, true);
+        assert_eq!(cold_first.cost_n[6], 1.0);
+        cold_first.observe(&high_probs, 5, 6, 46.0, true);
+        assert_eq!(cold_first.cost_n[6], 1.0, "cold spike replacement must not promote bucket to settled");
+        assert!((cold_first.cost[6] - 46.0).abs() < 1e-6);
+        cold_first.observe(&high_probs, 5, 6, 48.0, true);
+        assert_eq!(cold_first.cost_n[6], 2.0);
+        assert!(cold_first.cost[6] < 50.0, "expected < 50 ms after recovery, got {}", cold_first.cost[6]);
+        let (k, _) = cold_first.pick_len(SurvivalMode::Cost, &high_probs);
+        assert_eq!(k, 5, "warmed calibrator should allow k=5");
+
+        // 3. Anchored unsettled outlier: settled t=4,5 block 177 ms outlier on unsettled t=6.
+        let mut anchored = SurvivalCalibrator::new();
+        anchored.rounds = 10;
+        for _ in 0..3 {
+            anchored.observe(&high_probs[..3], 3, 4, 34.0, true);
+            anchored.observe(&high_probs[..4], 4, 5, 41.0, true);
+        }
+        anchored.observe(&high_probs, 5, 6, 177.0, true);
+        assert_eq!(anchored.cost_n[6], 0.0, "extreme outlier relative to settled anchor must be ignored");
+        let mono = anchored.monotone_costs();
+        assert!(mono[6] < 55.0, "anchored monotone cost for t=6 must stay < 55 ms, got {:?}", mono);
+        let (k_anch, _) = anchored.pick_len(SurvivalMode::Cost, &high_probs);
+        assert_eq!(k_anch, 5, "anchored calibrator must keep k=5");
+
+        // 4. Second-sample stall: warm first sample followed by 177 ms stall stays < 55 ms and unsettled.
+        let mut stall = SurvivalCalibrator::new();
+        stall.rounds = 1;
+        stall.observe(&high_probs, 5, 6, 46.0, true);
+        stall.observe(&high_probs, 5, 6, 177.0, true);
+        assert_eq!(stall.cost_n[6], 1.0, "isolated second-sample stall must keep bucket unsettled");
+        assert!(stall.cost[6] < 55.0, "second-sample stall must be clamped below 55 ms, got {}", stall.cost[6]);
     }
 
     #[test]
