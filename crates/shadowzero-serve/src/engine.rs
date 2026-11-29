@@ -1867,6 +1867,69 @@ fn argmax(v: &[f32]) -> u32 {
         .unwrap()
 }
 
+const DF_TOPK_K: usize = 16;
+
+fn df_dump_topk_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let on = std::env::var("SHADOWZERO_DF_DUMP_TOPK").is_ok_and(|v| v == "1");
+        if on {
+            std::env::var("SHADOWZERO_DF_DUMP").ok().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    })
+    .as_deref()
+}
+
+fn append_df_topk_sep(dir: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/topk.bin")) {
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let _ = f.write_all(&buf);
+    }
+}
+
+fn append_df_topk_pairs(dir: &str, target_pos: u32, pairs: &[(f32, u32)]) {
+    use std::io::Write;
+    let k = pairs.len().min(DF_TOPK_K);
+    if k == 0 {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/topk.bin")) {
+        let mut buf = Vec::with_capacity(8 + k * 8);
+        buf.extend_from_slice(&target_pos.to_le_bytes());
+        buf.extend_from_slice(&(k as u32).to_le_bytes());
+        for &(_, id) in &pairs[..k] {
+            buf.extend_from_slice(&id.to_le_bytes());
+        }
+        for &(logit, _) in &pairs[..k] {
+            buf.extend_from_slice(&logit.to_le_bytes());
+        }
+        let _ = f.write_all(&buf);
+    }
+}
+
+fn append_df_topk_full(dir: &str, target_pos: u32, logits: &[f32]) {
+    if logits.is_empty() {
+        return;
+    }
+    let k = logits.len().min(DF_TOPK_K);
+    let mut pairs: Vec<(f32, u32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32))
+        .collect();
+    if pairs.len() > k {
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
+        pairs.truncate(k);
+    }
+    pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    append_df_topk_pairs(dir, target_pos, &pairs);
+}
+
 /// The thinking budget by effort (the menu says Low ~1k, Medium ~4k): past it the think block is closed for the model.
 fn thinking_budget(effort: shadowzero_model::chat::Effort) -> usize {
     match effort {
@@ -2526,6 +2589,11 @@ fn answer<'c>(
         (p >= PREFIX_MIN && p > cached && p < ids.len()).then_some(p)
     });
     prefix.prev = ids.clone();
+    if cached == 0 {
+        if let Some(dir) = df_dump_topk_dir() {
+            append_df_topk_sep(dir);
+        }
+    }
     let unread = &ids[cached..];
     use std::sync::atomic::Ordering::Relaxed;
     PREFILL.0.store(0, Relaxed);
@@ -2583,6 +2651,11 @@ fn answer<'c>(
     let t_restore0 = Instant::now();
     if lent {
         sess.restore_cache();
+    }
+    if let Some(dir) = df_dump_topk_dir() {
+        if !last_logits.is_empty() {
+            append_df_topk_full(dir, sess.tokens().len() as u32, last_logits);
+        }
     }
     let t_restore = t_restore0.elapsed().as_secs_f64();
     let t_snap0 = Instant::now();
@@ -3030,11 +3103,17 @@ fn answer<'c>(
                 sess.flush_round(snap.as_ref())?;
                 match if top_mode { sess.step_top(next) } else { None } {
                     Some(t) => {
+                        if let Some(dir) = df_dump_topk_dir() {
+                            append_df_topk_pairs(dir, sess.tokens().len() as u32, &t);
+                        }
                         last_top = Some(t);
                         last_logits.clear();
                     }
                     None => {
                         *last_logits = sess.step(next);
+                        if let Some(dir) = df_dump_topk_dir() {
+                            append_df_topk_full(dir, sess.tokens().len() as u32, last_logits);
+                        }
                         last_top = None;
                     }
                 }
@@ -3046,6 +3125,7 @@ fn answer<'c>(
                 None => snap = Some(sess.snapshot(false)?),
             }
             let batch: Vec<u32> = std::iter::once(next).chain(draft.iter().copied()).collect();
+            let base_pos = sess.tokens().len();
             let t_v = Instant::now();
             let top = if top_mode { sess.step_batch_verify_top(&batch) } else { None };
             let (mut outs, mut outs_top) = match top {
@@ -3152,6 +3232,17 @@ fn answer<'c>(
                 let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
                 let accepted = keep - 1;
                 surv_cal.observe(np, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
+            }
+            if let Some(dir) = df_dump_topk_dir() {
+                if !outs_top.is_empty() {
+                    for (j, top) in outs_top.iter().take(keep).enumerate() {
+                        append_df_topk_pairs(dir, (base_pos + j + 1) as u32, top);
+                    }
+                } else {
+                    for (j, row) in outs.iter().take(keep).enumerate() {
+                        append_df_topk_full(dir, (base_pos + j + 1) as u32, row);
+                    }
+                }
             }
             if outs_top.is_empty() {
                 *last_logits = outs.swap_remove(keep - 1);
@@ -3828,6 +3919,37 @@ OUTPUT{k} {}
         stall.observe(&high_probs, 5, 6, 177.0, true);
         assert_eq!(stall.cost_n[6], 1.0, "isolated second-sample stall must keep bucket unsettled");
         assert!(stall.cost[6] < 55.0, "second-sample stall must be clamped below 55 ms, got {}", stall.cost[6]);
+    }
+
+    #[test]
+    fn df_topk_binary_format_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("sz_topk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_str().unwrap();
+
+        append_df_topk_sep(dir_s);
+        let mut logits = vec![-10.0f32; 40];
+        logits[3] = 5.5;
+        logits[19] = 4.25;
+        logits[7] = 3.0;
+        logits[35] = 2.5;
+        append_df_topk_full(dir_s, 42, &logits);
+
+        let bytes = std::fs::read(dir.join("topk.bin")).unwrap();
+        // Record 0: sep (0, 0) = 8 bytes; Record 1: (42, 16) + 16*u32 + 16*f32 = 8 + 128 = 136 bytes.
+        assert_eq!(bytes.len(), 8 + 136);
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let f32_at = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        assert_eq!((u32_at(0), u32_at(4)), (0, 0));
+        assert_eq!((u32_at(8), u32_at(12)), (42, 16));
+        assert_eq!((u32_at(16), u32_at(20), u32_at(24), u32_at(28)), (3, 19, 7, 35));
+        assert!((f32_at(16 + 64) - 5.5).abs() < 1e-6);
+        assert!((f32_at(20 + 64) - 4.25).abs() < 1e-6);
+        assert!((f32_at(24 + 64) - 3.0).abs() < 1e-6);
+        assert!((f32_at(28 + 64) - 2.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

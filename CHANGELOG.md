@@ -2,6 +2,19 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.93] — 2026-11-29
+### Added / Measured
+- **Top-K Teacher Logit Capture (`SHADOWZERO_DF_DUMP_TOPK=1`) in [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - When both `SHADOWZERO_DF_DUMP=<dir>` and `SHADOWZERO_DF_DUMP_TOPK=1` are set, `shadowzero serve` writes `{dir}/topk.bin` alongside `feats.bin` storing exact top-16 `(token_id, logit)` pairs keyed by `target_pos` (prefill boundary, speculative verify kept slots, and single-step fallbacks) for exact KL-distillation training and `T=0.6` rejection-sampling evaluation.
+- **Full-Pipeline DFlash 2 Trainer Upgrades ([`tools/dflash2_train.py`](tools/dflash2_train.py)) & `models/dflash2-max` Evaluation:**
+  - Fixed `generated_mask` assistant token ID (`74455`, excluding system/tool turns), extended context windows to `--maxlen 2048` with random window slicing, added delta-anchored unfrozen RMSNorms + short-conv `base_kernel` + `candidate_selector` codebooks (`--unfreeze-extras`), exponential slot-decay weighting (`0.85`), truncated full-vocab Top-K KL distillation (`T=0.6`), teacher-forced + free-running selector loss, and dual Greedy + analytical `T=0.6` rejection-sampling evaluation.
+  - Captured fresh `mixD18` corpus with `100.00%` `topk.bin` alignment (`mixd18_kd_train`: `80` seqs / `32,538` tok / `28,001` topk records; `mixd18_kd_val`: `16` seqs / `6,895` tok / `5,951` topk records; `mixd18_sess_train`: `220` real session windows / `308,334` tok; `mixd18_sess_val`: `24` windows / `33,770` tok), mixed with `feats`/`multi`/`nothink` (`510,369` train tokens total).
+  - Trained `models/dflash2-max` (`3,000` steps, rank-64 LoRA + `--unfreeze-extras` on `cuda:1`; restored step `2,750` best checkpoint): offline held-out Greedy acceptance `3.096 → 3.255` of `7` (`+5.1%`, all 7 slots improved `[0.760 0.636 0.568 0.493 0.447 0.384 0.353]`), offline `T=0.6` Focused `3.628` vs `3.707` base.
+  - **Live A-B-B-A Benchmark (`mixD18`, 4 prompts × 2 modes/arm = `1,163–1,175` Greedy + `2,048` Focused tok/arm):**
+    - **Greedy (`T=0`):** Stock `models/dflash2` `84.35` / `85.07` (mean **`84.71 tok/s`**, `2.18`/`2.26` acc/pass) vs `models/dflash2-max` `82.85` / `82.19` (mean **`82.52 tok/s`**, **`-2.58%`**, `2.03`/`2.07` acc/pass).
+    - **Focused (`T=0.6`, thinking on):** Stock `models/dflash2` `68.78` / `68.38` (mean **`68.58 tok/s`**, `1.60`/`1.54` acc/pass) vs `models/dflash2-max` `67.51` / `69.88` (mean **`68.69 tok/s`**, **`+0.16%`**, `1.40`/`1.53` acc/pass). On the 4k-token multi-turn agent prompt (`agent_longctx`), `models/dflash2-max` reached `71.57` / `72.01` (`71.79 tok/s`) vs stock `67.81` / `65.12` (`66.47 tok/s`, `+8.0%`).
+    - Kept `models/dflash2` as default (promotion gate missed on aggregate Greedy); `models/dflash2-max` remains saved on disk for `--dflash models/dflash2-max`.
+
 ## [0.1.92] — 2026-11-29
 ### Fixed
 - **Cold-Warmup / Outlier Guard in [`SurvivalCalibrator::observe`](crates/shadowzero-serve/src/engine.rs):**
