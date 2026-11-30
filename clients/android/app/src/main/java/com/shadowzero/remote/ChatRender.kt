@@ -355,9 +355,9 @@ fun renderMessage(m: Msg): List<RenderItem> = when (m.role) {
         // the model's thinking comes first as its own collapsible block, the way the page folds
         // its think block above the answer (ui.rs:3524)
         if (m.reasoning.isNotBlank()) out.add(RenderItem.Thinking(m.reasoning, m.thinkingFor))
-        if (prose.isNotBlank()) out.add(RenderItem.Text("Shadow", prose))
+        if (prose.isNotBlank()) out.add(RenderItem.Text("ShadowZero", prose))
         calls.forEach { out.add(RenderItem.ToolCall(if (it.name.isEmpty()) "unknown tool" else it.name, argsSummary(it.params))) }
-        if (prose.isBlank() && calls.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("Shadow", m.content.trim()))
+        if (prose.isBlank() && calls.isEmpty() && m.content.isNotBlank()) out.add(RenderItem.Text("ShadowZero", m.content.trim()))
         out
     }
     // the pictures are drawn in the bubble, so its words do not also count them

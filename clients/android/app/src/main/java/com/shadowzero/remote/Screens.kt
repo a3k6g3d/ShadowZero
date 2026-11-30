@@ -162,7 +162,7 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
                         // the live thinking card folds away on its own once the answer starts
                         // streaming, the way the page closes its think block (ui.rs:3643)
                         if (thinking.isNotBlank()) ThinkingCard(thinking, 0.0, stream.isEmpty())
-                        if (prose.isNotBlank()) Bubble("Shadow", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
+                        if (prose.isNotBlank()) Bubble("ShadowZero", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
                         if (calling.isNotEmpty()) ToolCallLine(calling, "the call is still being written")
                     }
                 }
@@ -222,7 +222,7 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
             IconButton(onClick = { pick.launch("*/*") }) { Icon(Icons.Default.Add, "Attach files") }
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
-                modifier = Modifier.weight(1f), placeholder = { Text("Ask Shadow...") },
+                modifier = Modifier.weight(1f), placeholder = { Text("Ask ShadowZero...") },
                 maxLines = 4
             )
             // while the PC runs this chat an empty box offers Stop; a typed message still goes (the
@@ -669,7 +669,7 @@ fun MemoryScreen(api: Api, mod: Modifier) {
         }
         val groups = groupNotes(notes, shownFilter, query)
         if (groups.isEmpty()) Text(
-            if (notes.isEmpty()) "Nothing remembered yet. Tell Shadow something lasting, or add a note below." else "No note matches.",
+            if (notes.isEmpty()) "Nothing remembered yet. Tell ShadowZero something lasting, or add a note below." else "No note matches.",
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         groups.forEach { (k, rows) ->

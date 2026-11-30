@@ -92,7 +92,7 @@ fun finishTurn(m: Msg, next: Msg?): List<RenderItem>? {
     val prose = stripToolCalls(m.content)
     return listOfNotNull(
         if (m.reasoning.isNotBlank()) RenderItem.Thinking(m.reasoning, m.thinkingFor) else null,
-        if (prose.isNotBlank()) RenderItem.Text("Shadow", prose) else null,
+        if (prose.isNotBlank()) RenderItem.Text("ShadowZero", prose) else null,
         card
     )
 }

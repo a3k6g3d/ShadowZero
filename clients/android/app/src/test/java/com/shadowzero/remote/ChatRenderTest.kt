@@ -53,7 +53,7 @@ class ChatRenderTest {
         val items = renderMessage(Msg("assistant", realCall))
         assertEquals(2, items.size)
         val prose = items[0] as RenderItem.Text
-        assertEquals("Shadow", prose.who)
+        assertEquals("ShadowZero", prose.who)
         // the prose keeps the blank line where the call block was, exactly as the page's stripToolCalls leaves it
         assertEquals("Let me read that.\n\nand then I checked the rest.", prose.text)
         val call = items[1] as RenderItem.ToolCall
@@ -75,7 +75,7 @@ class ChatRenderTest {
         val said = "Emit the <tool_call> tag again using <function=name>, or call finish."
         assertEquals(said, stripToolCalls(said))
         assertTrue(findToolCallSpans(said).isEmpty())
-        assertEquals(listOf<RenderItem>(RenderItem.Text("Shadow", said)), renderMessage(Msg("assistant", said)))
+        assertEquals(listOf<RenderItem>(RenderItem.Text("ShadowZero", said)), renderMessage(Msg("assistant", said)))
         // a call block that ends without its parameters closed is the model still writing it,
         // and the name it has reached is what the live bubble shows
         val half = "Now: <tool_call>\n<function=cmd>\n<parameter=command>Run the unit tests"
@@ -175,7 +175,7 @@ class ChatRenderTest {
     @Test
     fun aRunOfStepsFoldsIntoOneGroup() {
         val items = listOf(
-            RenderItem.Text("Shadow", "hi"),
+            RenderItem.Text("ShadowZero", "hi"),
             RenderItem.ToolCall("cmd", "command=\"git status\""),
             RenderItem.ToolResult("clean", false),
             RenderItem.ToolCall("read_file", "path=\"a\""),
@@ -202,7 +202,7 @@ class ChatRenderTest {
     fun proseSplitsTwoRunsIntoTwoGroups() {
         val items = listOf(
             RenderItem.ToolCall("cmd", "a"), RenderItem.ToolResult("ok", false),
-            RenderItem.Text("Shadow", "mid"),
+            RenderItem.Text("ShadowZero", "mid"),
             RenderItem.ToolCall("cmd", "b"), RenderItem.ToolResult("ok", false)
         )
         val g = groupToolSteps(items)
@@ -333,7 +333,7 @@ class ChatRenderTest {
         val m = Msg("assistant", "The answer.", "", "I looked at the file first.", 3.2)
         val items = renderMessage(m)
         assertEquals(RenderItem.Thinking("I looked at the file first.", 3.2), items[0])
-        assertEquals(RenderItem.Text("Shadow", "The answer."), items[1])
+        assertEquals(RenderItem.Text("ShadowZero", "The answer."), items[1])
     }
 
     @Test

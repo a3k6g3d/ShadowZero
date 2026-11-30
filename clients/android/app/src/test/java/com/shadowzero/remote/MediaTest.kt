@@ -78,7 +78,7 @@ class MediaTest {
     fun theViewerStepsThroughTheChatsPicturesInOrder() {
         val items = listOf(
             RenderItem.Text("You", "look", listOf("data:image/jpeg;base64,AAA")),
-            RenderItem.Text("Shadow", "![m](/v1/media/m.stl)\n![p](/v1/media/p.png)"),
+            RenderItem.Text("ShadowZero", "![m](/v1/media/m.stl)\n![p](/v1/media/p.png)"),
             RenderItem.ToolResult("made /v1/media/gen.png and /v1/media/p.png", false)
         )
         assertEquals(listOf("data:image/jpeg;base64,AAA", "/v1/media/p.png", "/v1/media/gen.png"), picturesIn(items))

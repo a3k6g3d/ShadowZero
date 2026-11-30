@@ -233,7 +233,7 @@ fun MediaStrip(paths: List<String>) {
     paths.filter { mediaKind(it) != MediaKind.IMAGE }.forEach { MediaBlock("", it) }
 }
 
-/** Puts a picture in the phone's gallery (Pictures/Shadow), or on Android 9 and older in the app's own pictures folder; says where. */
+/** Puts a picture in the phone's gallery (Pictures/ShadowZero), or on Android 9 and older in the app's own pictures folder; says where. */
 fun savePicture(ctx: Context, name: String, bytes: ByteArray): String {
     val safe = name.replace(Regex("[^A-Za-z0-9_.-]"), "_").ifBlank { "picture.png" }
     val mime = when (safe.substringAfterLast('.').lowercase()) { "jpg", "jpeg" -> "image/jpeg"; "webp" -> "image/webp"; "gif" -> "image/gif"; else -> "image/png" }
@@ -241,11 +241,11 @@ fun savePicture(ctx: Context, name: String, bytes: ByteArray): String {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, safe)
             put(MediaStore.Images.Media.MIME_TYPE, mime)
-            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Shadow")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ShadowZero")
         }
         val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: throw IllegalStateException("the gallery refused it")
         ctx.contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
-        "Saved to Pictures/Shadow"
+        "Saved to Pictures/ShadowZero"
     } else {
         val file = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), safe)
         file.writeBytes(bytes)

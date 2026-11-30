@@ -17,10 +17,10 @@ class ChatRunService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(NotificationChannel("run", "Shadow run", NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel("run", "ShadowZero run", NotificationManager.IMPORTANCE_LOW))
         }
         val notif: Notification = NotificationCompat.Builder(this, "run")
-            .setContentTitle("Shadow is answering")
+            .setContentTitle("ShadowZero is answering")
             .setContentText("A turn is running on the PC")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
