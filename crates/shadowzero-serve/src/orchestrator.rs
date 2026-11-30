@@ -356,6 +356,20 @@ pub fn coerce_arguments(name: &str, arguments: &Value) -> Value {
             }
         }
     }
+    // a vault note changed with the pinned-notes tool's words: `replace` + `with` are `find` + `text`.  Only as a pair on a named note
+    // with a non-empty `replace`: `with` alone, or an empty passage, must never become the note's whole text (STATUS 249)
+    if name == "note_write"
+        && obj.contains_key("path")
+        && !["find", "text", "mode"].iter().any(|k| obj.contains_key(*k))
+        && obj.get("replace").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        && obj.contains_key("with")
+    {
+        for (from, to) in [("replace", "find"), ("with", "text")] {
+            if let Some(v) = obj.remove(from) {
+                obj.insert(to.to_string(), v);
+            }
+        }
+    }
     let mut out = obj.clone();
     for (k, v) in &obj {
         let (Some(s), Some(ty)) = (
@@ -2032,6 +2046,21 @@ b"}));
         for empty in [json!({}), json!({"done": "  "}), json!({"done": ""})] {
             let e = finish_ack(&empty);
             assert!(e.is_error && e.output.contains("needs done"), "{}", e.output);
+        }
+    }
+
+    #[test]
+    fn a_note_write_with_replace_and_with_changes_a_passage() {
+        let a = coerce_arguments("note_write", &json!({"path": "plan", "replace": "old", "with": "new"}));
+        assert_eq!((a["find"].as_str(), a["text"].as_str()), (Some("old"), Some("new")));
+        // never a whole-note overwrite: `with` alone, an empty passage, a mode or no path leave the call as it was
+        for kept in [
+            json!({"path": "plan", "with": "new"}),
+            json!({"path": "plan", "replace": "  ", "with": "new"}),
+            json!({"path": "plan", "replace": "old", "with": "new", "mode": "append"}),
+            json!({"replace": "old", "with": "new"}),
+        ] {
+            assert!(coerce_arguments("note_write", &kept).get("text").is_none(), "{kept}");
         }
     }
 

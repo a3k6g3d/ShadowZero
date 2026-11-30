@@ -492,7 +492,10 @@ pub struct Written {
 pub fn write(root: &Path, folder: &str, args: &Value) -> Result<Written, String> {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
     if raw.is_empty() {
-        return Err("give the note's name (path), for example \"build plan\" or \"RSI/build plan\"".into());
+        // the pinned-notes tool's words here mean the wrong tool was picked (STATUS 249)
+        let pinned = ["replace", "with", "append", "remove"].iter().any(|k| args.get(*k).is_some());
+        let hint = if pinned { "; to change your pinned notes use the notes tool instead (notes replace=... with=..., or notes append=...)" } else { "" };
+        return Err(format!("give the note's name (path), for example \"build plan\" or \"RSI/build plan\"{hint}"));
     }
     let text = args.get("text").and_then(Value::as_str).map(|t| t.replace("\r\n", "\n"));
     let find_text = args.get("find").and_then(Value::as_str).map(|t| t.replace("\r\n", "\n")).filter(|t| !t.is_empty());
@@ -962,6 +965,15 @@ mod tests {
 
     fn body(root: &Path, rel: &str) -> String {
         std::fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn a_write_with_no_path_names_the_notes_tool_when_its_words_were_used() {
+        let nowhere = Path::new("unused");
+        let e = w(nowhere, "P", json!({"replace": "a", "with": "b"})).unwrap_err();
+        assert!(e.contains("(path)") && e.contains("use the notes tool"), "{e}");
+        let e = w(nowhere, "P", json!({"text": "a"})).unwrap_err();
+        assert!(e.contains("(path)") && !e.contains("notes tool"), "{e}");
     }
 
     #[test]
