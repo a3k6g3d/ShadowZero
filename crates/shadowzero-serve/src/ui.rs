@@ -2404,6 +2404,13 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     const SELF_CTX_KEEP_TAIL = 1;          // keeps the active call message intact before auto-snapping
     const SELF_CTX_GAP = 2;                // minimum messages since last collapse
     const SELF_CTX_SUMMARY_MIN = 20, SELF_CTX_SUMMARY_MAX = 4000;
+    // STATUS 245: the summary may be longer for a long span (a sixth of its characters, up to 8000), and from 90% up to a third of it (at most 12000): in a live
+    // chat 35 of 136 collapse calls were refused only for 4,011-9,016-char summaries of 25-95k-char spans (all 35 fit this cap), each retry a full step, and
+    // three in a row at 94-100% ran the window over (101%) into the page's own snapshot.
+    function collapseSummaryMax(spanChars, frac) {
+      const max = Math.min(8000, Math.max(SELF_CTX_SUMMARY_MAX, Math.floor(spanChars / 6)));
+      return frac >= 0.90 ? Math.max(max, Math.min(12000, Math.floor(spanChars / 3))) : max;
+    }
     let selfCtxOn = localStorage.getItem('shadow_self_ctx') === 'true';
     function setSelfCtxOn(on) { selfCtxOn = !!on; localStorage.setItem('shadow_self_ctx', selfCtxOn); }
     function selfCtxActive() { return selfCtxOn && toolsEnabled && serverCtx > 0; }
@@ -2556,7 +2563,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       input_schema: { type: 'object', properties: {
         start: { type: 'integer', description: 'First message number in the span to collapse (mN)' },
         end: { type: 'integer', description: 'Last message number in the span to collapse (mN), inclusive' },
-        summary: { type: 'string', description: 'Concise summary preserving everything still needed from those messages (' + SELF_CTX_SUMMARY_MIN + '-' + SELF_CTX_SUMMARY_MAX + ' chars)' } },
+        summary: { type: 'string', description: 'Concise summary preserving everything still needed from those messages (' + SELF_CTX_SUMMARY_MIN + '-' + SELF_CTX_SUMMARY_MAX + ' chars; a long span allows up to a sixth of its characters, at most 8000)' } },
         required: ['start', 'end', 'summary'] }
     };
     function runCollapseTool(args) {
@@ -2596,7 +2603,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         return err(`m${start}-m${end} holds only ${chars} characters (minimum ${SELF_CTX_MIN_CHARS}): include more finished steps (valid range: m${steps[0].start}-m${steps[steps.length - 1].end})`);
       }
       if (summary.length < SELF_CTX_SUMMARY_MIN) return err(`write a fuller summary (${summary.length} chars < ${SELF_CTX_SUMMARY_MIN}): keep paths, line numbers, exact values, decisions`);
-      if (summary.length > SELF_CTX_SUMMARY_MAX) return err(`the summary is ${summary.length} characters: at most ${SELF_CTX_SUMMARY_MAX}`);
+      const summaryMax = collapseSummaryMax(chars, f);
+      if (summary.length > summaryMax) return err(`the summary is ${summary.length} characters: at most ${summaryMax} for m${start}-m${end} (${chars} characters); cut about ${summary.length - summaryMax} characters and call collapse again with the same start and end (keep paths, line numbers, exact values, decisions)`);
       ctxCollapses = validCollapses(ctxCollapses.filter(c => !absorbed.includes(c)).concat([{ start, end, summary, made: n }]), n + 1);
       lastSentCollapseKey = '';
       const snappedNote = (start !== rawStart || end !== rawEnd) ? ` (snapped from m${rawStart}-m${rawEnd} to step boundaries)` : '';
