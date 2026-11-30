@@ -3239,7 +3239,6 @@ fn answer<'c>(
                             }
                             (kp.max(1), 0, 1.0)
                         };
-                        let _ = k_b;
                         end_surv = Some(s_end);
                         sd.tokens.truncate(k_pick);
                         sd.max_probs.truncate(k_pick);
@@ -3247,7 +3246,7 @@ fn answer<'c>(
                         d_probs = Some(sd.max_probs);
                         d_margins = Some(sd.margins);
                         if is_sampled_dist {
-                            sd.cands.truncate(k_pick.max(2));
+                            sd.cands.truncate(if k_b >= 2 { k_pick.max(2) } else { k_pick });
                             sd.q.truncate(k_pick);
                             d_dist = Some((sd.cands, sd.q));
                         }
@@ -3649,7 +3648,7 @@ fn answer<'c>(
                 spec_pos[i.min(7)].0 += 1;
                 let stop_d = tok.is_eog(d) || stops.contains(&d);
                 if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
-                    if i < dc.len() {
+                    if i < dc.len() && i < dq.len() {
                         let verified = match outs_top.get(i) {
                             Some(top) => sm.verify_draft_top(top, d, &dc[i], &dq[i], n),
                             None => sm.verify_draft_full(&outs[i], &gen, d, &dc[i], &dq[i], n),

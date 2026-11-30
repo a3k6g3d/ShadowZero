@@ -2,6 +2,11 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.99] — 2026-11-30
+### Fixed
+- **Suffix-Chained Sampled Verification Panic When `k_pick == 1` ([`engine.rs`](crates/shadowzero-serve/src/engine.rs)):**
+  - Restricted `sd.cands.truncate(k_pick.max(2))` to tree passes needing `cand[1]` (`if k_b >= 2 { k_pick.max(2) } else { k_pick }`) and guarded linear sampled verification with `i < dc.len() && i < dq.len()`, fixing `index out of bounds: the len is 1 but the index is 1` when `SuffixDrafter` chained a token after a single neural draft (`k_pick == 1`).
+
 ## [0.1.98] — 2026-11-30
 ### Added / Measured
 - **EV-Gated Small DFlash2 Branch Trees (`SHADOWZERO_DF_TREE=1`, `SHADOWZERO_DF_TREE_MARGIN=0.005`) in [`forward.cu`](kernels/forward.cu), [`kernels.rs`](crates/shadowzero-cuda/src/kernels.rs), [`dflash.rs`](crates/shadowzero-cuda/src/dflash.rs), [`session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs), [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`sampler.rs`](crates/shadowzero-serve/src/sampler.rs), [`slotsess.rs`](crates/shadowzero-serve/src/slotsess.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
