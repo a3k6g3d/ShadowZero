@@ -4965,6 +4965,360 @@ extern "C" __global__ void proxy_compact_seen(unsigned int* g_seen, unsigned int
     pdl_launch_dependents();
 }
 
+// ------------------------------------------------------------------------------------ Certified Q8 proxy (Cauchy-Schwarz bounds)
+static __device__ __forceinline__ int dp4a_s32_s32(int a_s8x4, int b_s8x4, int c) {
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a_s8x4), "r"(b_s8x4), "r"(c));
+    return d;
+}
+
+static __device__ __forceinline__ int cert_order_key(float f) {
+    int i = __float_as_int(f);
+    return i >= 0 ? i : (i ^ 0x7FFFFFFF);
+}
+
+static __device__ __forceinline__ float cert_key_value(int k) {
+    return __int_as_float(k >= 0 ? k : (k ^ 0x7FFFFFFF));
+}
+
+static __device__ __forceinline__ float cert_score_error_bound(float hn, float coef, float dn, float qn) {
+    float r = __fmaf_ru(dn, qn, __fmul_ru(hn, coef));
+    return (r == r) ? r : __int_as_float(0x7f800000);
+}
+
+// Grid = (ceil(rows / 256), 1, 1), Block = (256, 1, 1): converts accumulated error/norm squares into Cauchy-Schwarz coef and qn.
+extern "C" __global__ void proxy_q8_finalize_cert(const float* e2, const float* w2, const float* q2,
+                                                  float* coef, float* qn, unsigned int rows) {
+    const unsigned int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= rows) return;
+    const float kHeadCertRounding = 2.0e-3f;
+    const float kNormPadding = 1.0005f;
+    float qnorm = sqrtf(q2[n]);
+    coef[n] = (sqrtf(e2[n]) + kHeadCertRounding * (sqrtf(w2[n]) + qnorm)) * kNormPadding;
+    qn[n] = qnorm * kNormPadding;
+}
+
+// Grid = (1, 1, 1), Block = (32, 1, 1): initializes per-row norm accumulators and atomicMax key before proxy_q8_quant_x.
+extern "C" __global__ void proxy_q8_init(float* h2, float* d2, int* best_lb_key, unsigned int m) {
+    pdl_wait();
+    const unsigned int tid = threadIdx.x;
+    if (tid < m) {
+        h2[tid] = 0.0f;
+        d2[tid] = 0.0f;
+        best_lb_key[tid] = (int) 0x80000000u;
+    }
+    pdl_launch_dependents();
+}
+
+// Grid = (cols / 128, m, 1), Block = (128, 1, 1): 2-part per-128 int8 quantization of rotated inputs + exact ||x||^2 and ||x - q(x)||^2.
+extern "C" __global__ void proxy_q8_quant_x(const float* xr, unsigned int xs, int* xq_hi, float* x_sc_hi,
+                                            int* xq_lo, float* x_sc_lo, float* h2, float* d2, unsigned int cols) {
+    __shared__ float smax[4];
+    __shared__ float ssum[4];
+    const unsigned int b = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const unsigned int n_b = cols >> 7u, lane = tid & 31u, warp = tid >> 5u;
+    pdl_wait();
+    float xv = xr[(u64) tok * xs + b * 128u + tid];
+    float am = fabsf(xv);
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+    if (lane == 0) smax[warp] = am;
+    __syncthreads();
+    if (tid < 4u) am = smax[tid];
+    if (warp == 0) {
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+        if (lane == 0) smax[0] = am;
+    }
+    __syncthreads();
+    float sc_hi = (smax[0] > 0.0f) ? (smax[0] / 127.0f) : 0.0f;
+    float inv_hi = (sc_hi > 0.0f) ? (1.0f / sc_hi) : 0.0f;
+    int q_hi = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, xv * inv_hi)));
+    float rem = xv - sc_hi * (float) q_hi;
+
+    float am_lo = fabsf(rem);
+    for (int off = 16; off > 0; off >>= 1) am_lo = fmaxf(am_lo, __shfl_xor_sync(0xffffffffu, am_lo, off));
+    if (lane == 0) smax[warp] = am_lo;
+    __syncthreads();
+    if (tid < 4u) am_lo = smax[tid];
+    if (warp == 0) {
+        am_lo = fmaxf(am_lo, __shfl_xor_sync(0xffffffffu, am_lo, 2));
+        am_lo = fmaxf(am_lo, __shfl_xor_sync(0xffffffffu, am_lo, 1));
+        if (lane == 0) smax[0] = am_lo;
+    }
+    __syncthreads();
+    float sc_lo = (smax[0] > 1e-30f) ? (smax[0] / 127.0f) : 0.0f;
+    float inv_lo = (sc_lo > 1e-30f) ? (1.0f / sc_lo) : 0.0f;
+    int q_lo = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, rem * inv_lo)));
+    float err = rem - sc_lo * (float) q_lo;
+
+    int qh0 = __shfl_sync(0xffffffffu, q_hi, (lane & ~3u) | 0u);
+    int qh1 = __shfl_sync(0xffffffffu, q_hi, (lane & ~3u) | 1u);
+    int qh2 = __shfl_sync(0xffffffffu, q_hi, (lane & ~3u) | 2u);
+    int qh3 = __shfl_sync(0xffffffffu, q_hi, (lane & ~3u) | 3u);
+    int ql0 = __shfl_sync(0xffffffffu, q_lo, (lane & ~3u) | 0u);
+    int ql1 = __shfl_sync(0xffffffffu, q_lo, (lane & ~3u) | 1u);
+    int ql2 = __shfl_sync(0xffffffffu, q_lo, (lane & ~3u) | 2u);
+    int ql3 = __shfl_sync(0xffffffffu, q_lo, (lane & ~3u) | 3u);
+    if ((lane & 3u) == 0u) {
+        int ph = (int) (((unsigned int) (unsigned char) (signed char) qh0)
+                      | (((unsigned int) (unsigned char) (signed char) qh1) << 8)
+                      | (((unsigned int) (unsigned char) (signed char) qh2) << 16)
+                      | (((unsigned int) (unsigned char) (signed char) qh3) << 24));
+        int pl = (int) (((unsigned int) (unsigned char) (signed char) ql0)
+                      | (((unsigned int) (unsigned char) (signed char) ql1) << 8)
+                      | (((unsigned int) (unsigned char) (signed char) ql2) << 16)
+                      | (((unsigned int) (unsigned char) (signed char) ql3) << 24));
+        u64 qoff = ((u64) tok * n_b + b) * 32u + (tid >> 2u);
+        xq_hi[qoff] = ph;
+        xq_lo[qoff] = pl;
+    }
+
+    float hs = __fmaf_ru(xv, xv, 0.0f);
+    for (int off = 16; off > 0; off >>= 1) hs += __shfl_xor_sync(0xffffffffu, hs, off);
+    if (lane == 0) ssum[warp] = hs;
+    __syncthreads();
+    if (tid == 0) {
+        float htot = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+        atomicAdd(&h2[tok], htot);
+    }
+    __syncthreads();
+    float ds = __fmaf_ru(err, err, 0.0f);
+    for (int off = 16; off > 0; off >>= 1) ds += __shfl_xor_sync(0xffffffffu, ds, off);
+    if (lane == 0) ssum[warp] = ds;
+    __syncthreads();
+    if (tid == 0) {
+        float dtot = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+        atomicAdd(&d2[tok], dtot);
+        u64 soff = (u64) tok * n_b + b;
+        x_sc_hi[soff] = sc_hi;
+        x_sc_lo[soff] = sc_lo;
+    }
+    pdl_launch_dependents();
+}
+
+template <unsigned int M>
+static __device__ __forceinline__ void proxy_q8_dp4a_cert_impl(
+    const u8* __restrict__ w_q8, const u16* __restrict__ w_sc,
+    const float* __restrict__ coef, const float* __restrict__ qn,
+    const int* __restrict__ xq_hi, const float* __restrict__ x_sc_hi,
+    const int* __restrict__ xq_lo, const float* __restrict__ x_sc_lo,
+    const float* __restrict__ h2, const float* __restrict__ d2,
+    float* __restrict__ blk_lb, float* __restrict__ blk_ub, int* __restrict__ best_lb_key,
+    unsigned int n_ob, unsigned int cols, unsigned int m) {
+    __shared__ int s_xq_hi[M][32];
+    __shared__ int s_xq_lo[M][32];
+    __shared__ float s_xsc_hi[M];
+    __shared__ float s_xsc_lo[M];
+    __shared__ float s_hn[M];
+    __shared__ float s_dn[M];
+    __shared__ float s_wlb[4][M];
+    __shared__ float s_wub[4][M];
+    const unsigned int ob = blockIdx.x, tid = threadIdx.x, n_b = cols >> 7u;
+    pdl_wait();
+    if (tid < m) {
+        const float kNormPadding = 1.0005f;
+        s_hn[tid] = sqrtf(h2[tid]) * kNormPadding;
+        s_dn[tid] = sqrtf(d2[tid]) * kNormPadding;
+    }
+    float acc[M];
+#pragma unroll
+    for (unsigned int j = 0; j < M; j++) acc[j] = 0.0f;
+    for (unsigned int b = 0; b < n_b; b++) {
+        for (unsigned int idx = tid; idx < m * 32u; idx += 128u) {
+            unsigned int j = idx >> 5u, k = idx & 31u;
+            u64 off = ((u64) j * n_b + b) * 32u + k;
+            s_xq_hi[j][k] = xq_hi[off];
+            s_xq_lo[j][k] = xq_lo[off];
+        }
+        if (tid < m) {
+            u64 soff = (u64) tid * n_b + b;
+            s_xsc_hi[tid] = x_sc_hi[soff];
+            s_xsc_lo[tid] = x_sc_lo[soff];
+        }
+        __syncthreads();
+        int ia_hi[M], ia_lo[M];
+#pragma unroll
+        for (unsigned int j = 0; j < M; j++) { ia_hi[j] = 0; ia_lo[j] = 0; }
+#pragma unroll
+        for (unsigned int ch = 0; ch < 8u; ch++) {
+            uint4 qw = ((const uint4*) w_q8)[((u64) ob * (n_b * 8u) + b * 8u + ch) * 128u + tid];
+            int w0 = (int) qw.x, w1 = (int) qw.y, w2 = (int) qw.z, w3 = (int) qw.w;
+            unsigned int xbase = ch * 4u;
+#pragma unroll
+            for (unsigned int j = 0; j < M; j++) {
+                if (M == 1 || j < m) {
+                    ia_hi[j] = dp4a_s32_s32(s_xq_hi[j][xbase + 0u], w0, ia_hi[j]);
+                    ia_hi[j] = dp4a_s32_s32(s_xq_hi[j][xbase + 1u], w1, ia_hi[j]);
+                    ia_hi[j] = dp4a_s32_s32(s_xq_hi[j][xbase + 2u], w2, ia_hi[j]);
+                    ia_hi[j] = dp4a_s32_s32(s_xq_hi[j][xbase + 3u], w3, ia_hi[j]);
+                    ia_lo[j] = dp4a_s32_s32(s_xq_lo[j][xbase + 0u], w0, ia_lo[j]);
+                    ia_lo[j] = dp4a_s32_s32(s_xq_lo[j][xbase + 1u], w1, ia_lo[j]);
+                    ia_lo[j] = dp4a_s32_s32(s_xq_lo[j][xbase + 2u], w2, ia_lo[j]);
+                    ia_lo[j] = dp4a_s32_s32(s_xq_lo[j][xbase + 3u], w3, ia_lo[j]);
+                }
+            }
+        }
+        float wsc = f16_to_f32(w_sc[((u64) ob * n_b + b) * 128u + tid]);
+#pragma unroll
+        for (unsigned int j = 0; j < M; j++) {
+            if (M == 1 || j < m) {
+                float ddot = fmaf(s_xsc_hi[j], (float) ia_hi[j], s_xsc_lo[j] * (float) ia_lo[j]);
+                acc[j] = fmaf(wsc, ddot, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+    const float row_coef = coef[(u64) ob * 128u + tid];
+    const float row_qn = qn[(u64) ob * 128u + tid];
+    const unsigned int warp = tid >> 5u, lane = tid & 31u;
+#pragma unroll
+    for (unsigned int j = 0; j < M; j++) {
+        float lb = -__int_as_float(0x7f800000);
+        float ub = __int_as_float(0x7f800000);
+        if (M == 1 || j < m) {
+            float rad = cert_score_error_bound(s_hn[j], row_coef, s_dn[j], row_qn);
+            float a = acc[j];
+            if (a == a && rad == rad) {
+                lb = a - rad;
+                ub = a + rad;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            lb = fmaxf(lb, __shfl_xor_sync(0xffffffffu, lb, off));
+            ub = fmaxf(ub, __shfl_xor_sync(0xffffffffu, ub, off));
+        }
+        if (lane == 0u) {
+            s_wlb[warp][j] = lb;
+            s_wub[warp][j] = ub;
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        for (unsigned int j = 0; j < m && j < M; j++) {
+            float blb = fmaxf(fmaxf(s_wlb[0][j], s_wlb[1][j]), fmaxf(s_wlb[2][j], s_wlb[3][j]));
+            float bub = fmaxf(fmaxf(s_wub[0][j], s_wub[1][j]), fmaxf(s_wub[2][j], s_wub[3][j]));
+            blk_lb[(u64) j * n_ob + ob] = blb;
+            blk_ub[(u64) j * n_ob + ob] = bub;
+            atomicMax(&best_lb_key[j], cert_order_key(blb));
+        }
+    }
+    pdl_launch_dependents();
+}
+
+extern "C" __global__ void __launch_bounds__(128) proxy_q8_dp4a_cert_m1(
+    const u8* w_q8, const u16* w_sc, const float* coef, const float* qn,
+    const int* xq_hi, const float* x_sc_hi, const int* xq_lo, const float* x_sc_lo,
+    const float* h2, const float* d2, float* blk_lb, float* blk_ub, int* best_lb_key,
+    unsigned int n_ob, unsigned int cols, unsigned int m) {
+    proxy_q8_dp4a_cert_impl<1>(w_q8, w_sc, coef, qn, xq_hi, x_sc_hi, xq_lo, x_sc_lo, h2, d2, blk_lb, blk_ub, best_lb_key, n_ob, cols, m);
+}
+
+extern "C" __global__ void __launch_bounds__(128) proxy_q8_dp4a_cert_m4(
+    const u8* w_q8, const u16* w_sc, const float* coef, const float* qn,
+    const int* xq_hi, const float* x_sc_hi, const int* xq_lo, const float* x_sc_lo,
+    const float* h2, const float* d2, float* blk_lb, float* blk_ub, int* best_lb_key,
+    unsigned int n_ob, unsigned int cols, unsigned int m) {
+    proxy_q8_dp4a_cert_impl<4>(w_q8, w_sc, coef, qn, xq_hi, x_sc_hi, xq_lo, x_sc_lo, h2, d2, blk_lb, blk_ub, best_lb_key, n_ob, cols, m);
+}
+
+extern "C" __global__ void __launch_bounds__(128) proxy_q8_dp4a_cert_m8(
+    const u8* w_q8, const u16* w_sc, const float* coef, const float* qn,
+    const int* xq_hi, const float* x_sc_hi, const int* xq_lo, const float* x_sc_lo,
+    const float* h2, const float* d2, float* blk_lb, float* blk_ub, int* best_lb_key,
+    unsigned int n_ob, unsigned int cols, unsigned int m) {
+    proxy_q8_dp4a_cert_impl<8>(w_q8, w_sc, coef, qn, xq_hi, x_sc_hi, xq_lo, x_sc_lo, h2, d2, blk_lb, blk_ub, best_lb_key, n_ob, cols, m);
+}
+
+// Grid = (m, 1, 1), Block = (256, 1, 1): computes row acceptance threshold tau[row] (best lb when need_k <= 1, else need_k-th block lb).
+extern "C" __global__ void proxy_cert_tau(const float* blk_lb, const int* best_lb_key, unsigned int n_ob, unsigned int need_k, float* tau) {
+    __shared__ float sv[1024];
+    __shared__ unsigned int si[1024];
+    const unsigned int row = blockIdx.x, tid = threadIdx.x;
+    pdl_wait();
+    if (need_k <= 1u) {
+        if (tid == 0u) tau[row] = cert_key_value(best_lb_key[row]);
+        pdl_launch_dependents();
+        return;
+    }
+    const float* r = blk_lb + (u64) row * n_ob;
+    float lv[4];
+    unsigned int li[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) { lv[k] = __int_as_float(0xff800000); li[k] = 0xffffffffu; }
+    for (unsigned int i = tid; i < n_ob; i += 256u) {
+        float v = r[i];
+        if (v != v) v = __int_as_float(0xff800000);
+        if (v > lv[3]) {
+            lv[3] = v;
+            li[3] = i;
+#pragma unroll
+            for (int k = 3; k > 0; k--) {
+                if (lv[k] > lv[k - 1] || (lv[k] == lv[k - 1] && li[k] < li[k - 1])) {
+                    float tv = lv[k]; lv[k] = lv[k - 1]; lv[k - 1] = tv;
+                    unsigned int ti = li[k]; li[k] = li[k - 1]; li[k - 1] = ti;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        sv[tid * 4u + k] = lv[k];
+        si[tid * 4u + k] = li[k];
+    }
+    __syncthreads();
+    tk_sort_n(sv, si, 1024u);
+    if (tid == 0u) {
+        tau[row] = (need_k <= n_ob) ? sv[need_k - 1u] : __int_as_float(0xff800000);
+    }
+    pdl_launch_dependents();
+}
+
+// Grid = (1, 1, 1), Block = (256, 1, 1): compacts all certified surviving blocks ob where any row j has blk_ub[j, ob] >= tau[j] (NaN fails open).
+extern "C" __global__ void proxy_cert_select(const float* blk_ub, const float* tau, unsigned int n_ob, unsigned int m, unsigned int* sel_blks) {
+    __shared__ unsigned int woff[8];
+    __shared__ unsigned int btot;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    pdl_wait();
+    unsigned int acc_base = 0u;
+    for (unsigned int ob0 = 0u; ob0 < n_ob; ob0 += 256u) {
+        unsigned int ob = ob0 + tid;
+        bool keep = false;
+        if (ob < n_ob) {
+            for (unsigned int j = 0u; j < m; j++) {
+                if (!(blk_ub[(u64) j * n_ob + ob] < tau[j])) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        unsigned int mask = __ballot_sync(0xffffffffu, keep);
+        unsigned int w_pref = __popc(mask & ((lane == 0u) ? 0u : ((1u << lane) - 1u)));
+        unsigned int w_tot = __popc(mask);
+        if (lane == 31u) woff[warp] = w_tot;
+        __syncthreads();
+        if (warp == 0u) {
+            unsigned int wt = (lane < 8u) ? woff[lane] : 0u;
+            unsigned int wsum = wt;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                unsigned int v = __shfl_up_sync(0xffffffffu, wsum, off);
+                if (lane >= (unsigned int) off) wsum += v;
+            }
+            if (lane < 8u) woff[lane] = wsum - wt;
+            if (lane == 7u) btot = wsum;
+        }
+        __syncthreads();
+        if (keep) {
+            unsigned int pos = acc_base + woff[warp] + w_pref;
+            sel_blks[1u + pos] = ob;
+        }
+        acc_base += btot;
+        __syncthreads();
+    }
+    if (tid == 0u) sel_blks[0] = acc_base;
+    pdl_launch_dependents();
+}
+
 #define TK_SP_N 2048u
 extern "C" __global__ void topk_slices_blks(const float* logits, unsigned int ls, const unsigned int* sel_blks,
                                             unsigned int nb, float* ov, unsigned int* oi) {
@@ -4973,6 +5327,15 @@ extern "C" __global__ void topk_slices_blks(const float* logits, unsigned int ls
     const unsigned int row = blockIdx.x / nb, blk = blockIdx.x % nb;
     pdl_wait();
     const unsigned int n_elems = sel_blks[0] << 7u;
+    if (blk * TK_SP_N >= n_elems) {
+        u64 o = ((u64) row * nb + blk) * TK_K;
+        for (unsigned int t = threadIdx.x; t < TK_K; t += 256u) {
+            ov[o + t] = __int_as_float(0xff800000);
+            oi[o + t] = 0xffffffffu;
+        }
+        pdl_launch_dependents();
+        return;
+    }
     const float* r = logits + (u64) row * ls;
     for (unsigned int t = threadIdx.x; t < TK_SP_N; t += 256u) {
         unsigned int i = blk * TK_SP_N + t;
@@ -4984,6 +5347,39 @@ extern "C" __global__ void topk_slices_blks(const float* logits, unsigned int ls
     }
     __syncthreads();
     tk_sort_n(sv, si, TK_SP_N);
+    u64 o = ((u64) row * nb + blk) * TK_K;
+    for (unsigned int t = threadIdx.x; t < TK_K; t += 256u) { ov[o + t] = sv[t]; oi[o + t] = si[t]; }
+    pdl_launch_dependents();
+}
+
+#define TK_SP4K_N 4096u
+extern "C" __global__ void topk_slices_blks4k(const float* logits, unsigned int ls, const unsigned int* sel_blks,
+                                              unsigned int nb, float* ov, unsigned int* oi) {
+    __shared__ float sv[TK_SP4K_N];
+    __shared__ unsigned int si[TK_SP4K_N];
+    const unsigned int row = blockIdx.x / nb, blk = blockIdx.x % nb;
+    pdl_wait();
+    const unsigned int n_elems = sel_blks[0] << 7u;
+    if (blk * TK_SP4K_N >= n_elems) {
+        u64 o = ((u64) row * nb + blk) * TK_K;
+        for (unsigned int t = threadIdx.x; t < TK_K; t += 256u) {
+            ov[o + t] = __int_as_float(0xff800000);
+            oi[o + t] = 0xffffffffu;
+        }
+        pdl_launch_dependents();
+        return;
+    }
+    const float* r = logits + (u64) row * ls;
+    for (unsigned int t = threadIdx.x; t < TK_SP4K_N; t += 256u) {
+        unsigned int i = blk * TK_SP4K_N + t;
+        bool ok = i < n_elems;
+        float v = ok ? r[i] : __int_as_float(0xff800000);
+        if (v != v) v = __int_as_float(0xff800000);
+        sv[t] = v;
+        si[t] = ok ? ((sel_blks[1u + (i >> 7u)] << 7u) | (i & 127u)) : 0xffffffffu;
+    }
+    __syncthreads();
+    tk_sort_n(sv, si, TK_SP4K_N);
     u64 o = ((u64) row * nb + blk) * TK_K;
     for (unsigned int t = threadIdx.x; t < TK_K; t += 256u) { ov[o + t] = sv[t]; oi[o + t] = si[t]; }
     pdl_launch_dependents();

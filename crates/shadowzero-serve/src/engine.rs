@@ -2929,7 +2929,13 @@ fn answer<'c>(
     let mut spec_t = [0f64; 3]; // seconds drafting, checking, rolling back
     // a verify pass hands over each row's 64 largest logits (the device sorts them) instead of the 1 MiB vocabulary a row: the draw or the argmax is the same (STATUS 159);
     // `SHADOWZERO_TOPK_LOGITS=0` off; not with a penalty or a top-k above 64 (`Sampler::top_ok`)
-    let top_mode = spec > 0 && !std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") && sampler.as_ref().is_none_or(|s| s.top_ok());
+    let top_ok = !std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") && sampler.as_ref().is_none_or(|s| s.top_ok());
+    let top_mode = spec > 0 && top_ok;
+    let cert_step_top = top_ok && sess.has_cert_head_proxy();
+    let top_need_k: usize = match sampler.as_ref() {
+        None => 1,
+        Some(sm) => sm.top_k.clamp(1, 64),
+    };
     let mut last_top: Option<Vec<(f32, u32)>> = None;
     let mut snap: Option<shadowzero_cuda::session::Snapshot> = None;
     // A thinking budget by effort (the menu says Low ~1k, Medium ~4k): a reasoning model left alone can think until the context is full (an
@@ -3242,7 +3248,7 @@ fn answer<'c>(
             spec_t[0] += draft_s;
             if draft.is_empty() {
                 sess.flush_round(snap.as_ref())?;
-                match if top_mode { sess.step_top(next) } else { None } {
+                match if top_mode { sess.step_top_k(next, top_need_k) } else { None } {
                     Some(t) => {
                         if let Some(dir) = df_dump_topk_dir() {
                             append_df_topk_pairs(dir, sess.tokens().len() as u32, &t);
@@ -3268,7 +3274,7 @@ fn answer<'c>(
             let batch: Vec<u32> = std::iter::once(next).chain(draft.iter().copied()).collect();
             let base_pos = sess.tokens().len();
             let t_v = Instant::now();
-            let top = if top_mode { sess.step_batch_verify_top(&batch) } else { None };
+            let top = if top_mode { sess.step_batch_verify_top_k(&batch, top_need_k) } else { None };
             let (mut outs, mut outs_top) = match top {
                 Some(t) => (Vec::new(), t),
                 None => (sess.step_batch_verify(&batch), Vec::new()),
@@ -3399,6 +3405,16 @@ fn answer<'c>(
                 break;
             }
             continue;
+        }
+        if cert_step_top {
+            if let Some(t) = sess.step_top_k(next, top_need_k) {
+                if let Some(dir) = df_dump_topk_dir() {
+                    append_df_topk_pairs(dir, sess.tokens().len() as u32, &t);
+                }
+                last_top = Some(t);
+                last_logits.clear();
+                continue;
+            }
         }
         *last_logits = sess.step(next);
         last_top = None;

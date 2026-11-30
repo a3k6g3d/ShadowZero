@@ -2,6 +2,17 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.97] — 2026-11-30
+### Added / Measured
+- **Certified Exact `HeadProxy` (`SHADOWZERO_HEAD_CERT=1` / `SHADOWZERO_HEAD_PROXY=cert`, inspired by `enwove/flyx` `head_cert.cu`) in [`exl3.cu`](kernels/exl3.cu), [`forward.cu`](kernels/forward.cu), [`kernels.rs`](crates/shadowzero-cuda/src/kernels.rs), [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs), [`slotsess.rs`](crates/shadowzero-serve/src/slotsess.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Added per-128 `int8` `Q8_P` weight quantization (`exl3_build_q8_proxy_{2..8}` + `proxy_q8_finalize_cert`) and 2-part `int8` `dp4a` screening (`proxy_q8_init`, `proxy_q8_quant_x`, `proxy_q8_dp4a_cert_m{1,4,8}`) with exact Cauchy-Schwarz error bounds (`coef`, `qn`, `||xr||_2`, `||xr - q(xr)||_2`), `proxy_cert_tau` (`need_k=1` greedy max lower bound or `need_k <= 64` block-max threshold), `proxy_cert_select` dynamic compaction, and `topk_slices_blks4k` (with early-out in `topk_slices_blks` / `topk_slices_blks4k`).
+  - Added `HeadProxyMode::{Off, Q2, Cert}`, `top_need_k` threading (`step_top_k`, `step_batch_verify_top_k`, `stage_b_verify_k`), and optional `SHADOWZERO_HEAD_CERT_STATS=1` survivor telemetry (`617.8 MiB` on GPU holding `output.weight`).
+  - **Verification (`mixD18`, RTX 5070 + RTX 5060 Ti):**
+    - `test_q8_cert_proxy_exactness` passed (`need_k=1`, `need_k=64`, zero/tied fail-open, `n_sel=6/64` hot pruning).
+    - Microbench `bench_head_cert_vs_exl3` (RTX 5070, `248,320 x 2,560`, `K=5`): `m=1`: `1068.56 -> 1319.64 us` (`0.81x`, `n_sel=36/1940`); `m=4`: `1689.17 -> 1329.56 us` (**`1.27x`**, `n_sel=80/1940`); `m=6`: `2258.94 -> 1729.31 us` (**`1.31x`**, `n_sel=294/1940`).
+    - Live `--exact` parity (`exl3` vs `q8cert`): **4/4** (`2/2` Greedy + `2/2` Focused `T=0.6`, seed `42`) bit-exact identical outputs; Greedy `need_k=1` pruned to `1/1940` (`0.05%`), Focused `need_k=20` to `35–119/1940` (`1.8%–6.1%`); decode `34.75 -> 34.22 tok/s` (Greedy), `33.44 -> 32.81 tok/s` (Focused) at `n=1` (`606 MiB` `Q8` vs `379 MiB` 5-bit `EXL3`).
+    - Fast-mode A-B-B-A (`q2p` vs `q8cert`): Greedy `86.21` vs `80.04 tok/s` (`-7.16%`, `0.56%` survivors); Focused `69.26` vs `64.18 tok/s` (`-7.33%`, `4.06%` survivors). Kept `Q2_P` default in fast mode and `exl3` default in `--exact`, with `SHADOWZERO_HEAD_CERT=1` / `SHADOWZERO_HEAD_PROXY=cert` opt-in.
+
 ## [0.1.96] — 2026-11-30
 ### Added
 - **Anthropic Messages API (`POST /v1/messages`, [`anthropic.rs`](crates/shadowzero-serve/src/anthropic.rs), [`auth.rs`](crates/shadowzero-serve/src/auth.rs)):**

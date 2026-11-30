@@ -995,6 +995,102 @@ extern "C" __global__ void __launch_bounds__(256) exl3_build_q2_proxy_5(const u8
 extern "C" __global__ void __launch_bounds__(256) exl3_build_q2_proxy_6(const u8* w, u8* w_q2, u16* w_sc, u32 rows, u32 cols) { exl3_build_q2_proxy_impl<12>(w, w_q2, w_sc, rows, cols); }
 extern "C" __global__ void __launch_bounds__(256) exl3_build_q2_proxy_8(const u8* w, u8* w_q2, u16* w_sc, u32 rows, u32 cols) { exl3_build_q2_proxy_impl<16>(w, w_q2, w_sc, rows, cols); }
 
+// ------------------------------------------------------------------------------------ Certified Q8 proxy builder
+// Dequantizes 128x128 EXL3 tile (ob, b), applies output Hadamard + svh/128, packs signed int8 weights + per-128 f16 scale,
+// and accumulates upward-rounded per-row error/norm squares (d_e2, d_w2, d_q2) for Cauchy-Schwarz head certification.
+template <int KB>
+static __device__ __forceinline__ void exl3_build_q8_proxy_impl(const u8* __restrict__ w, u8* __restrict__ w_q8,
+                                                                u16* __restrict__ w_sc, float* __restrict__ d_e2,
+                                                                float* __restrict__ d_w2, float* __restrict__ d_q2,
+                                                                u32 rows, u32 cols) {
+    __shared__ float ws[16][132];
+    __shared__ u16 wh[128][132];
+    const u32 ob = blockIdx.x, b = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const u32 n_b = cols / 128u, nt = rows / 16u;
+    const u16* svh = (const u16*) (w + 2 * cols);
+    const u32* tr = (const u32*) (w + 2 * cols + 2 * rows + 4);
+    const int col_lo = 2 * (lane >> 3) + ((lane >> 2) & 1);
+    for (int kk = 0; kk < 8; kk++) {
+        const u32* tile = tr + ((u64) (b * 8 + kk) * nt + ob * 8 + warp) * (4 * KB);
+        float v[8];
+        exl3_lane_vals<KB>(tile, lane, v);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int r_in = (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
+            int c_out = warp * 16 + col_lo + (j >= 4 ? 8 : 0);
+            ws[r_in][c_out] = v[j];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            int r_in = warp + 8 * u;
+            float rv[4];
+            #pragma unroll
+            for (int e = 0; e < 4; e++) rv[e] = ws[r_in][lane + 32 * e];
+            exl3_wht4(rv, lane);
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int c_out = lane + 32 * e;
+                float val = rv[e] * 0.0078125f * f16_to_f32(svh[ob * 128 + c_out]);
+                wh[c_out][kk * 16 + r_in] = f32_to_f16(val);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < 128) {
+        const u32 r = (u32) tid;
+        float amax = 0.0f;
+        for (u32 c = 0; c < 128u; c++) {
+            float fv = f16_to_f32(wh[r][c]);
+            amax = fmaxf(amax, fabsf(fv));
+        }
+        u16 sh = f32_to_f16(amax / 127.0f);
+        float sc = f16_to_f32(sh);
+        if (amax > 0.0f && sc == 0.0f) {
+            sh = 1u;
+            sc = f16_to_f32(1u);
+        }
+        w_sc[((u64) ob * n_b + b) * 128u + r] = sh;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        float e2 = 0.0f, w2 = 0.0f, q2 = 0.0f;
+        for (u32 ch = 0; ch < 8u; ch++) {
+            u32 words[4];
+            #pragma unroll
+            for (u32 wi = 0; wi < 4u; wi++) {
+                u32 c0 = ch * 16u + wi * 4u;
+                u32 pw = 0u;
+                #pragma unroll
+                for (u32 bi = 0; bi < 4u; bi++) {
+                    float fv = f16_to_f32(wh[r][c0 + bi]);
+                    int qi = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, fv * inv)));
+                    float qv = sc * (float) qi;
+                    float ev = fv - qv;
+                    e2 = __fmaf_ru(ev, ev, e2);
+                    w2 = __fmaf_ru(fv, fv, w2);
+                    q2 = __fmaf_ru(qv, qv, q2);
+                    pw |= (((u32) (u8) (i8) qi) << (bi * 8u));
+                }
+                words[wi] = pw;
+            }
+            ((uint4*) w_q8)[((u64) ob * (n_b * 8u) + b * 8u + ch) * 128u + r] = make_uint4(words[0], words[1], words[2], words[3]);
+        }
+        u32 row_idx = ob * 128u + r;
+        atomicAdd(&d_e2[row_idx], e2);
+        atomicAdd(&d_w2[row_idx], w2);
+        atomicAdd(&d_q2[row_idx], q2);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_2(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<4>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_2h(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<5>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_3(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<6>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_3h(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<7>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_4(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<8>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_5(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<10>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_6(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<12>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+extern "C" __global__ void __launch_bounds__(256) exl3_build_q8_proxy_8(const u8* w, u8* w_q8, u16* w_sc, float* d_e2, float* d_w2, float* d_q2, u32 rows, u32 cols) { exl3_build_q8_proxy_impl<16>(w, w_q8, w_sc, d_e2, d_w2, d_q2, rows, cols); }
+
 extern "C" __global__ void __launch_bounds__(256) matvec_cols_exl3_pre_sparse_m4s1_2(const u8* w, const float* xr, float* y, u32 ys, u32 rows, u32 cols, u32 m, const u32* sel_blks) { exl3_mvc2_pre<4, 4, 1, true>(w, xr, y, ys, rows, cols, m, sel_blks); }
 extern "C" __global__ void __launch_bounds__(256) matvec_cols_exl3_pre_sparse_m4s1_2h(const u8* w, const float* xr, float* y, u32 ys, u32 rows, u32 cols, u32 m, const u32* sel_blks) { exl3_mvc2_pre<5, 4, 1, true>(w, xr, y, ys, rows, cols, m, sel_blks); }
 extern "C" __global__ void __launch_bounds__(256) matvec_cols_exl3_pre_sparse_m4s1_3(const u8* w, const float* xr, float* y, u32 ys, u32 rows, u32 cols, u32 m, const u32* sel_blks) { exl3_mvc2_pre<6, 4, 1, true>(w, xr, y, ys, rows, cols, m, sel_blks); }

@@ -391,3 +391,347 @@ fn bench_head_proxy_vs_exl3() {
         );
     }
 }
+
+#[test]
+fn test_q8_cert_proxy_exactness() {
+    let Some(ctx) = gpu_ctx() else { return };
+    let ex3 = Program::load(&ctx, file("exl3.cu").unwrap()).unwrap();
+    let fw = Program::load(&ctx, file("forward.cu").unwrap()).unwrap();
+    let stream = ctx.stream().unwrap();
+    let mut rng = Rng(0x13572468abcdef01);
+
+    let (rows, cols, m) = (8192usize, 2560usize, 4usize);
+    let n_ob = rows / 128;
+    let n_b = cols / 128;
+    let hot = [129usize, 2048, 4097, 7500];
+    let blob = make_exl3_k5_blob(&mut rng, rows, cols, &hot);
+
+    let d_w = ctx.alloc(blob.len()).unwrap();
+    d_w.upload(&blob).unwrap();
+    let d_wq8 = ctx.alloc(rows * cols).unwrap();
+    let d_wsc = ctx.alloc(rows * n_b * 2).unwrap();
+    let d_coef = ctx.alloc(rows * 4).unwrap();
+    let d_qn = ctx.alloc(rows * 4).unwrap();
+    let mut d_e2 = ctx.alloc(rows * 4).unwrap();
+    let mut d_w2 = ctx.alloc(rows * 4).unwrap();
+    let mut d_q2 = ctx.alloc(rows * 4).unwrap();
+    d_e2.zero().unwrap();
+    d_w2.zero().unwrap();
+    d_q2.zero().unwrap();
+
+    unsafe {
+        ex3.launch("exl3_build_q8_proxy_5", (n_ob as u32, n_b as u32, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_wq8.ptr), Arg::Ptr(d_wsc.ptr),
+            Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+            Arg::U32(rows as u32), Arg::U32(cols as u32),
+        ]).unwrap();
+        fw.launch("proxy_q8_finalize_cert", ((rows as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+            Arg::Ptr(d_coef.ptr), Arg::Ptr(d_qn.ptr), Arg::U32(rows as u32),
+        ]).unwrap();
+    }
+
+    let d_x = ctx.alloc(m * cols * 4).unwrap();
+    let d_xr = ctx.alloc(m * cols * 4).unwrap();
+    let d_y_dense = ctx.alloc(m * rows * 4).unwrap();
+    let d_y_sparse = ctx.alloc(m * rows * 4).unwrap();
+    let d_xq_hi = ctx.alloc(m * n_b * 32 * 4).unwrap();
+    let d_xsc_hi = ctx.alloc(m * n_b * 4).unwrap();
+    let d_xq_lo = ctx.alloc(m * n_b * 32 * 4).unwrap();
+    let d_xsc_lo = ctx.alloc(m * n_b * 4).unwrap();
+    let d_h2 = ctx.alloc(m * 4).unwrap();
+    let d_d2 = ctx.alloc(m * 4).unwrap();
+    let d_best_lb_key = ctx.alloc(m * 4).unwrap();
+    let d_tau = ctx.alloc(m * 4).unwrap();
+    let d_blk_lb = ctx.alloc(m * n_ob * 4).unwrap();
+    let d_blk_ub = ctx.alloc(m * n_ob * 4).unwrap();
+    let d_sel = ctx.alloc((1 + n_ob) * 4).unwrap();
+    let nb4k = n_ob.div_ceil(32);
+    let d_sv = ctx.alloc(m * nb4k * 64 * 4).unwrap();
+    let d_si = ctx.alloc(m * nb4k * 64 * 4).unwrap();
+    let d_fin = ctx.alloc(m * 128 * 4).unwrap();
+
+    // Row 0..2: unit random vectors; Row 3: exact zeros (tests zero/tied fail-open bound)
+    let mut x = vec![0.0f32; m * cols];
+    for j in 0..3 {
+        for c in 0..cols {
+            x[j * cols + c] = rng.unit() * 0.1;
+        }
+    }
+    d_x.upload(&to_bytes_f32(&x)).unwrap();
+
+    unsafe {
+        ex3.launch("exl3_rotate_rows_f32", (((m * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::U32(m as u32),
+        ]).unwrap();
+        ex3.launch("matvec_cols_exl3_pre_m4s1_5", (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_y_dense.ptr), Arg::U32(rows as u32),
+            Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m as u32),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let dense = download_f32(&d_y_dense, m * rows);
+
+    for &need_k in &[1usize, 64usize] {
+        unsafe {
+            fw.launch("proxy_q8_init", (1, 1, 1), (32, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(m as u32),
+            ]).unwrap();
+            fw.launch("proxy_q8_quant_x", (n_b as u32, m as u32, 1), (128, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr),
+                Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr), Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::U32(cols as u32),
+            ]).unwrap();
+            fw.launch("proxy_q8_dp4a_cert_m4", (n_ob as u32, 1, 1), (128, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_wq8.ptr), Arg::Ptr(d_wsc.ptr), Arg::Ptr(d_coef.ptr), Arg::Ptr(d_qn.ptr),
+                Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr), Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr),
+                Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_best_lb_key.ptr),
+                Arg::U32(n_ob as u32), Arg::U32(cols as u32), Arg::U32(m as u32),
+            ]).unwrap();
+            fw.launch("proxy_cert_tau", (m as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(n_ob as u32), Arg::U32(need_k as u32), Arg::Ptr(d_tau.ptr),
+            ]).unwrap();
+            fw.launch("proxy_cert_select", (1, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_tau.ptr), Arg::U32(n_ob as u32), Arg::U32(m as u32), Arg::Ptr(d_sel.ptr),
+            ]).unwrap();
+            ex3.launch("matvec_cols_exl3_pre_sparse_m4s1_5", (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_y_sparse.ptr), Arg::U32(rows as u32),
+                Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m as u32), Arg::Ptr(d_sel.ptr),
+            ]).unwrap();
+            fw.launch("topk_slices_blks4k", ((m * nb4k) as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_y_sparse.ptr), Arg::U32(rows as u32), Arg::Ptr(d_sel.ptr),
+                Arg::U32(nb4k as u32), Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr),
+            ]).unwrap();
+            fw.launch("topk_merge_blks", (m as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr), Arg::U32(nb4k as u32), Arg::Ptr(d_fin.ptr),
+            ]).unwrap();
+        }
+        ctx.synchronize().unwrap();
+        let sel = download_u32(&d_sel, 1 + n_ob);
+        let n_sel = sel[0] as usize;
+        // Row 3 is all zeros so its ub == 0 == tau -> keeps all n_ob blocks (fail-open verification)
+        assert_eq!(n_sel, n_ob, "zero/tied row should fail-open keeping all {n_ob} blocks, got {n_sel}");
+        let fin = download_u32(&d_fin, m * 128);
+        for j in 0..m {
+            let mut pairs: Vec<(f32, u32)> = dense[j * rows..(j + 1) * rows].iter().copied().zip(0..rows as u32).collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let check_k = if need_k == 1 { 1 } else { 64 };
+            for r in 0..check_k {
+                let gv = f32::from_bits(fin[j * 128 + r]);
+                let gi = fin[j * 128 + 64 + r];
+                assert_eq!((gv.to_bits(), gi), (pairs[r].0.to_bits(), pairs[r].1), "cert mismatch need_k={need_k} j={j} r={r}");
+            }
+        }
+    }
+
+    // Now test pruning + bit-exact parity for non-zero inputs (m=1 and m=3) against dense EXL3
+    for j in 0..cols {
+        // Align x[0..] with a hot row by adding one random hot contribution via scaled copy of dense argmax direction:
+        x[j] = if j % 8 == 0 { 0.45 } else { rng.unit() * 0.05 };
+    }
+    let m_nz = 1usize;
+    d_x.upload(&to_bytes_f32(&x[..m_nz * cols])).unwrap();
+    unsafe {
+        ex3.launch("exl3_rotate_rows_f32", (((m_nz * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::U32(m_nz as u32),
+        ]).unwrap();
+        ex3.launch("matvec_cols_exl3_pre_m4s1_5", (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_y_dense.ptr), Arg::U32(rows as u32),
+            Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m_nz as u32),
+        ]).unwrap();
+        fw.launch("proxy_q8_init", (1, 1, 1), (32, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(m_nz as u32),
+        ]).unwrap();
+        fw.launch("proxy_q8_quant_x", (n_b as u32, m_nz as u32, 1), (128, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr),
+            Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr), Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::U32(cols as u32),
+        ]).unwrap();
+        fw.launch("proxy_q8_dp4a_cert_m1", (n_ob as u32, 1, 1), (128, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_wq8.ptr), Arg::Ptr(d_wsc.ptr), Arg::Ptr(d_coef.ptr), Arg::Ptr(d_qn.ptr),
+            Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr), Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr),
+            Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_best_lb_key.ptr),
+            Arg::U32(n_ob as u32), Arg::U32(cols as u32), Arg::U32(m_nz as u32),
+        ]).unwrap();
+        fw.launch("proxy_cert_tau", (m_nz as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(n_ob as u32), Arg::U32(1u32), Arg::Ptr(d_tau.ptr),
+        ]).unwrap();
+        fw.launch("proxy_cert_select", (1, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_tau.ptr), Arg::U32(n_ob as u32), Arg::U32(m_nz as u32), Arg::Ptr(d_sel.ptr),
+        ]).unwrap();
+        ex3.launch("matvec_cols_exl3_pre_sparse_m4s1_5", (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_y_sparse.ptr), Arg::U32(rows as u32),
+            Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m_nz as u32), Arg::Ptr(d_sel.ptr),
+        ]).unwrap();
+        fw.launch("topk_slices_blks4k", ((m_nz * nb4k) as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_y_sparse.ptr), Arg::U32(rows as u32), Arg::Ptr(d_sel.ptr),
+            Arg::U32(nb4k as u32), Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr),
+        ]).unwrap();
+        fw.launch("topk_merge_blks", (m_nz as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr), Arg::U32(nb4k as u32), Arg::Ptr(d_fin.ptr),
+        ]).unwrap();
+    }
+    ctx.synchronize().unwrap();
+    let sel = download_u32(&d_sel, 1 + n_ob);
+    let n_sel = sel[0] as usize;
+    eprintln!("q8cert pruning m=1 hot test: n_sel={n_sel}/{n_ob}");
+    assert!(n_sel >= 1 && n_sel < n_ob, "expected certified pruning (1 <= {n_sel} < {n_ob})");
+    let dense_nz = download_f32(&d_y_dense, rows);
+    let fin_nz = download_u32(&d_fin, 128);
+    let mut pairs: Vec<(f32, u32)> = dense_nz.iter().copied().zip(0..rows as u32).collect();
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    assert_eq!(
+        (fin_nz[0], fin_nz[64]),
+        (pairs[0].0.to_bits(), pairs[0].1),
+        "cert top1 mismatch against dense EXL3"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_head_cert_vs_exl3() {
+    let Some(ctx) = gpu_ctx() else { return };
+    let ex3 = Program::load(&ctx, file("exl3.cu").unwrap()).unwrap();
+    let fw = Program::load(&ctx, file("forward.cu").unwrap()).unwrap();
+    let stream = ctx.stream().unwrap();
+    let mut rng = Rng(0x98765432fedcba10);
+
+    let (rows, cols) = (248320usize, 2560usize);
+    let n_ob = rows / 128;
+    let n_b = cols / 128;
+    let blob = make_exl3_k5_blob(&mut rng, rows, cols, &[1000, 50000, 120000, 220000]);
+
+    let d_w = ctx.alloc(blob.len()).unwrap();
+    d_w.upload(&blob).unwrap();
+    let d_wq8 = ctx.alloc(rows * cols).unwrap();
+    let d_wsc = ctx.alloc(rows * n_b * 2).unwrap();
+    let d_coef = ctx.alloc(rows * 4).unwrap();
+    let d_qn = ctx.alloc(rows * 4).unwrap();
+    let mut d_e2 = ctx.alloc(rows * 4).unwrap();
+    let mut d_w2 = ctx.alloc(rows * 4).unwrap();
+    let mut d_q2 = ctx.alloc(rows * 4).unwrap();
+    d_e2.zero().unwrap();
+    d_w2.zero().unwrap();
+    d_q2.zero().unwrap();
+
+    let ev0 = ctx.event().unwrap();
+    let ev1 = ctx.event().unwrap();
+    ev0.record(Some(&stream)).unwrap();
+    unsafe {
+        ex3.launch("exl3_build_q8_proxy_5", (n_ob as u32, n_b as u32, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_w.ptr), Arg::Ptr(d_wq8.ptr), Arg::Ptr(d_wsc.ptr),
+            Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+            Arg::U32(rows as u32), Arg::U32(cols as u32),
+        ]).unwrap();
+        fw.launch("proxy_q8_finalize_cert", ((rows as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+            Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+            Arg::Ptr(d_coef.ptr), Arg::Ptr(d_qn.ptr), Arg::U32(rows as u32),
+        ]).unwrap();
+    }
+    ev1.record(Some(&stream)).unwrap();
+    ev1.synchronize().unwrap();
+    eprintln!("exl3_build_q8_proxy_5 + finalize startup time: {:.2} ms", ev1.since(&ev0).unwrap());
+
+    let max_m = 6usize;
+    let d_x = ctx.alloc(max_m * cols * 4).unwrap();
+    let d_xr = ctx.alloc(max_m * cols * 4).unwrap();
+    let d_logits = ctx.alloc(max_m * rows * 4).unwrap();
+    let d_xq_hi = ctx.alloc(max_m * n_b * 32 * 4).unwrap();
+    let d_xsc_hi = ctx.alloc(max_m * n_b * 4).unwrap();
+    let d_xq_lo = ctx.alloc(max_m * n_b * 32 * 4).unwrap();
+    let d_xsc_lo = ctx.alloc(max_m * n_b * 4).unwrap();
+    let d_h2 = ctx.alloc(max_m * 4).unwrap();
+    let d_d2 = ctx.alloc(max_m * 4).unwrap();
+    let d_best_lb_key = ctx.alloc(max_m * 4).unwrap();
+    let d_tau = ctx.alloc(max_m * 4).unwrap();
+    let d_blk_lb = ctx.alloc(max_m * n_ob * 4).unwrap();
+    let d_blk_ub = ctx.alloc(max_m * n_ob * 4).unwrap();
+    let d_sel = ctx.alloc((1 + n_ob) * 4).unwrap();
+    let nb4k = n_ob.div_ceil(32);
+    let nb_full = rows.div_ceil(4096);
+    let d_sv = ctx.alloc(max_m * nb_full * 64 * 4).unwrap();
+    let d_si = ctx.alloc(max_m * nb_full * 64 * 4).unwrap();
+    let d_fin = ctx.alloc(max_m * 128 * 4).unwrap();
+
+    d_x.upload(&to_bytes_f32(&(0..max_m * cols).map(|c| if c % cols == 0 { 0.35 } else { rng.unit() * 0.05 }).collect::<Vec<f32>>())).unwrap();
+
+    let t_ev = |f: &dyn Fn()| -> f64 {
+        for _ in 0..10 { f(); }
+        ctx.synchronize().unwrap();
+        ev0.record(Some(&stream)).unwrap();
+        for _ in 0..100 { f(); }
+        ev1.record(Some(&stream)).unwrap();
+        ev1.synchronize().unwrap();
+        (ev1.since(&ev0).unwrap() as f64 / 100.0) * 1e3
+    };
+
+    for m in [1usize, 4, 6] {
+        let cert_k = if m == 1 { "proxy_q8_dp4a_cert_m1" } else if m <= 4 { "proxy_q8_dp4a_cert_m4" } else { "proxy_q8_dp4a_cert_m8" };
+        let sp_k = if m <= 4 { "matvec_cols_exl3_pre_sparse_m4s1_5" } else { "matvec_cols_exl3_pre_sparse_m8s1_5" };
+        let dense_us = t_ev(&|| unsafe {
+            if m == 1 {
+                ex3.launch("matvec_exl3_s1_5", (n_ob as u32, 1, 1), (256, 1, 1), (cols * 4) as u32, Some(&stream), &[
+                    Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::Ptr(d_logits.ptr), Arg::U32(rows as u32), Arg::U32(cols as u32),
+                ]).unwrap();
+            } else if m <= 4 {
+                ex3.launch("exl3_rotate_rows_f32", (((m * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                    Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::U32(m as u32),
+                ]).unwrap();
+                ex3.launch("matvec_cols_exl3_pre_m4s1_5", (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                    Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_logits.ptr), Arg::U32(rows as u32),
+                    Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m as u32),
+                ]).unwrap();
+            } else {
+                ex3.launch("matvec_cols_exl3_s4_5", (n_ob as u32, 1, 1), (1024, 1, 1), 0, Some(&stream), &[
+                    Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::U32(cols as u32), Arg::Ptr(d_logits.ptr),
+                    Arg::U32(rows as u32), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m as u32),
+                ]).unwrap();
+            }
+            fw.launch("topk_slices", ((m * nb_full) as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_logits.ptr), Arg::U32(rows as u32), Arg::U32(rows as u32), Arg::U32(nb_full as u32),
+                Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr),
+            ]).unwrap();
+            fw.launch("topk_merge", (m as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr), Arg::U32(nb_full as u32), Arg::Ptr(d_fin.ptr),
+            ]).unwrap();
+        });
+        let cert_us = t_ev(&|| unsafe {
+            ex3.launch("exl3_rotate_rows_f32", (((m * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_w.ptr), Arg::Ptr(d_x.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::U32(m as u32),
+            ]).unwrap();
+            fw.launch("proxy_q8_init", (1, 1, 1), (32, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(m as u32),
+            ]).unwrap();
+            fw.launch("proxy_q8_quant_x", (n_b as u32, m as u32, 1), (128, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_xr.ptr), Arg::U32(cols as u32), Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr),
+                Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr), Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::U32(cols as u32),
+            ]).unwrap();
+            fw.launch(cert_k, (n_ob as u32, 1, 1), (128, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_wq8.ptr), Arg::Ptr(d_wsc.ptr), Arg::Ptr(d_coef.ptr), Arg::Ptr(d_qn.ptr),
+                Arg::Ptr(d_xq_hi.ptr), Arg::Ptr(d_xsc_hi.ptr), Arg::Ptr(d_xq_lo.ptr), Arg::Ptr(d_xsc_lo.ptr),
+                Arg::Ptr(d_h2.ptr), Arg::Ptr(d_d2.ptr), Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_best_lb_key.ptr),
+                Arg::U32(n_ob as u32), Arg::U32(cols as u32), Arg::U32(m as u32),
+            ]).unwrap();
+            fw.launch("proxy_cert_tau", (m as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_blk_lb.ptr), Arg::Ptr(d_best_lb_key.ptr), Arg::U32(n_ob as u32), Arg::U32(1u32), Arg::Ptr(d_tau.ptr),
+            ]).unwrap();
+            fw.launch("proxy_cert_select", (1, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_blk_ub.ptr), Arg::Ptr(d_tau.ptr), Arg::U32(n_ob as u32), Arg::U32(m as u32), Arg::Ptr(d_sel.ptr),
+            ]).unwrap();
+            ex3.launch(sp_k, (n_ob as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_w.ptr), Arg::Ptr(d_xr.ptr), Arg::Ptr(d_logits.ptr), Arg::U32(rows as u32),
+                Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(m as u32), Arg::Ptr(d_sel.ptr),
+            ]).unwrap();
+            fw.launch("topk_slices_blks4k", ((m * nb4k) as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_logits.ptr), Arg::U32(rows as u32), Arg::Ptr(d_sel.ptr),
+                Arg::U32(nb4k as u32), Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr),
+            ]).unwrap();
+            fw.launch("topk_merge_blks", (m as u32, 1, 1), (256, 1, 1), 0, Some(&stream), &[
+                Arg::Ptr(d_sv.ptr), Arg::Ptr(d_si.ptr), Arg::U32(nb4k as u32), Arg::Ptr(d_fin.ptr),
+            ]).unwrap();
+        });
+        let sel_host = download_u32(&d_sel, 1);
+        eprintln!(
+            "m={m}: dense+topk={dense_us:7.2} us | q8cert+sparse+topk={cert_us:7.2} us ({:.2}x) [n_sel={}/{n_ob}]",
+            dense_us / cert_us, sel_host[0]
+        );
+    }
+}

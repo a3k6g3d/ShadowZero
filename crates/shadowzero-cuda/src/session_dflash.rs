@@ -390,8 +390,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                                                         f(cand_ptr), f(b.unary.ptr)]);
             }
             None => {
-                if let Some((_max_sel, sparse_ls, sel_ptr)) = self.mv_head_proxy_sparse(hid1, HIDDEN, self.bb.logits.ptr, slots, 16) {
-                    lap("head (q2p sparse x slots)");
+                if let Some((_max_sel, sparse_ls, sel_ptr, _use_4k)) = self.mv_head_proxy_sparse(hid1, HIDDEN, self.bb.logits.ptr, slots, 16, true) {
+                    lap(if self.has_cert_head_proxy() { "head (q8cert sparse x slots)" } else { "head (q2p sparse x slots)" });
                     self.k("df_top16_blks", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(sparse_ls as u32), Arg::Ptr(sel_ptr),
                                                                  f(cand_ptr), f(b.unary.ptr)]);
                 } else {

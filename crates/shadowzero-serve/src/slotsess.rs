@@ -24,6 +24,7 @@ pub struct SlotPair<'c, 'm> {
     batch_max: usize,
     top_ok: bool,
     has_mtp: bool,
+    has_cert_head_proxy: bool,
     drafter_min_p: Option<f32>,
 }
 
@@ -31,13 +32,14 @@ impl<'c, 'm> SlotPair<'c, 'm> {
     /// Takes `sess` (a pair with conversation slots) apart.  The caller must not use `sess` until the last handle is gone.
     pub fn new(sess: &mut GpuSession<'c, 'm>) -> Result<Self, String> {
         let slots = sess.slots();
+        let has_cert_head_proxy = sess.has_cert_head_proxy();
         let parts = sess.parts()?;
         let (capacity, batch_max) = (sess.capacity(), sess.batch_max);
         let has_mtp = sess.mtp.is_some();
         let drafter_min_p = sess.drafter().map(|d| d.min_p);
         // SAFETY: nothing else is running yet.
         let top_ok = unsafe { parts.b() }.top_available(2);
-        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_max, top_ok, has_mtp, drafter_min_p })
+        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_max, top_ok, has_mtp, has_cert_head_proxy, drafter_min_p })
     }
 
     pub fn handle(&self, slot: usize) -> SlotHandle<'_, 'c, 'm> {
@@ -166,12 +168,12 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
         b
     }
 
-    fn verify(&mut self, tokens: &[u32], top: bool) -> VerifyBatchOut {
+    fn verify(&mut self, tokens: &[u32], top: bool, need_k: usize) -> VerifyBatchOut {
         // another request may use the second stage while this one's first half runs
         self.drop_lease();
         self.rounds += 1;
         let src = self.with_a(|a| a.stage_a_verify(tokens));
-        self.lease_b().stage_b_verify(src, tokens, top)
+        self.lease_b().stage_b_verify_k(src, tokens, top, need_k)
     }
 
     fn snapshot_again(&mut self, snap: &mut Snapshot<'c>) -> Result<(), String> {
@@ -242,6 +244,9 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     pub fn batch_rows(&mut self) -> usize {
         both!(self, s => s.batch_rows(), h => h.excl(|a| a.batch_rows()))
     }
+    pub fn has_cert_head_proxy(&self) -> bool {
+        both!(self, s => s.has_cert_head_proxy(), h => h.pair.has_cert_head_proxy)
+    }
     pub fn has_mtp(&self) -> bool {
         both!(self, s => s.mtp.is_some(), h => h.pair.has_mtp)
     }
@@ -261,7 +266,10 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
         both!(self, s => s.step(token), h => h.excl(|a| a.step(token)))
     }
     pub fn step_top(&mut self, token: u32) -> Option<Vec<(f32, u32)>> {
-        both!(self, s => s.step_top(token), h => h.excl(|a| a.step_top(token)))
+        self.step_top_k(token, 64)
+    }
+    pub fn step_top_k(&mut self, token: u32, need_k: usize) -> Option<Vec<(f32, u32)>> {
+        both!(self, s => s.step_top_k(token, need_k), h => h.excl(|a| a.step_top_k(token, need_k)))
     }
     pub fn step_batch(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
         both!(self, s => s.step_batch(tokens), h => h.excl(|a| a.step_batch(tokens)))
@@ -276,18 +284,21 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
         match self {
             SessApi::Direct(s) => s.step_batch_verify(tokens),
             SessApi::Slot(h) if h.held.is_some() || tokens.len() > MAX_VERIFY || tokens.len() > h.pair.batch_max => h.excl(|a| a.step_batch_verify(tokens)),
-            SessApi::Slot(h) => h.verify(tokens, false).0,
+            SessApi::Slot(h) => h.verify(tokens, false, 64).0,
         }
     }
     pub fn step_batch_verify_top(&mut self, tokens: &[u32]) -> Option<Vec<Vec<(f32, u32)>>> {
+        self.step_batch_verify_top_k(tokens, 64)
+    }
+    pub fn step_batch_verify_top_k(&mut self, tokens: &[u32], need_k: usize) -> Option<Vec<Vec<(f32, u32)>>> {
         match self {
-            SessApi::Direct(s) => s.step_batch_verify_top(tokens),
-            SessApi::Slot(h) if h.held.is_some() => h.excl(|a| a.step_batch_verify_top(tokens)),
+            SessApi::Direct(s) => s.step_batch_verify_top_k(tokens, need_k),
+            SessApi::Slot(h) if h.held.is_some() => h.excl(|a| a.step_batch_verify_top_k(tokens, need_k)),
             SessApi::Slot(h) => {
                 if !h.pair.top_ok || !(2..=MAX_VERIFY.min(h.pair.batch_max)).contains(&tokens.len()) {
                     return None;
                 }
-                Some(h.verify(tokens, true).1)
+                Some(h.verify(tokens, true, need_k).1)
             }
         }
     }

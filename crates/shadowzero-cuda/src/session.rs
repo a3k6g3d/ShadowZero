@@ -450,19 +450,47 @@ fn make_bb<'c>(c: &shadowzero_model::forward::Config, rows: usize,
     })
 }
 
-pub struct HeadProxy<'c> {
-    w_q2: DeviceBuffer<'c>,
-    w_sc: DeviceBuffer<'c>,
-    xq: DeviceBuffer<'c>,
-    x_sc: DeviceBuffer<'c>,
-    x_corr: DeviceBuffer<'c>,
-    bmax: DeviceBuffer<'c>,
-    seen: DeviceBuffer<'c>,
-    sel_blks: DeviceBuffer<'c>,
-    bits: &'static str,
-    rows: usize,
-    cols: usize,
-    k_blk: usize,
+pub enum HeadProxy<'c> {
+    Q2 {
+        w_q2: DeviceBuffer<'c>,
+        w_sc: DeviceBuffer<'c>,
+        xq: DeviceBuffer<'c>,
+        x_sc: DeviceBuffer<'c>,
+        x_corr: DeviceBuffer<'c>,
+        bmax: DeviceBuffer<'c>,
+        seen: DeviceBuffer<'c>,
+        sel_blks: DeviceBuffer<'c>,
+        bits: &'static str,
+        rows: usize,
+        cols: usize,
+        k_blk: usize,
+    },
+    Cert {
+        w_q8: DeviceBuffer<'c>,
+        w_sc: DeviceBuffer<'c>,
+        coef: DeviceBuffer<'c>,
+        qn: DeviceBuffer<'c>,
+        xq_hi: DeviceBuffer<'c>,
+        x_sc_hi: DeviceBuffer<'c>,
+        xq_lo: DeviceBuffer<'c>,
+        x_sc_lo: DeviceBuffer<'c>,
+        h2: DeviceBuffer<'c>,
+        d2: DeviceBuffer<'c>,
+        best_lb_key: DeviceBuffer<'c>,
+        tau: DeviceBuffer<'c>,
+        blk_lb: DeviceBuffer<'c>,
+        blk_ub: DeviceBuffer<'c>,
+        sel_blks: DeviceBuffer<'c>,
+        bits: &'static str,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl<'c> HeadProxy<'c> {
+    pub fn is_cert(&self) -> bool {
+        matches!(self, Self::Cert { .. })
+    }
 }
 
 pub struct GpuSession<'c, 'm> {
@@ -473,7 +501,7 @@ pub struct GpuSession<'c, 'm> {
     ex3: Option<Program<'c>>,
     /// The rotated f16 rows of an EXL3 projection's prompt input (`exl3_rotate_rows`, then `mma_cols_exl3_pre_*`): `EXL3_ROT_ROWS` rows of the widest EXL3 dense input, and that width.
     exl3_rot: Option<(DeviceBuffer<'c>, usize)>,
-    /// 2-bit dp4a `lm_head` proxy screen + sparse EXL3 rescore state (`SHADOWZERO_HEAD_PROXY=0` off; default ON with `--tensor-prompt`).
+    /// 2-bit dp4a `lm_head` proxy screen or Q8 Cauchy-Schwarz certified exact screen + sparse EXL3 rescore state.
     head_proxy: Option<HeadProxy<'c>>,
     fw: Program<'c>,
     w: HashMap<String, DeviceBuffer<'c>>,
@@ -696,6 +724,8 @@ pub struct GpuSession<'c, 'm> {
     stale_logits: HashMap<(usize, usize), Vec<Vec<f32>>>,
     /// `step_batch_verify_top`: the logits of this pass are reduced on the device to their 64 largest a row (STATUS 159); the last stage sets `top_out`
     top_want: bool,
+    /// Minimum top-k rank certified by `HeadProxy::Cert` (`1` = exact argmax, `<= 64` = exact top-k).
+    top_need_k: usize,
     /// `SHADOWZERO_EXPERT_MASK=FILE` (STATUS 168): a file of n_layer x n_expert bytes, 1 = the expert stays, 0 = it is pruned at run time (its router logit becomes -1e30: the routing of a pruned model);
     /// the additive mask on the host (`n_layer * n_expert` floats) and on the device (one layer's row at a time is added to the router logits)
     expert_mask: Option<Vec<f32>>,
@@ -872,14 +902,36 @@ pub fn hc_q8_enabled(ch: usize, hc_rank: usize, tensor_prompt: bool) -> bool {
         }
 }
 
-/// Whether the 2-bit dp4a `lm_head` proxy screen + sparse EXL3 rescore is enabled (`SHADOWZERO_HEAD_PROXY=0` off;
-/// default ON with `tensor_prompt`, OFF in `--exact`).
-pub fn head_proxy_enabled(tensor_prompt: bool) -> bool {
-    match std::env::var("SHADOWZERO_HEAD_PROXY").as_deref() {
-        Ok("0") | Ok("off") | Ok("false") => false,
-        Ok("1") | Ok("on") | Ok("true") => true,
-        _ => tensor_prompt,
+/// Mode for the `lm_head` proxy screen + sparse EXL3 rescore (`SHADOWZERO_HEAD_CERT=1` / `SHADOWZERO_HEAD_PROXY=cert|q2|0`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeadProxyMode {
+    Off,
+    Q2,
+    Cert,
+}
+
+/// Resolves the `lm_head` proxy mode from `SHADOWZERO_HEAD_CERT` / `SHADOWZERO_HEAD_PROXY` and `tensor_prompt`.
+pub fn head_proxy_mode(tensor_prompt: bool) -> HeadProxyMode {
+    if std::env::var("SHADOWZERO_HEAD_CERT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return HeadProxyMode::Cert;
     }
+    match std::env::var("SHADOWZERO_HEAD_PROXY").as_deref() {
+        Ok("cert") => HeadProxyMode::Cert,
+        Ok("0") | Ok("off") | Ok("false") => HeadProxyMode::Off,
+        Ok("1") | Ok("on") | Ok("true") | Ok("q2") => HeadProxyMode::Q2,
+        _ => {
+            if tensor_prompt {
+                HeadProxyMode::Q2
+            } else {
+                HeadProxyMode::Off
+            }
+        }
+    }
+}
+
+/// Whether any `lm_head` proxy screen + sparse EXL3 rescore is enabled.
+pub fn head_proxy_enabled(tensor_prompt: bool) -> bool {
+    head_proxy_mode(tensor_prompt) != HeadProxyMode::Off
 }
 
 /// Dense weight names quantized to per-32 `hc8` when `hc_q8_enabled` holds.
@@ -3074,7 +3126,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }));
         }
 
-        let head_proxy = if head_proxy_enabled(tiers.tensor_prompt) {
+        let hp_mode = head_proxy_mode(tiers.tensor_prompt);
+        let head_proxy = if hp_mode != HeadProxyMode::Off {
             if let (Some(p3), Some((_, maxc)), Some(w_out), Some(t_out)) = (
                 ex3.as_ref(),
                 exl3_rot.as_ref(),
@@ -3100,24 +3153,73 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 if let Some(bits) = rate.filter(|_| rows >= 131072 && rows % 128 == 0 && cols % 128 == 0 && cols <= *maxc && cols <= 4096) {
                     let n_ob = rows / 128;
                     let n_b = cols / 128;
-                    let k_blk = std::env::var("SHADOWZERO_HEAD_KBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).clamp(16, n_ob);
-                    let w_q2 = ctx.alloc(rows * cols / 4).map_err(e)?;
-                    let w_sc = ctx.alloc(rows * n_b * 2).map_err(e)?;
-                    let xq = ctx.alloc(COLS_MAX * n_b * 32 * 4).map_err(e)?;
-                    let x_sc = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
-                    let x_corr = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
-                    let bmax = ctx.alloc(COLS_MAX * n_ob * 4).map_err(e)?;
-                    let mut seen = ctx.alloc(n_ob.div_ceil(32) * 4).map_err(e)?;
-                    seen.zero().map_err(e)?;
-                    let max_sel = (COLS_MAX * k_blk).min(n_ob);
-                    let sel_blks = ctx.alloc((1 + max_sel) * 4).map_err(e)?;
-                    unsafe {
-                        p3.launch(&format!("exl3_build_q2_proxy_{bits}"), (n_ob as u32, n_b as u32, 1), (256, 1, 1), 0, None, &[
-                            Arg::Ptr(w_out.ptr), Arg::Ptr(w_q2.ptr), Arg::Ptr(w_sc.ptr), Arg::U32(rows as u32), Arg::U32(cols as u32),
-                        ]).map_err(|err| format!("exl3_build_q2_proxy_{bits}: {err}"))?;
+                    match hp_mode {
+                        HeadProxyMode::Q2 => {
+                            let k_blk = std::env::var("SHADOWZERO_HEAD_KBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).clamp(16, n_ob);
+                            let w_q2 = ctx.alloc(rows * cols / 4).map_err(e)?;
+                            let w_sc = ctx.alloc(rows * n_b * 2).map_err(e)?;
+                            let xq = ctx.alloc(COLS_MAX * n_b * 32 * 4).map_err(e)?;
+                            let x_sc = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
+                            let x_corr = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
+                            let bmax = ctx.alloc(COLS_MAX * n_ob * 4).map_err(e)?;
+                            let mut seen = ctx.alloc(n_ob.div_ceil(32) * 4).map_err(e)?;
+                            seen.zero().map_err(e)?;
+                            let max_sel = (COLS_MAX * k_blk).min(n_ob);
+                            let sel_blks = ctx.alloc((1 + max_sel) * 4).map_err(e)?;
+                            unsafe {
+                                p3.launch(&format!("exl3_build_q2_proxy_{bits}"), (n_ob as u32, n_b as u32, 1), (256, 1, 1), 0, None, &[
+                                    Arg::Ptr(w_out.ptr), Arg::Ptr(w_q2.ptr), Arg::Ptr(w_sc.ptr), Arg::U32(rows as u32), Arg::U32(cols as u32),
+                                ]).map_err(|err| format!("exl3_build_q2_proxy_{bits}: {err}"))?;
+                            }
+                            ctx.synchronize().map_err(e)?;
+                            Some(HeadProxy::Q2 { w_q2, w_sc, xq, x_sc, x_corr, bmax, seen, sel_blks, bits, rows, cols, k_blk })
+                        }
+                        HeadProxyMode::Cert => {
+                            let w_q8 = ctx.alloc(rows * cols).map_err(e)?;
+                            let w_sc = ctx.alloc(rows * n_b * 2).map_err(e)?;
+                            let coef = ctx.alloc(rows * 4).map_err(e)?;
+                            let qn = ctx.alloc(rows * 4).map_err(e)?;
+                            let xq_hi = ctx.alloc(COLS_MAX * n_b * 32 * 4).map_err(e)?;
+                            let x_sc_hi = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
+                            let xq_lo = ctx.alloc(COLS_MAX * n_b * 32 * 4).map_err(e)?;
+                            let x_sc_lo = ctx.alloc(COLS_MAX * n_b * 4).map_err(e)?;
+                            let h2 = ctx.alloc(COLS_MAX * 4).map_err(e)?;
+                            let d2 = ctx.alloc(COLS_MAX * 4).map_err(e)?;
+                            let best_lb_key = ctx.alloc(COLS_MAX * 4).map_err(e)?;
+                            let tau = ctx.alloc(COLS_MAX * 4).map_err(e)?;
+                            let blk_lb = ctx.alloc(COLS_MAX * n_ob * 4).map_err(e)?;
+                            let blk_ub = ctx.alloc(COLS_MAX * n_ob * 4).map_err(e)?;
+                            let sel_blks = ctx.alloc((1 + n_ob) * 4).map_err(e)?;
+                            let mut d_e2 = ctx.alloc(rows * 4).map_err(e)?;
+                            let mut d_w2 = ctx.alloc(rows * 4).map_err(e)?;
+                            let mut d_q2 = ctx.alloc(rows * 4).map_err(e)?;
+                            d_e2.zero().map_err(e)?;
+                            d_w2.zero().map_err(e)?;
+                            d_q2.zero().map_err(e)?;
+                            unsafe {
+                                p3.launch(&format!("exl3_build_q8_proxy_{bits}"), (n_ob as u32, n_b as u32, 1), (256, 1, 1), 0, None, &[
+                                    Arg::Ptr(w_out.ptr), Arg::Ptr(w_q8.ptr), Arg::Ptr(w_sc.ptr),
+                                    Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+                                    Arg::U32(rows as u32), Arg::U32(cols as u32),
+                                ]).map_err(|err| format!("exl3_build_q8_proxy_{bits}: {err}"))?;
+                                fw.launch("proxy_q8_finalize_cert", ((rows as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, None, &[
+                                    Arg::Ptr(d_e2.ptr), Arg::Ptr(d_w2.ptr), Arg::Ptr(d_q2.ptr),
+                                    Arg::Ptr(coef.ptr), Arg::Ptr(qn.ptr), Arg::U32(rows as u32),
+                                ]).map_err(|err| format!("proxy_q8_finalize_cert: {err}"))?;
+                            }
+                            ctx.synchronize().map_err(e)?;
+                            drop((d_e2, d_w2, d_q2));
+                            let total_mib = (w_q8.bytes + w_sc.bytes + coef.bytes + qn.bytes + xq_hi.bytes + x_sc_hi.bytes
+                                + xq_lo.bytes + x_sc_lo.bytes + h2.bytes + d2.bytes + best_lb_key.bytes + tau.bytes
+                                + blk_lb.bytes + blk_ub.bytes + sel_blks.bytes) as f64 / (1u64 << 20) as f64;
+                            eprintln!("head_proxy: q8cert ({total_mib:.1} MiB on {})", ctx.name);
+                            Some(HeadProxy::Cert {
+                                w_q8, w_sc, coef, qn, xq_hi, x_sc_hi, xq_lo, x_sc_lo, h2, d2, best_lb_key, tau,
+                                blk_lb, blk_ub, sel_blks, bits, rows, cols,
+                            })
+                        }
+                        HeadProxyMode::Off => None,
                     }
-                    ctx.synchronize().map_err(e)?;
-                    Some(HeadProxy { w_q2, w_sc, xq, x_sc, x_corr, bmax, seen, sel_blks, bits, rows, cols, k_blk })
                 } else {
                     None
                 }
@@ -3573,6 +3675,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             timing_no_sync: std::env::var("SHADOWZERO_TIMING_NO_SYNC").is_ok_and(|v| v == "1"),
             stale_logits: HashMap::new(),
             top_want: false,
+            top_need_k: 64,
             expert_mask: None,
             expert_mask_dev: None,
             snap_copy: std::cell::RefCell::new(None),
@@ -4649,12 +4752,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// The second stage's part of a verify pass: the logits of every row (`top`: the top-64 of every row instead, when `top_available`; the logits are then empty).
     pub fn stage_b_verify(&mut self, src: HopSrc<'c>, tokens: &[u32], top: bool) -> (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>) {
+        self.stage_b_verify_k(src, tokens, top, 64)
+    }
+
+    /// Like `stage_b_verify`, specifying the minimum exact top-k rank `need_k` for certified `HeadProxy`.
+    pub fn stage_b_verify_k(&mut self, src: HopSrc<'c>, tokens: &[u32], top: bool, need_k: usize) -> (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>) {
         let p0 = self.tokens.len();
         let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
         self.replay.on.set(keep);
         if top {
             self.top_out.clear();
-            self.set_top(true);
+            self.set_top_k(true, need_k);
         }
         self.hop_src = Some(src);
         self.logits_last = false;
@@ -5132,8 +5240,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         self.hc_read("output_hc", false, rn_ready);
         self.rec("final_u".into(), self.b.u.ptr, h);
-        if self.top_want && self.top_ready() && self.head_top_at(self.b.u.ptr, h, self.b.logits.ptr, 1, 64) {
-            self.mark("head(q2p) + top 64 down");
+        if self.top_want && self.top_ready() && self.head_top_at(self.b.u.ptr, h, self.b.logits.ptr, 1, self.top_need_k) {
+            self.mark(if self.has_cert_head_proxy() { "head(q8cert) + top 64 down" } else { "head(q2p) + top 64 down" });
             return vec![];
         }
         self.mv("output.weight", self.b.u.ptr, self.b.logits.ptr);
@@ -7104,10 +7212,21 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.top_buf.is_some()
     }
 
+    /// Whether this stage or its second stage owns a Cauchy-Schwarz certified `HeadProxy`.
+    pub fn has_cert_head_proxy(&self) -> bool {
+        self.head_proxy.as_ref().is_some_and(HeadProxy::is_cert)
+            || self.peer.as_ref().is_some_and(|p| p.head_proxy.as_ref().is_some_and(HeadProxy::is_cert))
+    }
+
     fn set_top(&mut self, on: bool) {
+        self.set_top_k(on, 64);
+    }
+
+    fn set_top_k(&mut self, on: bool, need_k: usize) {
         self.top_want = on;
+        self.top_need_k = need_k.clamp(1, 64);
         if let Some(p) = self.peer.as_mut() {
-            p.set_top(on);
+            p.set_top_k(on, need_k);
         }
     }
 
@@ -7124,67 +7243,153 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.topk_rows_at(self.bb.logits.ptr, n, vocab)
     }
 
-    /// Screens `output.weight` with the Q2_P dp4a proxy and evaluates only the top-`k_use` 128-row EXL3 blocks per input.
-    /// Writes packed selected logits (`max_sel * 128` stride) into `y_logits` and returns `(max_sel, sparse_ls, sel_blks.ptr)`.
-    pub(crate) fn mv_head_proxy_sparse(&self, x: u64, xs: usize, y_logits: u64, n: usize, need_k: usize) -> Option<(usize, usize, u64)> {
+    /// Screens `output.weight` with the Q2_P or certified Q8_P dp4a proxy and evaluates selected 128-row EXL3 blocks per input.
+    /// Writes packed selected logits (`max_sel * 128` stride) into `y_logits` and returns `(max_sel, sparse_ls, sel_blks.ptr, use_4k)`.
+    pub(crate) fn mv_head_proxy_sparse(
+        &self,
+        x: u64,
+        xs: usize,
+        y_logits: u64,
+        n: usize,
+        need_k: usize,
+        for_dflash: bool,
+    ) -> Option<(usize, usize, u64, bool)> {
         let hp = self.head_proxy.as_ref()?;
         let p3 = self.ex3.as_ref()?;
         let (rot, maxc) = self.exl3_rot.as_ref()?;
-        if self.pipe_active || !(1..=COLS_MAX).contains(&n) || hp.cols > *maxc || n * hp.cols * 4 > rot.bytes {
-            return None;
+        match hp {
+            HeadProxy::Q2 {
+                w_q2, w_sc, xq, x_sc, x_corr, bmax, seen, sel_blks, bits, rows, cols, k_blk,
+            } => {
+                if self.pipe_active || !(1..=COLS_MAX).contains(&n) || *cols > *maxc || n * *cols * 4 > rot.bytes {
+                    return None;
+                }
+                let w_out = self.w.get("output.weight")?;
+                let n_ob = *rows / 128;
+                let n_b = *cols / 128;
+                let k_use = if for_dflash { (*k_blk * 3 / 4).max(64).min(*k_blk) } else { *k_blk };
+                let max_sel = (n * k_use).min(n_ob);
+                let sparse_ls = max_sel * 128;
+                let proxy_k = if n == 1 { "proxy_q2_dp4a_bmax_m1" } else if n <= 4 { "proxy_q2_dp4a_bmax_m4" } else { "proxy_q2_dp4a_bmax_m8" };
+                let rescore_k = if n <= 4 {
+                    format!("matvec_cols_exl3_pre_sparse_m4s1_{bits}")
+                } else {
+                    format!("matvec_cols_exl3_pre_sparse_m8s1_{bits}")
+                };
+                unsafe {
+                    p3.launch("exl3_rotate_rows_f32", (((n * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_out.ptr), Arg::Ptr(x), Arg::U32(xs as u32), Arg::Ptr(rot.ptr), Arg::U32(*cols as u32), Arg::U32(n as u32),
+                    ])
+                    .and_then(|_| self.fw.launch("proxy_q2_quant_x", (n_b as u32, n as u32, 1), (128, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(rot.ptr), Arg::U32(*cols as u32), Arg::Ptr(xq.ptr), Arg::Ptr(x_sc.ptr), Arg::Ptr(x_corr.ptr), Arg::U32(*cols as u32),
+                    ]))
+                    .and_then(|_| self.fw.launch(proxy_k, (n_ob as u32, 1, 1), (128, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_q2.ptr), Arg::Ptr(w_sc.ptr), Arg::Ptr(xq.ptr), Arg::Ptr(x_sc.ptr), Arg::Ptr(x_corr.ptr),
+                        Arg::Ptr(bmax.ptr), Arg::U32(n_ob as u32), Arg::U32(*cols as u32), Arg::U32(n as u32),
+                    ]))
+                    .and_then(|_| self.fw.launch("proxy_pick_rows", (n as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(bmax.ptr), Arg::U32(n_ob as u32), Arg::U32(k_use as u32), Arg::Ptr(seen.ptr),
+                    ]))
+                    .and_then(|_| self.fw.launch("proxy_compact_seen", (1, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(seen.ptr), Arg::U32(n_ob as u32), Arg::U32(max_sel as u32), Arg::Ptr(sel_blks.ptr),
+                    ]))
+                    .and_then(|_| p3.launch(&rescore_k, (max_sel as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_out.ptr), Arg::Ptr(rot.ptr), Arg::Ptr(y_logits), Arg::U32(sparse_ls as u32),
+                        Arg::U32(*rows as u32), Arg::U32(*cols as u32), Arg::U32(n as u32), Arg::Ptr(sel_blks.ptr),
+                    ]))
+                }
+                .unwrap_or_else(|err| panic!("mv_head_proxy_sparse(q2): {err}"));
+                Some((max_sel, sparse_ls, sel_blks.ptr, false))
+            }
+            HeadProxy::Cert {
+                w_q8, w_sc, coef, qn, xq_hi, x_sc_hi, xq_lo, x_sc_lo, h2, d2, best_lb_key, tau,
+                blk_lb, blk_ub, sel_blks, bits, rows, cols,
+            } => {
+                if self.pipe_active || !(1..=COLS_MAX).contains(&n) || *cols > *maxc || n * *cols * 4 > rot.bytes {
+                    return None;
+                }
+                let w_out = self.w.get("output.weight")?;
+                let n_ob = *rows / 128;
+                let n_b = *cols / 128;
+                let max_sel = n_ob;
+                let sparse_ls = max_sel * 128;
+                let cert_k = if n == 1 { "proxy_q8_dp4a_cert_m1" } else if n <= 4 { "proxy_q8_dp4a_cert_m4" } else { "proxy_q8_dp4a_cert_m8" };
+                let rescore_k = if n <= 4 {
+                    format!("matvec_cols_exl3_pre_sparse_m4s1_{bits}")
+                } else {
+                    format!("matvec_cols_exl3_pre_sparse_m8s1_{bits}")
+                };
+                unsafe {
+                    p3.launch("exl3_rotate_rows_f32", (((n * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_out.ptr), Arg::Ptr(x), Arg::U32(xs as u32), Arg::Ptr(rot.ptr), Arg::U32(*cols as u32), Arg::U32(n as u32),
+                    ])
+                    .and_then(|_| self.fw.launch("proxy_q8_init", (1, 1, 1), (32, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(h2.ptr), Arg::Ptr(d2.ptr), Arg::Ptr(best_lb_key.ptr), Arg::U32(n as u32),
+                    ]))
+                    .and_then(|_| self.fw.launch("proxy_q8_quant_x", (n_b as u32, n as u32, 1), (128, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(rot.ptr), Arg::U32(*cols as u32), Arg::Ptr(xq_hi.ptr), Arg::Ptr(x_sc_hi.ptr),
+                        Arg::Ptr(xq_lo.ptr), Arg::Ptr(x_sc_lo.ptr), Arg::Ptr(h2.ptr), Arg::Ptr(d2.ptr), Arg::U32(*cols as u32),
+                    ]))
+                    .and_then(|_| self.fw.launch(cert_k, (n_ob as u32, 1, 1), (128, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_q8.ptr), Arg::Ptr(w_sc.ptr), Arg::Ptr(coef.ptr), Arg::Ptr(qn.ptr),
+                        Arg::Ptr(xq_hi.ptr), Arg::Ptr(x_sc_hi.ptr), Arg::Ptr(xq_lo.ptr), Arg::Ptr(x_sc_lo.ptr),
+                        Arg::Ptr(h2.ptr), Arg::Ptr(d2.ptr), Arg::Ptr(blk_lb.ptr), Arg::Ptr(blk_ub.ptr), Arg::Ptr(best_lb_key.ptr),
+                        Arg::U32(n_ob as u32), Arg::U32(*cols as u32), Arg::U32(n as u32),
+                    ]))
+                    .and_then(|_| self.fw.launch("proxy_cert_tau", (n as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(blk_lb.ptr), Arg::Ptr(best_lb_key.ptr), Arg::U32(n_ob as u32), Arg::U32(need_k.clamp(1, 64) as u32), Arg::Ptr(tau.ptr),
+                    ]))
+                    .and_then(|_| self.fw.launch("proxy_cert_select", (1, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(blk_ub.ptr), Arg::Ptr(tau.ptr), Arg::U32(n_ob as u32), Arg::U32(n as u32), Arg::Ptr(sel_blks.ptr),
+                    ]))
+                    .and_then(|_| p3.launch(&rescore_k, (max_sel as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
+                        Arg::Ptr(w_out.ptr), Arg::Ptr(rot.ptr), Arg::Ptr(y_logits), Arg::U32(sparse_ls as u32),
+                        Arg::U32(*rows as u32), Arg::U32(*cols as u32), Arg::U32(n as u32), Arg::Ptr(sel_blks.ptr),
+                    ]))
+                }
+                .unwrap_or_else(|err| panic!("mv_head_proxy_sparse(cert): {err}"));
+                static STATS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *STATS_ON.get_or_init(|| std::env::var("SHADOWZERO_HEAD_CERT_STATS").is_ok_and(|v| v == "1")) && !self.capturing.get() {
+                    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                    static CALLS: AtomicU64 = AtomicU64::new(0);
+                    static SUM_SURV: AtomicU64 = AtomicU64::new(0);
+                    static SUM_TOT: AtomicU64 = AtomicU64::new(0);
+                    let mut cnt_b = [0u8; 4];
+                    self.download(sel_blks.ptr, &mut cnt_b);
+                    let surv = u32::from_le_bytes(cnt_b) as u64;
+                    let c = CALLS.fetch_add(1, Relaxed) + 1;
+                    let ss = SUM_SURV.fetch_add(surv, Relaxed) + surv;
+                    let st = SUM_TOT.fetch_add(n_ob as u64, Relaxed) + n_ob as u64;
+                    if c == 1 || c.is_multiple_of(32) {
+                        eprintln!(
+                            "head_proxy(q8cert): call={c} n={n} need_k={} dflash={for_dflash} surv={surv}/{n_ob} ({:.2}%) avg={:.2}/{n_ob} ({:.2}%)",
+                            need_k.clamp(1, 64),
+                            100.0 * surv as f64 / n_ob as f64,
+                            ss as f64 / c as f64,
+                            100.0 * ss as f64 / st.max(1) as f64
+                        );
+                    }
+                }
+                Some((max_sel, sparse_ls, sel_blks.ptr, true))
+            }
         }
-        let w_out = self.w.get("output.weight")?;
-        let n_ob = hp.rows / 128;
-        let n_b = hp.cols / 128;
-        let k_use = if need_k <= 16 { (hp.k_blk * 3 / 4).max(64).min(hp.k_blk) } else { hp.k_blk };
-        let max_sel = (n * k_use).min(n_ob);
-        let sparse_ls = max_sel * 128;
-        let proxy_k = if n == 1 { "proxy_q2_dp4a_bmax_m1" } else if n <= 4 { "proxy_q2_dp4a_bmax_m4" } else { "proxy_q2_dp4a_bmax_m8" };
-        let rescore_k = if n <= 4 {
-            format!("matvec_cols_exl3_pre_sparse_m4s1_{}", hp.bits)
-        } else {
-            format!("matvec_cols_exl3_pre_sparse_m8s1_{}", hp.bits)
-        };
-        unsafe {
-            p3.launch("exl3_rotate_rows_f32", (((n * n_b) as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(w_out.ptr), Arg::Ptr(x), Arg::U32(xs as u32), Arg::Ptr(rot.ptr), Arg::U32(hp.cols as u32), Arg::U32(n as u32),
-            ])
-            .and_then(|_| self.fw.launch("proxy_q2_quant_x", (n_b as u32, n as u32, 1), (128, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(rot.ptr), Arg::U32(hp.cols as u32), Arg::Ptr(hp.xq.ptr), Arg::Ptr(hp.x_sc.ptr), Arg::Ptr(hp.x_corr.ptr), Arg::U32(hp.cols as u32),
-            ]))
-            .and_then(|_| self.fw.launch(proxy_k, (n_ob as u32, 1, 1), (128, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(hp.w_q2.ptr), Arg::Ptr(hp.w_sc.ptr), Arg::Ptr(hp.xq.ptr), Arg::Ptr(hp.x_sc.ptr), Arg::Ptr(hp.x_corr.ptr),
-                Arg::Ptr(hp.bmax.ptr), Arg::U32(n_ob as u32), Arg::U32(hp.cols as u32), Arg::U32(n as u32),
-            ]))
-            .and_then(|_| self.fw.launch("proxy_pick_rows", (n as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(hp.bmax.ptr), Arg::U32(n_ob as u32), Arg::U32(k_use as u32), Arg::Ptr(hp.seen.ptr),
-            ]))
-            .and_then(|_| self.fw.launch("proxy_compact_seen", (1, 1, 1), (256, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(hp.seen.ptr), Arg::U32(n_ob as u32), Arg::U32(max_sel as u32), Arg::Ptr(hp.sel_blks.ptr),
-            ]))
-            .and_then(|_| p3.launch(&rescore_k, (max_sel as u32, 1, 1), (256, 1, 1), 0, self.ls(), &[
-                Arg::Ptr(w_out.ptr), Arg::Ptr(rot.ptr), Arg::Ptr(y_logits), Arg::U32(sparse_ls as u32),
-                Arg::U32(hp.rows as u32), Arg::U32(hp.cols as u32), Arg::U32(n as u32), Arg::Ptr(hp.sel_blks.ptr),
-            ]))
-        }
-        .unwrap_or_else(|err| panic!("mv_head_proxy_sparse: {err}"));
-        Some((max_sel, sparse_ls, hp.sel_blks.ptr))
     }
 
     fn head_top_at(&mut self, x: u64, xs: usize, logits: u64, n: usize, need_k: usize) -> bool {
         if self.top_buf.is_none() {
             return false;
         }
-        let Some((max_sel, sparse_ls, sel_ptr)) = self.mv_head_proxy_sparse(x, xs, logits, n, need_k) else {
+        let Some((max_sel, sparse_ls, sel_ptr, use_4k)) = self.mv_head_proxy_sparse(x, xs, logits, n, need_k, false) else {
             return false;
         };
-        let nb_sp = max_sel.div_ceil(16);
+        let nb_sp = if use_4k { max_sel.div_ceil(32) } else { max_sel.div_ceil(16) };
         if nb_sp > 64 {
             return false;
         }
         let Some(buf) = self.top_buf.as_ref() else { return false };
         let (slices_v, slices_i, fin) = (buf.ptr, buf.ptr + (COLS_MAX * 64 * 64 * 4) as u64, buf.ptr + (COLS_MAX * 64 * 64 * 8) as u64);
-        self.k("topk_slices_blks", (n * nb_sp) as u32, 256, &[
+        let slice_k = if use_4k { "topk_slices_blks4k" } else { "topk_slices_blks" };
+        self.k(slice_k, (n * nb_sp) as u32, 256, &[
             Arg::Ptr(logits), Arg::U32(sparse_ls as u32), Arg::Ptr(sel_ptr), Arg::U32(nb_sp as u32),
             Arg::Ptr(slices_v), Arg::Ptr(slices_i),
         ]);
@@ -7220,12 +7425,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// `step` for a caller that needs only the 64 largest logits of the position (largest first, ties to the lower token), picked on the device: 2 KiB come back, not the 1 MiB vocabulary
     /// (`SHADOWZERO_TOPK_LOGITS=0`: not used).  None, with nothing run, when this session cannot (the MTP probe, no buffer): use `step`.
     pub fn step_top(&mut self, token: u32) -> Option<Vec<(f32, u32)>> {
+        self.step_top_k(token, 64)
+    }
+
+    /// Like `step_top`, specifying the minimum exact top-k rank `need_k` for certified `HeadProxy`.
+    pub fn step_top_k(&mut self, token: u32, need_k: usize) -> Option<Vec<(f32, u32)>> {
         if std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") || std::env::var("SHADOWZERO_TOPK_STEP").is_ok_and(|v| v == "0") || self.mtp_probe.is_some() || !self.top_ready() {
             return None;
         }
         self.ram_pressure_poll();
         self.top_out.clear();
-        self.set_top(true);
+        self.set_top_k(true, need_k);
         let _ = self.step_opt(token, true);
         self.set_top(false);
         let mut out = self.take_top();
@@ -7236,11 +7446,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// `step_batch_verify` for a caller that needs each row's 64 largest logits (a draw with top_k <= 64, or an argmax): the rows come back as (logit, token) pairs, largest first, ties to the
     /// lower token, from the device (`SHADOWZERO_TOPK_LOGITS=0`: not used).  None, with nothing run, when this pass cannot (not a batched verify pass, or no buffer): use `step_batch_verify`.
     pub fn step_batch_verify_top(&mut self, tokens: &[u32]) -> Option<Vec<Vec<(f32, u32)>>> {
+        self.step_batch_verify_top_k(tokens, 64)
+    }
+
+    /// Like `step_batch_verify_top`, specifying the minimum exact top-k rank `need_k` for certified `HeadProxy`.
+    pub fn step_batch_verify_top_k(&mut self, tokens: &[u32], need_k: usize) -> Option<Vec<Vec<(f32, u32)>>> {
         if std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") || !self.batches() || !(2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len()) || self.logits_last || !self.top_ready() {
             return None;
         }
         self.top_out.clear();
-        self.set_top(true);
+        self.set_top_k(true, need_k);
         let _ = self.step_batch_verify(tokens);
         self.set_top(false);
         let out = self.take_top();
@@ -8357,7 +8572,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         logits.resize(m - m_obs + first, vec![]);
         for j0 in (first..m_obs).step_by(COLS_MAX) {
             let n = (m_obs - j0).min(COLS_MAX);
-            if self.top_want && self.top_ready() && self.head_top_at(row(&self.bb.u, h, j0), h, self.bb.logits.ptr, n, 64) {
+            if self.top_want && self.top_ready() && self.head_top_at(row(&self.bb.u, h, j0), h, self.bb.logits.ptr, n, self.top_need_k) {
                 logits.extend(std::iter::repeat_n(vec![], n));
                 continue;
             }
@@ -10671,13 +10886,19 @@ impl Stepper for GpuSession<'_, '_> {
         let arena_gib = arena_bytes as f64 / (1u64 << 30) as f64;
         let avg_mib = if slots > 0 { (arena_bytes as f64 / slots as f64) / (1u64 << 20) as f64 } else { bytes as f64 / (1u64 << 20) as f64 };
         let fill_secs = self.ram.fill_secs + self.peer.as_ref().map_or(0.0, |p| p.ram.fill_secs);
-        let has_head_proxy = self.head_proxy.is_some() || self.peer.as_ref().is_some_and(|p| p.head_proxy.is_some());
+        let head_kind = if self.has_cert_head_proxy() {
+            "q8cert"
+        } else if self.head_proxy.is_some() || self.peer.as_ref().is_some_and(|p| p.head_proxy.is_some()) {
+            "q2p"
+        } else {
+            "exl3"
+        };
         let pdl_on = self.ctx.cc.0 >= 9 && crate::driver::pdl_enabled() && self.ctx.api.cuLaunchKernelEx.is_some();
         format!("expert cache: {slots} slots x {avg_mib:.2} MiB = {arena_gib:.2} GiB; {hits} hits, {misses} misses ({:.1}% hits); {} slice uploads; kv: {}, hc: {}, head: {}, pdl: {}",
                 100.0 * hits as f64 / (hits + misses).max(1) as f64, self.expert_uploads + self.peer.as_ref().map_or(0, |p| p.expert_uploads),
                 if self.kv_q8 { "q8" } else { "f32" },
                 if self.hc_q8 { "q8" } else { "bf16" },
-                if has_head_proxy { "q2p" } else { "exl3" },
+                head_kind,
                 if pdl_on { "on" } else { "off" })
             + &(if std::env::var("SHADOWZERO_VRAM_MAP").is_ok() { format!("; vram free now {} MiB", self.mem_info().0 >> 20) } else { String::new() })
             + &(if self.cache.admit_after > 0 { format!("; admit-after {}: {} misses kept out of the cache", self.cache.admit_after, self.cache.scratch_reads) } else { String::new() })
