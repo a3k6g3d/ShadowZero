@@ -4767,6 +4767,8 @@ void main() {
 
       isGenerating = true;
       stepBusy = true;
+      // the last run's closing line goes: left up it read as this run's, and a left "Generation stopped by user" made a finished run show as stopped (STATUS 250)
+      if (/^(Completed in|Stopped after|Stopping current step|Generation stopped|Interrupted to send|Failed - )/.test(timingInfo.textContent)) timingInfo.textContent = '';
       sendBtn.textContent = 'Send now';
       sendBtn.title = 'Interrupt current step and send immediately (Enter)';
       stopBtn.style.display = 'flex';
