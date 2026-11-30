@@ -32,6 +32,9 @@ sealed class RenderItem {
     /** Where a new context page of the chat began (STATUS 207): the messages before it are summed up
      *  for the model by a snapshot; the page draws the same divider. */
     data class PageBreak(val at: Int) : RenderItem()
+
+    /** The closing status of an agent task (the `finish` call), drawn as a card with its answer buttons like the page's (Finish.kt). */
+    data class Finish(val done: List<String>, val pending: List<String>, val question: String, val options: List<String>) : RenderItem()
 }
 
 /** Where each context page of a saved chat began: the snapshot's `pages` (the page saves them,
@@ -48,8 +51,13 @@ fun pagesOf(session: JsonObject?, n: Int): List<Int> {
  *  runs of tool steps folded into groups (a divider ends a group, so it is never hidden in one). */
 fun renderWithPages(msgs: List<Msg>, pages: List<Int>): List<RenderItem> {
     val at = pages.toSet()
+    var statusResult = -1 // the result message of a finish drawn as its card: not a step of its own
     return groupToolSteps(msgs.flatMapIndexed { i, m ->
-        if (i in at) listOf(RenderItem.PageBreak(i)) + renderMessage(m) else renderMessage(m)
+        val next = msgs.getOrNull(i + 1)
+        val finish = finishTurn(m, next)
+        if (finish != null && next?.role == "tool") statusResult = i + 1
+        val items = finish ?: if (i == statusResult) emptyList() else renderMessage(m)
+        if (i in at) listOf(RenderItem.PageBreak(i)) + items else items
     })
 }
 

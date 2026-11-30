@@ -5,6 +5,7 @@ package com.shadowzero.remote
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.combinedClickable
@@ -25,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
@@ -150,6 +152,8 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
                     is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
                     is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
                     is RenderItem.PageBreak -> PageDivider(it.at)
+                    // an answer button sends its text, as on the PC page; off while a run is going
+                    is RenderItem.Finish -> FinishCard(it, enabled = !busy) { answer -> model.send(answer) }
                 }
             }
             if (live) {
@@ -350,6 +354,54 @@ fun PageDivider(at: Int) {
             modifier = Modifier.padding(horizontal = 8.dp)
         )
         HorizontalDivider(Modifier.weight(1f), color = c.copy(alpha = 0.4f))
+    }
+}
+
+/** The closing status of an agent task, as the page's card (ui.rs finishCardHtml): done, not done, the question and one button an
+ *  answer.  Long press copies it. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun FinishCard(f: RenderItem.Finish, enabled: Boolean, onAnswer: (String) -> Unit) {
+    val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val good = if (light) androidx.compose.ui.graphics.Color(0xFF047857) else androidx.compose.ui.graphics.Color(0xFF34D399)
+    val warn = if (light) androidx.compose.ui.graphics.Color(0xFFB45309) else androidx.compose.ui.graphics.Color(0xFFFBBF24)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val body = MaterialTheme.typography.bodyMedium
+    @Composable
+    fun Head(title: String, color: androidx.compose.ui.graphics.Color) =
+        Text(title.uppercase(), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = color,
+            modifier = Modifier.padding(top = 4.dp))
+    @Composable
+    fun Items(items: List<String>) = items.forEach {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("•", style = body)
+            Text(it, style = body)
+        }
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+            .border(1.dp, if (f.question.isNotEmpty()) warn else muted.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .combinedClickable(onClick = {}, onLongClick = copyHint(finishText(f), "the status"))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        if (f.done.isNotEmpty()) {
+            Head("Done", good)
+            Items(f.done)
+        }
+        if (f.pending.isNotEmpty() || f.question.isEmpty()) {
+            Head("Not done / not verified", warn)
+            if (f.pending.isEmpty()) Text("Nothing was reported as left.", style = body) else Items(f.pending)
+        }
+        if (f.question.isNotEmpty()) {
+            Head("Needs your answer", muted)
+            Text(f.question, style = body, fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                f.options.forEach { o -> OutlinedButton(onClick = { onAnswer(o) }, enabled = enabled) { Text(o) } }
+            }
+        }
     }
 }
 
