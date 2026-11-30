@@ -889,6 +889,12 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .msg-act:hover, .msg-act:focus-visible { color: var(--text); border-color: var(--border); background: var(--surface-hover); outline: none; }
     .msg-act.confirm { color: var(--warning); border-color: var(--warning); }
     .msg-act[disabled] { opacity: 0.4; cursor: default; }
+    /* the open question of a closing card, above the input box while the card itself is out of view (STATUS 254) */
+    #pinned-ask { position: relative; max-width: 820px; width: 100%; max-height: 35vh; overflow-y: auto; margin: 0 auto 0.45rem; background: var(--surface); border-radius: 0.55rem; flex: none; }
+    #pinned-ask[hidden] { display: none; }
+    #pinned-ask .finish-card { margin: 0; padding-right: 2.4rem; }
+    .pin-close { position: absolute; top: 0.35rem; right: 0.45rem; background: none; border: none; color: var(--text-muted); cursor: pointer; font: inherit; font-size: 0.85rem; padding: 0.15rem 0.35rem; border-radius: 0.3rem; }
+    .pin-close:hover { color: var(--text); background: var(--surface-hover); }
     /* a failed step says why under its own line, and a finished turn's steps fold into one line that keeps the failures (STATUS 253) */
     .tool-error { margin: 0.2rem 0 0.15rem; padding: 0.3rem 0.55rem; border-radius: 0.4rem; background: rgba(239, 68, 68, 0.12); color: var(--danger); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.78rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
     .tool-call-block.open > .tool-error { display: none; }
@@ -1673,6 +1679,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         </div>
         <div id="queue-bar" aria-live="polite"></div>
         <div id="attach-tray"></div>
+        <div id="pinned-ask" hidden><button type="button" class="pin-close" onclick="unpinQuestion()" title="Hide this question (nothing is sent)" aria-label="Hide the pinned question">✕</button><div id="pinned-ask-card"></div></div>
         <div id="activity-bar" hidden><span class="act-dot" aria-hidden="true"></span><span id="activity-label" aria-live="polite"></span><span id="activity-meta"></span></div>
         <div class="input-box">
           <input type="file" id="file-input" multiple hidden>
@@ -2009,6 +2016,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     setInterval(() => { if (activity) activityDraw(); }, 1000);
 
+    messagesEl.addEventListener('scroll', drawPinned, { passive: true });
+    addEventListener('resize', drawPinned);
     function stopGeneration(e) {
       if (e) {
         if (typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -2157,7 +2166,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     // a chat opened with its last step unanswered (a tool result or a message of yours with no reply after it) was stopped there
     function offerContinueIfStopped() {
       const last = history[history.length - 1];
-      if (!isGenerating && last && (last.role === 'tool' || last.role === 'user')) showContinue('This chat stopped before it was answered.');
+      if (!isGenerating && last && (last.role === 'tool' || last.role === 'user') && !closedByCard(history)) showContinue('This chat stopped before it was answered.');
     }
     messagesEl.addEventListener('click', e => {
       const btn = e.target.closest && e.target.closest('.msg-act');
@@ -3018,6 +3027,43 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const d = document.createElement('div');
       d.innerHTML = finishCardHtml(f);
       return d.firstChild;
+    }
+    // ---- the open question stays reachable (STATUS 254): pinned above the input box whenever the chat's own card is scrolled out of view, until
+    // you send something, hide it, or another chat is shown
+    let pinnedAsk = null;
+    function pinQuestion(f) {
+      pinnedAsk = f && f.question ? f : null;
+      const card = document.getElementById('pinned-ask-card');
+      if (card) card.innerHTML = pinnedAsk ? finishCardHtml({ done: [], pending: [], question: pinnedAsk.question, options: pinnedAsk.options }) : '';
+      drawPinned();
+    }
+    function unpinQuestion() { pinQuestion(null); }
+    // the card the saved chat ends with: its one call an accepted finish (the status result after it, if saved yet)
+    function closedByCard(hist) {
+      let i = hist.length - 1;
+      const result = i >= 0 && hist[i].role === 'tool' ? unwrapToolResponse(messageText(hist[i--])) : '';
+      if (i < 0 || hist[i].role !== 'assistant' || /^error:/i.test(result)) return null;
+      const calls = parseToolCallsFromText(messageText(hist[i]));
+      if (calls.length !== 1 || calls[0].name !== 'finish') return null;
+      const fin = checkFinish(calls[0].arguments, 1);
+      return fin.ok ? fin.f : null;
+    }
+    function openQuestionOf(hist) { const f = closedByCard(hist); return f && f.question ? f : null; }
+    function pinFromHistory() { pinQuestion(openQuestionOf(history)); }
+    function drawPinned() {
+      const box = document.getElementById('pinned-ask');
+      if (!box) return;
+      if (!pinnedAsk) { box.hidden = true; return; }
+      const cards = messagesEl.querySelectorAll('.finish-card.open');
+      const card = cards[cards.length - 1];
+      let inView = false;
+      if (card && card.offsetParent) {
+        const view = messagesEl.getBoundingClientRect(), r = card.getBoundingClientRect();
+        // measured against the messages' room without the pinned copy, so showing it cannot flip the answer back
+        const bottom = view.bottom + (box.hidden ? 0 : box.offsetHeight);
+        inView = r.top < bottom - 60 && r.bottom > view.top + 60;
+      }
+      box.hidden = inView;
     }
 
     // Load tool schemas from server (deduped and retried if startup raced)
@@ -4069,6 +4115,7 @@ void main() {
       });
       const btn = rows[0] && rows[0].querySelector('.turn-summary');
       if (btn) btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+      drawPinned();
     }
     function summarizeTurn(rows, seconds) {
       if (!rows.length) return;
@@ -4712,6 +4759,7 @@ void main() {
       attachments.length = 0;
       renderTray();
       updateCtxPill(null);
+      unpinQuestion();
       messagesEl.innerHTML = welcomeHTML;
       timingInfo.textContent = '';
       switchView('chat');
@@ -4931,6 +4979,7 @@ void main() {
       currentAbortController = new AbortController();
       const stepSignal = currentAbortController.signal;
       const runActivity = activityStart();
+      unpinQuestion();
       const sentAtts = attachments.slice();
       if (!resume) {
       inputEl.value = '';
@@ -5438,6 +5487,7 @@ void main() {
               const fin = tc.name === 'finish' && finishActive() ? checkFinish(tc.arguments, toolCalls.length) : null;
               if (fin && fin.ok) {
                 bubbleEl.appendChild(finishCardEl(fin.f));
+                pinQuestion(fin.f);
                 history.push({ role: 'tool', content: `<tool_response>\n${fin.f.question ? 'Status recorded; waiting for the user\'s answer.' : 'Status recorded; the task is closed.'}\n</tool_response>` });
                 finished = true;
                 scrollToBottom(false);
@@ -6062,6 +6112,7 @@ void main() {
               messagesEl.innerHTML = '';
               history.forEach((m, i) => renderSaved(m, i, history));
               foldTurns();
+              pinFromHistory();
               messagesEl.scrollTop = messagesEl.scrollHeight;
             }
           }
@@ -6556,6 +6607,7 @@ void main() {
       foldTurns();
       offerContinueIfStopped();
       messagesEl.scrollTop = messagesEl.scrollHeight;
+      pinFromHistory();
       timingInfo.textContent = '';
       if (!(opts && opts.keepView)) switchView('chat');
       renderChatList();
@@ -6683,6 +6735,7 @@ void main() {
         history.forEach((m, i) => renderSaved(m, i, history));
       }
       foldTurns();
+      pinFromHistory();
       if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
     }
     // ---- the phone as a remote (remote.rs): the server passes the phone's messages to the newest
