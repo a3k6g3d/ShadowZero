@@ -59,6 +59,8 @@ Pictures: the chat page's 📎 button (or drop / paste) attaches a picture or a 
 encoder is `bin/strata-vision.exe` with `models/Qwen3.8-Flash-Next.mmproj-f16.gguf` (`SHADOWZERO_VISION_EXE` / `SHADOWZERO_MMPROJ` to point elsewhere); it needs ~1.8 GiB of
 free RAM above the floor while it runs (docs/STATUS.md, 2026-11-01). It also reads the model's architecture and picture-grid layout from a Qwen3.8 GGUF: the served GGUF itself, else a Qwen GGUF beside an EXL3 directory, else `models/Qwen3.8-Flash-Next.vocab.gguf` (metadata only, ~11 MB, git-ignored; STATUS 243 says how it was made), or `SHADOWZERO_VISION_MODEL`. Without one, every picture fails with "the image grid is not rectangular".
 
+The chat page (STATUS 252-256): while a run goes, a line above the input box says what it is doing, the step and the time; a failed step shows why under it, and a finished turn folds into one "steps, files changed, time, failures" line (Settings switches that off); an open question from a closing card stays above the input box while the card is out of view; from 1350 px a side panel shows the pinned notes as the plan, the files the chat changed and the context meter (its x or the "Side panel" button); Settings -> Appearance picks a colour theme (ShadowZero, Tokyo Night, Catppuccin Mocha, Rose Pine, Nord, Gruvbox, GitHub Light; remembered in the window).
+
 Open `http://127.0.0.1:8081/` for the chat UI and its Dashboard tab (`/#dash`; `/monitor` goes there) for the telemetry (CPU, GPU load, temperature,
 RAM, expert-cache hit rates, memory tiers).
 
