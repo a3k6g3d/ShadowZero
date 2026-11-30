@@ -440,11 +440,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// Up to `k` (at most `BLOCK - 1`) `(tokens, selector_probs, logit_margins)` without `min_p` truncation (for survival-based truncation).
     pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
-        if let Some(p) = self.peer.as_mut() {
-            return p.dflash_draft_scored(next, k);
-        }
-        let sd = self.dflash_draft_inner(next, k, None);
+        let sd = self.dflash_draft_scored_branch(next, k);
         (sd.tokens, sd.max_probs, sd.margins)
+    }
+
+    /// Up to `k` (at most `BLOCK - 1`) greedy drafts plus the root-fork `(alt0, alt1)` branch metadata without `min_p` truncation.
+    pub fn dflash_draft_scored_branch(&mut self, next: u32, k: usize) -> SampledDraft {
+        if let Some(p) = self.peer.as_mut() {
+            return p.dflash_draft_scored_branch(next, k);
+        }
+        self.dflash_draft_inner(next, k, None)
     }
 
     /// Probabilistic temperature-scaled block draft + per-slot top-16 candidate distribution (for lossless rejection sampling).
@@ -461,7 +466,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         k: usize,
         sample: Option<DraftSampleOpts>,
     ) -> SampledDraft {
-        let empty = || SampledDraft { tokens: vec![], max_probs: vec![], margins: vec![], cands: vec![], q: vec![] };
+        let empty = || SampledDraft { tokens: vec![], max_probs: vec![], margins: vec![], cands: vec![], q: vec![], branch: None };
         let n = self.tokens.len();
         let Some(df) = self.dflash.as_ref() else { return empty() };
         let k = k.min(BLOCK - 1).min(self.cap.saturating_sub(n + 1));
@@ -559,10 +564,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let off = idx * 4;
             u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
         };
+        let branch;
         if sampled {
-            // Single synchronous D2H transfer for [out | cand | walk_q].
+            // Single synchronous D2H transfer for [out+branch | cand | walk_q+alt1_q].
             let mut pack = [0u8; PACK_TOTAL_BYTES];
-            let dl_len = PACK_WALK_Q_OFF + k * TOP_K * 4;
+            let dl_len = PACK_WALK_Q_OFF + (slots + 1) * TOP_K * 4;
             self.download(pack_ptr, &mut pack[..dl_len]);
             for e in 0..k {
                 toks.push(word_at(&pack[PACK_OUT_OFF..], e));
@@ -582,14 +588,29 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 cands.push(crow);
                 q_rows.push(qrow);
             }
+            let alt0 = word_at(&pack[PACK_OUT_OFF..], 3 * slots);
+            let p_alt0 = f32::from_bits(word_at(&pack[PACK_OUT_OFF..], 3 * slots + 1)).clamp(0.0, 1.0);
+            let alt1 = word_at(&pack[PACK_OUT_OFF..], 3 * slots + 2);
+            let p_alt1 = f32::from_bits(word_at(&pack[PACK_OUT_OFF..], 3 * slots + 3)).clamp(0.0, 1.0);
+            let mut alt1_q = [0.0f32; TOP_K];
+            let abase = slots * TOP_K;
+            for c in 0..TOP_K {
+                alt1_q[c] = f32::from_bits(word_at(&pack[PACK_WALK_Q_OFF..], abase + c));
+            }
+            branch = Some(DraftBranch { alt0, p_alt0, alt1, p_alt1, alt1_q });
         } else {
-            let mut out = [0u8; 3 * BLOCK * 4];
-            self.download(out_ptr, &mut out[..3 * slots * 4]);
+            let mut out = [0u8; (3 * BLOCK + 4) * 4];
+            self.download(out_ptr, &mut out[..(3 * slots + 4) * 4]);
             for e in 0..k {
                 toks.push(word_at(&out, e));
                 probs.push(f32::from_bits(word_at(&out, slots + e)).clamp(0.0, 1.0));
                 margins.push(f32::from_bits(word_at(&out, 2 * slots + e)).max(0.0));
             }
+            let alt0 = word_at(&out, 3 * slots);
+            let p_alt0 = f32::from_bits(word_at(&out, 3 * slots + 1)).clamp(0.0, 1.0);
+            let alt1 = word_at(&out, 3 * slots + 2);
+            let p_alt1 = f32::from_bits(word_at(&out, 3 * slots + 3)).clamp(0.0, 1.0);
+            branch = Some(DraftBranch { alt0, p_alt0, alt1, p_alt1, alt1_q: [0.0; TOP_K] });
         }
         if prof {
             laps.push(("download", t0.elapsed().as_secs_f64()));
@@ -626,6 +647,6 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 eprintln!("dflash: per draft round after {rounds} rounds: {}", line.join("; "));
             }
         }
-        SampledDraft { tokens: toks, max_probs: probs, margins, cands, q: q_rows }
+        SampledDraft { tokens: toks, max_probs: probs, margins, cands, q: q_rows, branch }
     }
 }

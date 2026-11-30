@@ -248,6 +248,45 @@ extern "C" __global__ void conv_silu_steps(const float* x, float* state, const f
     pdl_launch_dependents();
 }
 
+// Compact tree metadata helpers (up to 8 nodes packed into u32 scalars: 4 bits/node parent or depth, 8 bits/node ancestor mask).
+static __device__ __forceinline__ int tree_parent(unsigned int packed, int j) {
+    int p = (int) ((packed >> (4u * (unsigned int) j)) & 0xfu);
+    return (p == 15) ? -1 : p;
+}
+
+static __device__ __forceinline__ unsigned int tree_depth(unsigned int packed, unsigned int j) {
+    return (packed >> (4u * j)) & 0xfu;
+}
+
+static __device__ __forceinline__ unsigned int tree_anc_mask(unsigned int anc_lo, unsigned int anc_hi, unsigned int j) {
+    return ((j < 4u ? anc_lo : anc_hi) >> (8u * (j & 3u))) & 0xffu;
+}
+
+// Tree causal conv1d + SiLU (`m <= 8`): grid = (ceil(ch / 256), m, 1), block = (256, 1, 1).
+// Evaluates exact ancestor window via `parents_packed` without mutating `state`; bit-identical FMA order to `conv_silu_steps_f`.
+extern "C" __global__ void conv_silu_steps_tree_f(const float* x, const float* state, const float* w, float* out,
+                                                  unsigned int ch, unsigned int k, unsigned int parents_packed) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int j = blockIdx.y;
+    if (i >= ch) return;
+    pdl_wait();
+    int anc[8];
+    int cur = (int) j;
+    for (unsigned int s = 1; s < k && s <= 8u; ++s) {
+        cur = (cur >= 0) ? tree_parent(parents_packed, cur) : (cur - 1);
+        anc[k - 1u - s] = cur;
+    }
+    const float xi = x[(u64) j * ch + i];
+    float acc = w[i * k + (k - 1u)] * xi;
+    for (unsigned int t = 0; t + 1u < k; ++t) {
+        const int idx = anc[t];
+        const float v = (idx >= 0) ? x[(u64) idx * ch + i] : state[(u64) ((int) k - 1 + idx) * ch + i];
+        acc = fmaf(w[i * k + t], v, acc);
+    }
+    out[(u64) j * ch + i] = siluf_ref(acc);
+    pdl_launch_dependents();
+}
+
 // Float counterpart of `conv_silu_steps` for small fast-mode verify batches (m < 8): no FP64 pipe, bit-identical order aside from f32 fma.
 extern "C" __global__ void conv_silu_steps_f(const float* x, float* state, const float* w, float* out, unsigned int ch,
                                              unsigned int k, unsigned int m) {
@@ -613,10 +652,11 @@ __device__ __forceinline__ void dkh_cp16(float* smem, const float* gmem) {
 __device__ __forceinline__ void dkh_cp4(float* smem, const float* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 }
-template <unsigned int W, bool STATE_ONLY = false>   // warps a block: 8 W columns of the state, 32 W threads
+template <unsigned int W, bool STATE_ONLY = false, bool TREE = false>   // warps a block: 8 W columns of the state, 32 W threads
 static __device__ __forceinline__ void delta_kh_body(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
                                                      const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
-                                                     float* o, unsigned int os, unsigned int kh, unsigned int m) {
+                                                     float* o, unsigned int os, unsigned int kh, unsigned int m,
+                                                     unsigned int parents_packed = 0u) {
     const unsigned int d = 128;
     // q and k rows padded as in f4 (element u at u + 4 * (u / 32)): the four row quarters of a warp read four different bank groups
     __shared__ __align__(16) float sq[STATE_ONLY ? 1 : 2][STATE_ONLY ? 1 : 8][STATE_ONLY ? 1 : 144];
@@ -677,6 +717,16 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
         }
         __syncthreads();
         for (unsigned int i = 0; i < n; ++i) {
+            if constexpr (TREE) {
+                if (i > 1u && tree_parent(parents_packed, (int) i) == 0) {
+                    #pragma unroll
+                    for (unsigned int j = 0; j < 3; ++j) {
+                        const float* s = S + (u64) (qh + j * kh) * d * d;
+                        #pragma unroll
+                        for (unsigned int ii = 0; ii < 32; ++ii) st[j][ii] = s[(32 * r + ii) * d + col];
+                    }
+                }
+            }
             const float4* kr = (const float4*) &sk[bi][i][36 * r];
             float beta[3], decay[3], vcur[3], p0[3], p1[3];
 #pragma unroll
@@ -766,15 +816,27 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                     if (r == 0) o[(u64) (t0 + i) * os + (qh + j * kh) * d + col] = acc;
                 }
             }
+            if constexpr (TREE) {
+                if (i == 0u) {
+                    #pragma unroll
+                    for (unsigned int j = 0; j < 3; ++j) {
+                        float* s = S + (u64) (qh + j * kh) * d * d;
+                        #pragma unroll
+                        for (unsigned int ii = 0; ii < 32; ++ii) s[(32 * r + ii) * d + col] = st[j][ii];
+                    }
+                }
+            }
         }
         __syncthreads();   // every thread is done with buffer bi and sc: the next block's copy may overwrite
     }
     pdl_launch_dependents();
+    if constexpr (!TREE) {
 #pragma unroll
-    for (unsigned int j = 0; j < 3; ++j) {
-        float* s = S + (u64) (qh + j * kh) * d * d;
+        for (unsigned int j = 0; j < 3; ++j) {
+            float* s = S + (u64) (qh + j * kh) * d * d;
 #pragma unroll
-        for (unsigned int i = 0; i < 32; ++i) s[(32 * r + i) * d + col] = st[j][i];
+            for (unsigned int i = 0; i < 32; ++i) s[(32 * r + i) * d + col] = st[j][i];
+        }
     }
 }
 
@@ -797,6 +859,11 @@ extern "C" __global__ void __launch_bounds__(64) delta_replay128_kh2(const float
                                                                      const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
                                                                      unsigned int kh, unsigned int m) {
     delta_kh_body<2, true>(nullptr, k, v, xs, b, a, bs, A, dtb, S, nullptr, 0, kh, m);
+}
+extern "C" __global__ void __launch_bounds__(64) delta_steps128_tree_kh2(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
+                                                                         const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
+                                                                         float* o, unsigned int os, unsigned int kh, unsigned int m, unsigned int parents_packed) {
+    delta_kh_body<2, false, true>(q, k, v, xs, b, a, bs, A, dtb, S, o, os, kh, m, parents_packed);
 }
 
 // `delta_steps128_f` with the next token's q, k, v, b, a loaded into registers while the current token computes (the token loop waited on its own global loads).
@@ -916,6 +983,16 @@ extern "C" __global__ void head_norm_rope_qgk_rows_f(const float* qg, float* q, 
                              nh, d, eps, pos0 + (unsigned int) j, rope_dims, blockIdx.x);
 }
 
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_f(const float* qg, float* q, float* gate, const float* wq,
+                                                          const float* kk, float* kc, const float* wk, unsigned int nh,
+                                                          unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                          unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d;
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_f(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd, kc + (pos0 + j) * kd, wk,
+                             nh, d, eps, pos, rope_dims, blockIdx.x);
+}
+
 // ---- The per-layer-embedding step for a whole batch (`--tensor-prompt`): it ran token by token, a blocking upload and five tiny launches each (200-470 ms of host time a 2,048-row
 // chunk with the GPU waiting).  Row j of key / qry / gv / gvn is ch = streams * h floats, val and e are rows of their own.
 // g = (key_s . qry_s) / sqrt(h), signed square root, sigmoid; gv_s = sg * val.  Grid (streams, rows).
@@ -942,6 +1019,33 @@ extern "C" __global__ void ple_conv_rows_f(const float* gvn, const float* state,
     for (unsigned int t = 0; t + 1 < k; ++t) {
         const int back = (int) ((k - 1 - t) * dil);
         const int n = j - back;
+        const float v = n >= 0 ? gvn[(u64) n * ch + i] : state[(u64) (hist + n) * ch + i];
+        acc = fmaf(w[i * k + t], v, acc);
+    }
+    r[(u64) j * ch + i] += gv[(u64) j * ch + i] + siluf_ref(acc);
+}
+
+// Tree dilated causal convolution for PLE (`m <= 8`): steps backwards along `parents_packed`, reading `state` when `< 0`.
+extern "C" __global__ void ple_conv_rows_tree_f(const float* gvn, const float* state, const float* w, const float* gv, float* r,
+                                                unsigned int ch, unsigned int k, unsigned int dil, unsigned int parents_packed) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = (int) blockIdx.y;
+    if (i >= ch || k == 0u) return;
+    const int hist = (int) ((k - 1u) * dil);
+    int anc[8];
+    int cur = j;
+    unsigned int step = 0u;
+    for (unsigned int s = 1u; s < k; ++s) {
+        for (unsigned int d = 0u; d < dil; ++d) {
+            cur = (cur >= 0) ? tree_parent(parents_packed, cur) : (cur - 1);
+            step++;
+        }
+        anc[k - 1u - s] = cur;
+    }
+    (void) step;
+    float acc = w[i * k + (k - 1u)] * gvn[(u64) j * ch + i];
+    for (unsigned int t = 0u; t + 1u < k; ++t) {
+        const int n = anc[t];
         const float v = n >= 0 ? gvn[(u64) n * ch + i] : state[(u64) (hist + n) * ch + i];
         acc = fmaf(w[i * k + t], v, acc);
     }
@@ -1375,6 +1479,18 @@ extern "C" __global__ void head_norm_rope_rows(const float* in, unsigned int in_
     rope_one(y, pos0 + (unsigned int) r, rope_dims, theta);
 }
 
+extern "C" __global__ void head_norm_rope_rows_tree(const float* in, unsigned int in_stride, unsigned int in_rs, float* out,
+                                                    unsigned int out_stride, unsigned int out_rs, const float* w, unsigned int d,
+                                                    float eps, unsigned int pos0, unsigned int rope_dims, float theta,
+                                                    unsigned int depths_packed) {
+    const u64 r = blockIdx.y;
+    const float* x = in + r * in_rs + (u64) blockIdx.x * in_stride;
+    float* y = out + r * out_rs + (u64) blockIdx.x * out_stride;
+    rmsnorm_one(x, w, y, d, eps);
+    __syncthreads();
+    rope_one(y, pos0 + tree_depth(depths_packed, (unsigned int) r), rope_dims, theta);
+}
+
 // Blocks 0..nh-1 normalize+RoPE query heads (qg -> q, with wq); blocks nh..nh+nkv-1 normalize+RoPE key heads (kk -> kc, with wk).
 extern "C" __global__ void head_norm_rope_qk(const float* qg, float* q, const float* wq,
                                              const float* kk, float* kc, const float* wk,
@@ -1430,6 +1546,15 @@ extern "C" __global__ void head_norm_rope_qgk_rows(const float* qg, float* q, fl
     const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d;
     head_norm_rope_qgk_one(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd, kc + (pos0 + j) * kd, wk,
                            nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
+}
+
+extern "C" __global__ void head_norm_rope_qgk_rows_tree(const float* qg, float* q, float* gate, const float* wq,
+                                                        const float* kk, float* kc, const float* wk, unsigned int nh,
+                                                        unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                        unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d;
+    head_norm_rope_qgk_one(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd, kc + (pos0 + j) * kd, wk,
+                           nh, d, eps, pos0 + tree_depth(depths_packed, (unsigned int) j), rope_dims, theta, blockIdx.x);
 }
 
 // gate[h*hd + j] = qg[h*2*hd + hd + j]: the gate half of each query head
@@ -2338,10 +2463,11 @@ extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_tc2(c
 // `attention_heads_rows` for a prompt's first positions (every earlier token is attended) in float, a block a (row, key group, `hb` heads) as `attention_group_sel_rows_f32`
 // shares each key row's loads across the `hb` heads (the one-head-a-block kernel read every key row once per head of its group).  Same arguments as the sparse kernel
 // without the token lists: row r attends positions 0 .. ntok0 + r - 1.
-template <bool TC>
+template <bool TC, bool TREE = false>
 static __device__ __forceinline__ void att_dense_body(const float* q, const float* kc, const float* vc, unsigned int ntok0, const float* gate, float* o,
                                                     double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
-                                                    unsigned int group, unsigned int nh, unsigned int hb) {
+                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                    unsigned int p0 = 0u, unsigned int anc_lo = 0u, unsigned int anc_hi = 0u) {
     const u64 row = blockIdx.y;
     const unsigned int nsplit = (group + hb - 1) / hb;
     const unsigned int g = blockIdx.x / nsplit, part = blockIdx.x % nsplit;
@@ -2350,7 +2476,8 @@ static __device__ __forceinline__ void att_dense_body(const float* q, const floa
     const float* qrow = q + row * nh * hd;
     const float* gaterow = gate + row * nh * hd;
     float* orow = o + row * nh * hd;
-    const unsigned int ntok = ntok0 + (unsigned int) row;
+    const unsigned int ntok = TREE ? ntok0 : (ntok0 + (unsigned int) row);
+    const unsigned int anc_mask = TREE ? tree_anc_mask(anc_lo, anc_hi, (unsigned int) row) : 0u;
     float* scr = (float*) scratch_d + row * nh * stride;
     __shared__ float qs[HBMAX][256];
     __shared__ float scs[HBMAX][256];
@@ -2363,6 +2490,13 @@ static __device__ __forceinline__ void att_dense_body(const float* q, const floa
     for (unsigned int a = 0; a < HBMAX; ++a) mx[a] = -1e30f;
     if (!TC) {
     for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+        if constexpr (TREE) {
+            if (t >= p0 && (((anc_mask >> (t - p0)) & 1u) == 0u)) {
+                #pragma unroll
+                for (unsigned int a = 0; a < HBMAX; ++a) if (a < nhh) scr[(u64) (h0 + a) * stride + t] = -1e30f;
+                continue;
+            }
+        }
         const float4* k4 = (const float4*) (kc + ((u64) t * nkv + g) * hd);
         float s[HBMAX];
         #pragma unroll
@@ -2430,13 +2564,27 @@ static __device__ __forceinline__ void att_dense_body(const float* q, const floa
             }
             // c0: (position t0 + grp8, head tg * 2), c1: (.., tg * 2 + 1), c2 / c3: the same for position t0 + grp8 + 8
             const unsigned int pa = t0 + grp8, pb = t0 + grp8 + 8, h_a = tg * 2, h_b = tg * 2 + 1;
+            const bool pa_ok = !TREE || pa < p0 || (((anc_mask >> (pa - p0)) & 1u) != 0u);
+            const bool pb_ok = !TREE || pb < p0 || (((anc_mask >> (pb - p0)) & 1u) != 0u);
             if (pa < ntok) {
-                if (h_a < nhh) { const float sv = c0 * scale; scr[(u64) (h0 + h_a) * stride + pa] = sv; m0 = fmaxf(m0, sv); }
-                if (h_b < nhh) { const float sv = c1 * scale; scr[(u64) (h0 + h_b) * stride + pa] = sv; m1 = fmaxf(m1, sv); }
+                if (h_a < nhh) {
+                    if (pa_ok) { const float sv = c0 * scale; scr[(u64) (h0 + h_a) * stride + pa] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pa] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pa_ok) { const float sv = c1 * scale; scr[(u64) (h0 + h_b) * stride + pa] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pa] = -1e30f; }
+                }
             }
             if (pb < ntok) {
-                if (h_a < nhh) { const float sv = c2 * scale; scr[(u64) (h0 + h_a) * stride + pb] = sv; m0 = fmaxf(m0, sv); }
-                if (h_b < nhh) { const float sv = c3 * scale; scr[(u64) (h0 + h_b) * stride + pb] = sv; m1 = fmaxf(m1, sv); }
+                if (h_a < nhh) {
+                    if (pb_ok) { const float sv = c2 * scale; scr[(u64) (h0 + h_a) * stride + pb] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pb] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pb_ok) { const float sv = c3 * scale; scr[(u64) (h0 + h_b) * stride + pb] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pb] = -1e30f; }
+                }
             }
         }
         #pragma unroll
@@ -2506,6 +2654,18 @@ extern "C" __global__ void attention_group_dense_rows_tc(const float* q, const f
                                                     double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
                                                     unsigned int group, unsigned int nh, unsigned int hb) {
     att_dense_body<true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32(const float* q, const float* kc, const float* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb,
+                                                               unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body<false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_tc(const float* q, const float* kc, const float* vc, unsigned int ntok0, const float* gate, float* o,
+                                                              double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                              unsigned int group, unsigned int nh, unsigned int hb,
+                                                              unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body<true, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
 }
 
 // Softmax attention of each query head over positions start_pos .. start_pos + ntok, GQA, with a learned per-head
@@ -2996,8 +3156,18 @@ static __device__ __forceinline__ void df_walk_impl(const unsigned int* cand, co
     __shared__ float score[16];
     __shared__ float pv[256];
     __shared__ unsigned int ptok;
+    __shared__ unsigned int alt0_tok;
+    __shared__ float p_alt0;
+    __shared__ unsigned int alt1_tok;
+    __shared__ float p_alt1;
     unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (threadIdx.x == 0) ptok = anchor;
+    if (threadIdx.x == 0) {
+        ptok = anchor;
+        alt0_tok = anchor;
+        p_alt0 = 0.0f;
+        alt1_tok = 0u;
+        p_alt1 = 0.0f;
+    }
     __syncthreads();
     for (unsigned int e = 0; e < slots; ++e) {
         for (unsigned int i = threadIdx.x; i < rank; i += 512) pv[i] = bf16f(pred, (u64) ptok * rank + i) * hp[e * rank + i];
@@ -3011,16 +3181,51 @@ static __device__ __forceinline__ void df_walk_impl(const unsigned int* cand, co
         if (threadIdx.x == 0) {
             unsigned int best = 0;
             for (unsigned int c = 1; c < 16; ++c) if (score[c] > score[best]) best = c;
+            unsigned int sec_idx = (best == 0u) ? 1u : 0u;
             float second = -1e30f;
-            for (unsigned int c = 0; c < 16; ++c) if (c != best && score[c] > second) second = score[c];
+            for (unsigned int c = 0; c < 16; ++c) {
+                if (c != best && score[c] > second) {
+                    second = score[c];
+                    sec_idx = c;
+                }
+            }
             ptok = cand[e * 16 + best];
             out[e] = ptok;
             float z = 0.0f;
             for (unsigned int c = 0; c < 16; ++c) z += expf(score[c] - score[best]);
             out[slots + e] = __float_as_uint(1.0f / z);
             out[2 * slots + e] = __float_as_uint(fmaxf(score[best] - second, 0.0f));
+            if (e == 0u) {
+                alt0_tok = cand[sec_idx];
+                p_alt0 = expf(score[sec_idx] - score[best]) / z;
+            }
         }
         __syncthreads();
+    }
+    if (slots >= 2u) {
+        for (unsigned int i = threadIdx.x; i < rank; i += 512) pv[i] = bf16f(pred, (u64) alt0_tok * rank + i) * hp[rank + i];
+        __syncthreads();
+        unsigned int tok = cand[16 + warp];
+        float s = 0.0f;
+        for (unsigned int i = lane; i < rank; i += 32) s += pv[i] * bf16f(succ, (u64) tok * rank + i);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) score[warp] = unary[16 + warp] + s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int best = 0;
+            for (unsigned int c = 1; c < 16; ++c) if (score[c] > score[best]) best = c;
+            alt1_tok = cand[16 + best];
+            float z = 0.0f;
+            for (unsigned int c = 0; c < 16; ++c) z += expf(score[c] - score[best]);
+            p_alt1 = 1.0f / z;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[3 * slots + 0] = alt0_tok;
+        out[3 * slots + 1] = __float_as_uint(p_alt0);
+        out[3 * slots + 2] = alt1_tok;
+        out[3 * slots + 3] = __float_as_uint(p_alt1);
     }
 }
 
@@ -3056,8 +3261,18 @@ extern "C" __global__ void df_walk_sample_p(const unsigned int* cand, const floa
     __shared__ float score[16];
     __shared__ float pv[256];
     __shared__ unsigned int ptok;
+    __shared__ unsigned int alt0_tok;
+    __shared__ float p_alt0;
+    __shared__ unsigned int alt1_tok;
+    __shared__ float p_alt1;
     unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (threadIdx.x == 0) ptok = meta[2];
+    if (threadIdx.x == 0) {
+        ptok = meta[2];
+        alt0_tok = meta[2];
+        p_alt0 = 0.0f;
+        alt1_tok = 0u;
+        p_alt1 = 0.0f;
+    }
     __syncthreads();
     float inv_t = __uint_as_float(meta[3]);
     float inv = inv_t > 0.0f ? inv_t : 1.0f;
@@ -3136,8 +3351,104 @@ extern "C" __global__ void df_walk_sample_p(const unsigned int* cand, const floa
             out[e] = ptok;
             out[slots + e] = __float_as_uint(max_q_raw);
             out[2 * slots + e] = __float_as_uint(margin);
+            if (e == 0u) {
+                float rem = 1.0f - q[chosen];
+                if (keep > 1u && rem > 1e-5f) {
+                    unsigned int alt_idx = (chosen == ord[0]) ? ord[1] : ord[0];
+                    if (inv_t > 0.0f) {
+                        float u_alt = df_splitmix_u01(seed ^ 0x517cc1b727220a95ULL, gen_pos);
+                        float csum = 0.0f;
+                        for (unsigned int j = 0; j < keep; ++j) {
+                            unsigned int idx = ord[j];
+                            if (idx == chosen) continue;
+                            alt_idx = idx;
+                            csum += q[idx] / rem;
+                            if (u_alt < csum) break;
+                        }
+                    }
+                    alt0_tok = cand[alt_idx];
+                    p_alt0 = q[alt_idx];
+                } else {
+                    alt0_tok = ptok;
+                    p_alt0 = 0.0f;
+                }
+            }
         }
         __syncthreads();
+    }
+    if (threadIdx.x < 16u) out_q[slots * 16u + threadIdx.x] = 0.0f;
+    __syncthreads();
+    if (slots >= 2u && p_alt0 > 0.0f) {
+        for (unsigned int i = threadIdx.x; i < rank; i += 512) pv[i] = bf16f(pred, (u64) alt0_tok * rank + i) * hp[rank + i];
+        __syncthreads();
+        unsigned int tok = cand[16 + warp];
+        float s = 0.0f;
+        for (unsigned int i = lane; i < rank; i += 32) s += pv[i] * bf16f(succ, (u64) tok * rank + i);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) score[warp] = unary[16 + warp] + s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int best = 0;
+            for (unsigned int c = 1; c < 16; ++c) if (score[c] > score[best]) best = c;
+            float q[16];
+            float z = 0.0f;
+            for (unsigned int c = 0; c < 16; ++c) {
+                q[c] = expf((score[c] - score[best]) * inv);
+                z += q[c];
+            }
+            float inv_z = z > 0.0f ? (1.0f / z) : 1.0f;
+            for (unsigned int c = 0; c < 16; ++c) q[c] *= inv_z;
+            unsigned int ord[16];
+            for (unsigned int c = 0; c < 16; ++c) ord[c] = c;
+            for (unsigned int i = 1; i < 16; ++i) {
+                unsigned int key = ord[i];
+                float kq = q[key];
+                int j = (int) i - 1;
+                while (j >= 0 && q[ord[j]] < kq) {
+                    ord[j + 1] = ord[j];
+                    j--;
+                }
+                ord[j + 1] = key;
+            }
+            unsigned int k_lim = (top_k == 0 || top_k > 16) ? 16 : top_k;
+            float floor_q = min_p * q[ord[0]];
+            unsigned int keep = 0;
+            float acc = 0.0f;
+            for (unsigned int j = 0; j < k_lim; ++j) {
+                float pj = q[ord[j]];
+                if (j > 0 && pj < floor_q) break;
+                keep++;
+                acc += pj;
+                if (top_p > 0.0f && top_p < 1.0f && acc >= top_p) break;
+            }
+            if (keep == 0) { keep = 1; acc = q[ord[0]]; }
+            float kept_inv = acc > 0.0f ? (1.0f / acc) : 1.0f;
+            for (unsigned int j = 0; j < keep; ++j) q[ord[j]] *= kept_inv;
+            for (unsigned int j = keep; j < 16; ++j) q[ord[j]] = 0.0f;
+            for (unsigned int c = 0; c < 16; ++c) out_q[slots * 16 + c] = q[c];
+            unsigned int chosen = ord[0];
+            if (inv_t > 0.0f) {
+                float u = df_splitmix_u01(seed ^ 0x517cc1b727220a95ULL, gen_pos + 1ULL);
+                float csum = 0.0f;
+                chosen = ord[keep - 1];
+                for (unsigned int j = 0; j < keep; ++j) {
+                    csum += q[ord[j]];
+                    if (u < csum) {
+                        chosen = ord[j];
+                        break;
+                    }
+                }
+            }
+            alt1_tok = cand[16 + chosen];
+            p_alt1 = q[chosen];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[3 * slots + 0] = alt0_tok;
+        out[3 * slots + 1] = __float_as_uint(p_alt0);
+        out[3 * slots + 2] = alt1_tok;
+        out[3 * slots + 3] = __float_as_uint(p_alt1);
     }
 }
 
@@ -3217,6 +3528,103 @@ extern "C" __global__ void select_blocks_rows(const float* scores, unsigned int*
     const unsigned int tn = n - nb * ratio;
     for (unsigned int t = tid; t < tn; t += 256) out[keep * ratio + t] = nb * ratio + t;
     if (tid == 0) lens[r] = keep * ratio + tn;
+}
+
+// Tree sparse block selection (`m <= 8`): selects top-`keep` blocks over prefix `< p0` (`nb = p0 / ratio`), appends `nb*ratio .. p0`,
+// then appends only ancestor suffix positions `p0 + a` where bit `a` of `anc_mask` is set.
+extern "C" __global__ void select_blocks_tree_rows(const float* scores, unsigned int* toks, unsigned int* lens, unsigned int sc_rs,
+                                                   unsigned int tstride, unsigned int p0, unsigned int ratio, unsigned int keep,
+                                                   unsigned int anc_lo, unsigned int anc_hi) {
+    __shared__ unsigned int cnt;
+    __shared__ unsigned int scan[256];
+    const u64 r = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int nb = p0 / ratio;
+    const float* sc = scores + r * sc_rs;
+    unsigned int* out = toks + r * tstride;
+    #define SEL_KEY(b, d) { float v_ = sc[b]; if (v_ == 0.0f) v_ = 0.0f; unsigned int u_ = __float_as_uint(v_); u_ = (u_ & 0x80000000u) ? ~u_ : (u_ | 0x80000000u); d = ~u_; }
+    unsigned int prefix = 0, k = keep;
+    for (int bit = 31; bit >= 0; --bit) {
+        if (tid == 0) cnt = 0;
+        __syncthreads();
+        const unsigned int hi = bit == 31 ? 0u : (0xFFFFFFFFu << (bit + 1));
+        unsigned int local = 0;
+        for (unsigned int b = tid; b < nb; b += 256) {
+            unsigned int d;
+            SEL_KEY(b, d);
+            if ((d & hi) == prefix && !((d >> bit) & 1u)) ++local;
+        }
+        atomicAdd(&cnt, local);
+        __syncthreads();
+        const unsigned int c = cnt;
+        __syncthreads();
+        if (c < k) {
+            k -= c;
+            prefix |= 1u << bit;
+        }
+    }
+    unsigned int eq_before = 0, ch_before = 0;
+    for (unsigned int c0 = 0; c0 < nb; c0 += 256) {
+        const unsigned int b = c0 + tid;
+        unsigned int d = 0;
+        if (b < nb) { SEL_KEY(b, d); }
+        const unsigned int lt = b < nb && d < prefix;
+        const unsigned int eq = b < nb && d == prefix;
+        scan[tid] = eq;
+        __syncthreads();
+        for (unsigned int off = 1; off < 256; off <<= 1) {
+            const unsigned int v = tid >= off ? scan[tid - off] : 0u;
+            __syncthreads();
+            scan[tid] += v;
+            __syncthreads();
+        }
+        const unsigned int eq_incl = scan[tid], eq_total = scan[255];
+        __syncthreads();
+        const unsigned int chosen = lt || (eq && eq_before + eq_incl - eq < k);
+        scan[tid] = chosen;
+        __syncthreads();
+        for (unsigned int off = 1; off < 256; off <<= 1) {
+            const unsigned int v = tid >= off ? scan[tid - off] : 0u;
+            __syncthreads();
+            scan[tid] += v;
+            __syncthreads();
+        }
+        const unsigned int ch_incl = scan[tid], ch_total = scan[255];
+        if (chosen) {
+            const unsigned int q = ch_before + ch_incl - 1;
+            for (unsigned int i = 0; i < ratio; ++i) out[q * ratio + i] = b * ratio + i;
+        }
+        eq_before += eq_total;
+        ch_before += ch_total;
+        __syncthreads();
+    }
+    #undef SEL_KEY
+    const unsigned int tn = p0 - nb * ratio;
+    for (unsigned int t = tid; t < tn; t += 256) out[keep * ratio + t] = nb * ratio + t;
+    if (tid == 0) {
+        const unsigned int anc = tree_anc_mask(anc_lo, anc_hi, (unsigned int) r);
+        unsigned int pos = keep * ratio + tn;
+        for (unsigned int a = 0; a < 8u; ++a) {
+            if ((anc >> a) & 1u) {
+                out[pos++] = p0 + a;
+            }
+        }
+        lens[r] = pos;
+    }
+}
+
+// In-place row compaction for `kept_rows[0..keep)` strictly increasing (`src >= dst`): zero cross-CTA races since each CTA owns disjoint words.
+extern "C" __global__ void compact_rows_u32(unsigned int* buf, unsigned int row_words, unsigned int src_packed, unsigned int keep) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= row_words) return;
+    pdl_wait();
+    for (unsigned int k = 0; k < keep; ++k) {
+        const unsigned int src = (src_packed >> (4u * k)) & 0xfu;
+        if (src != k) {
+            buf[(u64) k * row_words + i] = buf[(u64) src * row_words + i];
+        }
+    }
+    pdl_launch_dependents();
 }
 
 // `index_scores_rows` with the dot products in float (`--tensor-prompt`'s inexact family): the double version is limited by the card's FP64 rate (1/64 of FP32).
@@ -4093,6 +4501,26 @@ extern "C" __global__ void head_norm_rope_qgk_rows_fq8(const float* qg, float* q
                                     kc + (pos0 + j) * rs, wk, nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
 }
 
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_q8(const float* qg, float* q, float* gate, const float* wq,
+                                                            const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                            unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                            unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) kv_q8_row_bytes(nkv, d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_q8<false>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                     kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_fq8(const float* qg, float* q, float* gate, const float* wq,
+                                                             const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                             unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                             unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) kv_q8_row_bytes(nkv, d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_q8<true>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                    kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+
 static __device__ __forceinline__ float dot4_q8(const float* qs, u32 w) {
     float p = fmaf(qs[0], (float) (i8) (w & 0xffu), 0.0f);
     p = fmaf(qs[1], (float) (i8) ((w >> 8) & 0xffu), p);
@@ -4519,10 +4947,11 @@ extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_tc_q8
     att_v3_body_q8<true>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
 }
 
-template <bool TC>
+template <bool TC, bool TREE = false>
 static __device__ __forceinline__ void att_dense_body_q8(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
                                                          double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
-                                                         unsigned int group, unsigned int nh, unsigned int hb) {
+                                                         unsigned int group, unsigned int nh, unsigned int hb,
+                                                         unsigned int p0 = 0u, unsigned int anc_lo = 0u, unsigned int anc_hi = 0u) {
     const u64 row = blockIdx.y;
     const unsigned int nsplit = (group + hb - 1) / hb;
     const unsigned int g = blockIdx.x / nsplit, part = blockIdx.x % nsplit;
@@ -4532,7 +4961,8 @@ static __device__ __forceinline__ void att_dense_body_q8(const float* q, const u
     const float* qrow = q + row * nh * hd;
     const float* gaterow = gate + row * nh * hd;
     float* orow = o + row * nh * hd;
-    const unsigned int ntok = ntok0 + (unsigned int) row;
+    const unsigned int ntok = TREE ? ntok0 : (ntok0 + (unsigned int) row);
+    const unsigned int anc_mask = TREE ? tree_anc_mask(anc_lo, anc_hi, (unsigned int) row) : 0u;
     float* scr = (float*) scratch_d + row * nh * stride;
     __shared__ float qs[HBMAX][256];
     __shared__ float scs[HBMAX][256];
@@ -4545,6 +4975,13 @@ static __device__ __forceinline__ void att_dense_body_q8(const float* q, const u
     for (unsigned int a = 0; a < HBMAX; ++a) mx[a] = -1e30f;
     if (!TC) {
         for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+            if constexpr (TREE) {
+                if (t >= p0 && (((anc_mask >> (t - p0)) & 1u) == 0u)) {
+                    #pragma unroll
+                    for (unsigned int a = 0; a < HBMAX; ++a) if (a < nhh) scr[(u64) (h0 + a) * stride + t] = -1e30f;
+                    continue;
+                }
+            }
             const u8* kb = kc + (u64) t * rs + (u64) g * hs;
             const u16* ks = (const u16*) (kb + hd);
             float s[HBMAX];
@@ -4626,13 +5063,27 @@ static __device__ __forceinline__ void att_dense_body_q8(const float* q, const u
                 c3 = fmaf(cg3, sb, c3);
             }
             const unsigned int pa = t0 + grp8, pb = t0 + grp8 + 8, h_a = tg * 2, h_b = tg * 2 + 1;
+            const bool pa_ok = !TREE || pa < p0 || (((anc_mask >> (pa - p0)) & 1u) != 0u);
+            const bool pb_ok = !TREE || pb < p0 || (((anc_mask >> (pb - p0)) & 1u) != 0u);
             if (pa < ntok) {
-                if (h_a < nhh) { const float sv = c0 * scale; scr[(u64) (h0 + h_a) * stride + pa] = sv; m0 = fmaxf(m0, sv); }
-                if (h_b < nhh) { const float sv = c1 * scale; scr[(u64) (h0 + h_b) * stride + pa] = sv; m1 = fmaxf(m1, sv); }
+                if (h_a < nhh) {
+                    if (pa_ok) { const float sv = c0 * scale; scr[(u64) (h0 + h_a) * stride + pa] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pa] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pa_ok) { const float sv = c1 * scale; scr[(u64) (h0 + h_b) * stride + pa] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pa] = -1e30f; }
+                }
             }
             if (pb < ntok) {
-                if (h_a < nhh) { const float sv = c2 * scale; scr[(u64) (h0 + h_a) * stride + pb] = sv; m0 = fmaxf(m0, sv); }
-                if (h_b < nhh) { const float sv = c3 * scale; scr[(u64) (h0 + h_b) * stride + pb] = sv; m1 = fmaxf(m1, sv); }
+                if (h_a < nhh) {
+                    if (pb_ok) { const float sv = c2 * scale; scr[(u64) (h0 + h_a) * stride + pb] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pb] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pb_ok) { const float sv = c3 * scale; scr[(u64) (h0 + h_b) * stride + pb] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pb] = -1e30f; }
+                }
             }
         }
         #pragma unroll
@@ -4705,6 +5156,18 @@ extern "C" __global__ void attention_group_dense_rows_tc_q8(const float* q, cons
                                                             double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
                                                             unsigned int group, unsigned int nh, unsigned int hb) {
     att_dense_body_q8<true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_q8(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                  double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                  unsigned int group, unsigned int nh, unsigned int hb,
+                                                                  unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_q8<false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_tc_q8(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                 double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                 unsigned int group, unsigned int nh, unsigned int hb,
+                                                                 unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_q8<true, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
 }
 
 // ------------------------------------------------------------------------------------ lm_head Q2_P proxy + sparse top-K

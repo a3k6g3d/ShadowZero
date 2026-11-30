@@ -55,7 +55,7 @@ struct ConvState<'c> {
     rope_on: bool,
     replay: Replay<'c>,
     graphs: HashMap<(usize, bool), Graph<'c>>,
-    batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64), Graph<'c>>,
+    batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64, u64), Graph<'c>>,
     replay_graphs: HashMap<(usize, u64), Graph<'c>>,
     multi: HashMap<(usize, u8, bool), DeviceBuffer<'c>>,
     df: Option<crate::dflash::DfConv<'c>>,
@@ -295,6 +295,124 @@ fn sel_rows() -> usize {
 /// The most tokens a speculative verify pass (`step_batch_verify`) keeps the recurrences' inputs of.
 pub const MAX_VERIFY: usize = 8;
 
+/// Topology of a small verify pass (`2..=MAX_VERIFY` rows). Root `0` has `parent = -1, depth = 0`; each subsequent row
+/// names its parent (`-1` or `0..j`) and depth from the context end `p0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyTree {
+    pub len: usize,
+    pub parents: [i8; MAX_VERIFY],
+    pub depths: [u8; MAX_VERIFY],
+}
+
+impl VerifyTree {
+    pub fn linear(len: usize) -> Self {
+        assert!((2..=MAX_VERIFY).contains(&len), "verify tree len {len} out of 2..={MAX_VERIFY}");
+        let mut parents = [-1i8; MAX_VERIFY];
+        let mut depths = [0u8; MAX_VERIFY];
+        for j in 1..len {
+            parents[j] = (j - 1) as i8;
+            depths[j] = j as u8;
+        }
+        Self { len, parents, depths }
+    }
+
+    /// Root-fork tree of `1 + k_trunk + k_branch` rows:
+    /// row `0` is root (`parent = -1, depth = 0`), rows `1..=k_trunk` are trunk (`parent = j - 1`),
+    /// row `1 + k_trunk` forks from `0` (`parent = 0, depth = 1`), and any second branch token extends it.
+    pub fn root_fork(k_trunk: usize, k_branch: usize) -> Self {
+        let len = 1 + k_trunk + k_branch;
+        assert!(k_trunk >= 1 && k_branch >= 1 && len <= MAX_VERIFY, "root_fork({k_trunk}, {k_branch}) exceeds {MAX_VERIFY}");
+        let mut parents = [-1i8; MAX_VERIFY];
+        let mut depths = [0u8; MAX_VERIFY];
+        for j in 1..=k_trunk {
+            parents[j] = (j - 1) as i8;
+            depths[j] = j as u8;
+        }
+        let b0 = 1 + k_trunk;
+        parents[b0] = 0;
+        depths[b0] = 1;
+        for b in 1..k_branch {
+            parents[b0 + b] = (b0 + b - 1) as i8;
+            depths[b0 + b] = (b + 1) as u8;
+        }
+        Self { len, parents, depths }
+    }
+
+    pub fn is_root_fork(&self) -> bool {
+        if !(2..=MAX_VERIFY).contains(&self.len) || self.parents[0] != -1 {
+            return false;
+        }
+        let mut forks = 0usize;
+        for j in 1..self.len {
+            let p = self.parents[j];
+            if p == 0 && j > 1 {
+                forks += 1;
+            } else if p != (j as i8 - 1) {
+                return false;
+            }
+        }
+        forks <= 1
+    }
+
+    pub fn parents_packed(&self) -> u32 {
+        let mut packed = 0u32;
+        for j in 0..self.len.min(MAX_VERIFY) {
+            let p = if self.parents[j] < 0 { 0xfu32 } else { (self.parents[j] as u32) & 0xfu32 };
+            packed |= p << (4 * j);
+        }
+        packed
+    }
+
+    pub fn depths_packed(&self) -> u32 {
+        let mut packed = 0u32;
+        for j in 0..self.len.min(MAX_VERIFY) {
+            packed |= ((self.depths[j] as u32) & 0xfu32) << (4 * j);
+        }
+        packed
+    }
+
+    pub fn anc_masks(&self) -> (u32, u32) {
+        let (mut lo, mut hi) = (0u32, 0u32);
+        for j in 0..self.len.min(MAX_VERIFY) {
+            let mut mask = 0u32;
+            let mut cur = j as isize;
+            while cur >= 0 {
+                mask |= 1u32 << (cur as u32);
+                cur = self.parents[cur as usize] as isize;
+            }
+            if j < 4 {
+                lo |= (mask & 0xffu32) << (8 * j);
+            } else {
+                hi |= (mask & 0xffu32) << (8 * (j - 4));
+            }
+        }
+        (lo, hi)
+    }
+
+    pub fn ancestors_of(&self, row: usize) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut cur = row as isize;
+        while cur >= 0 {
+            let u = cur as usize;
+            path.push(u);
+            cur = self.parents[u] as isize;
+        }
+        path.reverse();
+        path
+    }
+}
+
+fn ple_rows_tree(c: &shadowzero_model::forward::Config, prefix: &[u32], batch_toks: &[u32], tree: VerifyTree, j: usize) -> Vec<i64> {
+    let keep_prefix = prefix.len().saturating_sub(c.ple_ngram);
+    let anc = tree.ancestors_of(j);
+    let mut hist = Vec::with_capacity((prefix.len() - keep_prefix) + anc.len());
+    hist.extend_from_slice(&prefix[keep_prefix..]);
+    for r in anc {
+        hist.push(batch_toks[r]);
+    }
+    ple_rows(c, &hist)
+}
+
 /// What `step_batch_verify` keeps so `rollback` can redo only the recurrences for the tokens it keeps: per DeltaNet
 /// layer each token's conv input and beta / alpha, each token's n-gram conv input, and (first position, tokens).
 struct Replay<'c> {
@@ -303,6 +421,7 @@ struct Replay<'c> {
     ple: DeviceBuffer<'c>,
     pass: Option<(usize, Vec<u32>)>,
     on: std::cell::Cell<bool>,
+    df_ok: std::cell::Cell<bool>,
 }
 
 /// Expert slots outside the cache for a batched step's misses beyond the layer's free cache slots (a layer keeps only
@@ -701,8 +820,8 @@ pub struct GpuSession<'c, 'm> {
     /// hc glue, mixer and router), keyed by (layer, whether its first norm was fused into the previous write); captured
     /// on first use on `gstream`, which orders with the default stream.  `SHADOWZERO_GRAPHS=0`: none.
     graphs: HashMap<(usize, bool), Graph<'c>>,
-    /// The same for the batched step: (layer, fused norm, tokens, keeping the rollback's inputs).
-    batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64), Graph<'c>>,
+    /// The same for the batched step: (layer, fused norm, tokens, keeping the rollback's inputs, rows, bb.r.ptr, tree_sig).
+    batch_graphs: HashMap<(usize, bool, usize, bool, usize, u64, u64), Graph<'c>>,
     /// Batched state-only rollback replay graphs: `(m_keep, bb.r.ptr)`.
     replay_graphs: HashMap<(usize, u64), Graph<'c>>,
     /// `SHADOWZERO_FILE_VIEWS=1`: a long prompt's file-only experts are copied to the GPU straight from the OS file cache (read-only views of the model files, registered
@@ -761,6 +880,7 @@ pub struct GpuSession<'c, 'm> {
     moe_scratch: MoeScratch,
     gstream: Stream<'c>,
     capturing: std::cell::Cell<bool>,
+    verify_tree: Option<VerifyTree>,
 }
 
 /// What the pre-gating probe has seen: the prediction waiting for each layer, and per-layer counts of (real experts,
@@ -2968,7 +3088,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             att: ctx.alloc(ATT_ROWS * c.n_head * cap * 8).map_err(e)?,
             sel_iqn: a(sel_rows() * c.idx_heads * id)?,
             sel_scores: a(sel_rows() * (cap / c.compress.iter().copied().filter(|&r| r > 0).min().unwrap_or(1) + 1))?,
-            sel_toks: a(sel_rows() * (c.idx_budget + ratio) + sel_rows())?,
+            sel_toks: a(sel_rows() * (c.idx_budget + ratio + MAX_VERIFY) + sel_rows())?,
             logits: a(COLS_MAX * c.vocab)?,
         };
         ALIAS_ROWS.store(if tiers.pipeline { 0 } else { match std::env::var("SHADOWZERO_ALIAS_ROWS").as_deref() { Ok("sets") => 1, Ok("up") => 2, Ok("0") | Ok("off") => 0, _ => 3 } }, std::sync::atomic::Ordering::Relaxed);
@@ -2976,7 +3096,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let make_replay = || -> Result<Replay<'c>, String> {
             Ok(Replay {
                 qkv: a(c.n_layer * MAX_VERIFY * (2 * kd + vd))?, ba: a(c.n_layer * MAX_VERIFY * 2 * c.ssm_v_heads)?,
-                ple: a(MAX_VERIFY * ch)?, pass: None, on: std::cell::Cell::new(false),
+                ple: a(MAX_VERIFY * ch)?, pass: None, on: std::cell::Cell::new(false), df_ok: std::cell::Cell::new(false),
             })
         };
         let replay = make_replay()?;
@@ -3706,6 +3826,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             moe_scratch: MoeScratch::default(),
             gstream: ctx.blocking_stream().map_err(e)?,
             capturing: std::cell::Cell::new(false),
+            verify_tree: None,
             batch_max: std::env::var("SHADOWZERO_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BATCH).clamp(1, MAX_BATCH),
         };
         s.stage_ptr = s.stage.as_mut_slice().as_mut_ptr();
@@ -4242,7 +4363,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     fn batch_graph_segment(&mut self, key: (usize, bool, usize, bool, usize, u64), f: impl FnOnce(&Self)) {
         // the key's last part is one buffer's address; the others' addresses (`bb_sig`) belong to it too, or a graph captured for another layout of the same row count is replayed
         // over buffers that have moved (the garbled reply of a chat resumed from the shared-prefix snapshot, docs/STATUS.md 2026-11-06 (53))
-        let key = (key.0, key.1, key.2, key.3, key.4, key.5.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.bb_sig);
+        let tsig = self.verify_tree.as_ref().map_or(0u64, |t| ((t.parents_packed() as u64) << 32) | (t.depths_packed() as u64));
+        let key = (key.0, key.1, key.2, key.3, key.4, key.5.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.bb_sig, tsig);
         if !self.batch_graphs.contains_key(&key) {
             self.gstream.begin_capture().unwrap();
             self.capturing.set(true);
@@ -4252,7 +4374,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.batch_graphs.insert(key, g);
         }
         if let Err(e) = self.batch_graphs[&key].launch(&self.gstream) {
-            panic!("batch graph (layer {}, rn_ready {}, m {}, on {}, rows {}): {e}", key.0, key.1, key.2, key.3, key.4);
+            panic!("batch graph (layer {}, rn_ready {}, m {}, on {}, rows {}, tree {:#x}): {e}", key.0, key.1, key.2, key.3, key.4, key.6);
         }
         // the graph's launches may have quantized other activations into `mmq_y` (a captured projection quantizes every time): the host's note of what it holds is stale
         self.mmq_y_tag.set((0, 0, 0, 0, 0));
@@ -4773,6 +4895,50 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.set_top(false);
             let t = self.take_top();
             assert_eq!(t.len(), tokens.len(), "the top-64 of a verify pass came back for {} of {} rows", t.len(), tokens.len());
+            return (Vec::new(), t);
+        }
+        (out, Vec::new())
+    }
+
+    /// Stage A half of a tree verify pass (`step_batch_verify_tree`).
+    pub fn stage_a_verify_tree(&mut self, tokens: &[u32], tree: VerifyTree) -> HopSrc<'c> {
+        assert_eq!(tokens.len(), tree.len, "tree length mismatch: {} tokens for {} nodes", tokens.len(), tree.len);
+        assert!(tree.is_root_fork(), "unsupported verify tree topology");
+        let p0 = self.tokens.len();
+        let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
+        self.replay.on.set(keep);
+        self.verify_tree = Some(tree);
+        self.defer_peer = true;
+        let _ = self.batch(tokens, false);
+        self.defer_peer = false;
+        self.verify_tree = None;
+        self.replay.on.set(false);
+        self.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        self.hop_src.take().expect("stage A queued a hop_src")
+    }
+
+    /// Stage B half of a tree verify pass (`step_batch_verify_tree`).
+    pub fn stage_b_verify_tree_k(&mut self, src: HopSrc<'c>, tokens: &[u32], tree: VerifyTree, top: bool, need_k: usize) -> (Vec<Vec<f32>>, Vec<Vec<(f32, u32)>>) {
+        assert_eq!(tokens.len(), tree.len, "tree length mismatch: {} tokens for {} nodes", tokens.len(), tree.len);
+        assert!(tree.is_root_fork(), "unsupported verify tree topology");
+        let p0 = self.tokens.len();
+        let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
+        self.replay.on.set(keep);
+        if top {
+            self.top_out.clear();
+            self.set_top_k(true, need_k);
+        }
+        self.hop_src = Some(src);
+        self.logits_last = false;
+        self.verify_tree = Some(tree);
+        let out = self.batch(tokens, true);
+        self.verify_tree = None;
+        self.replay.on.set(false);
+        self.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        if top {
+            self.set_top(false);
+            let t = self.take_top();
+            assert_eq!(t.len(), tokens.len(), "the top-64 of a tree verify pass came back for {} of {} rows", t.len(), tokens.len());
             return (Vec::new(), t);
         }
         (out, Vec::new())
@@ -7463,6 +7629,78 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         Some(out)
     }
 
+    /// Whether this stage can execute a tree verify pass (`step_batch_verify_tree*`) of `m` nodes.
+    pub fn tree_verify_available(&self, m: usize) -> bool {
+        let c = &self.m.cfg;
+        self.batches()
+            && self.tensor_prompt
+            && (2..=MAX_VERIFY.min(self.batch_max)).contains(&m)
+            && c.ssm_head_dim == 128
+            && c.ssm_v_heads == 3 * c.ssm_k_heads
+            && (self.fuse & 4) == 0
+            && att_f32_on()
+            && !sel_cpu_on()
+            && !std::env::var("SHADOWZERO_PLE_BATCH").is_ok_and(|v| v == "0")
+    }
+
+    /// Tree verify pass returning top-K per row when `top_available(tokens.len())`.
+    pub fn step_batch_verify_tree_top_k(&mut self, tokens: &[u32], tree: VerifyTree, need_k: usize) -> Option<Vec<Vec<(f32, u32)>>> {
+        if std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0")
+            || !self.tree_verify_available(tokens.len())
+            || !(2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len())
+            || self.logits_last
+            || !self.top_ready()
+        {
+            return None;
+        }
+        self.top_out.clear();
+        self.set_top_k(true, need_k);
+        let _ = self.step_batch_verify_tree(tokens, tree);
+        self.set_top(false);
+        let out = self.take_top();
+        assert_eq!(out.len(), tokens.len(), "the top-64 of a tree verify pass came back for {} of {} rows", out.len(), tokens.len());
+        Some(out)
+    }
+
+    /// Tree verify pass (`2..=MAX_VERIFY` nodes) without mutating persistent DeltaNet, PLE, or indexer block caches.
+    /// Must always be followed by `rollback_tree` to compact kept rows and advance recurrent state.
+    pub fn step_batch_verify_tree(&mut self, tokens: &[u32], tree: VerifyTree) -> Vec<Vec<f32>> {
+        assert_eq!(tokens.len(), tree.len, "tree length mismatch: {} tokens for {} nodes", tokens.len(), tree.len);
+        assert!(tree.is_root_fork(), "unsupported verify tree topology");
+        let p0 = self.tokens.len();
+        let keep = self.batches() && (2..=MAX_VERIFY.min(self.batch_max)).contains(&tokens.len());
+        self.replay.on.set(keep);
+        if let Some(p) = self.peer.as_mut() {
+            p.replay.on.set(keep);
+        }
+        self.verify_tree = Some(tree);
+        let (t0, w0) = (std::time::Instant::now(), self.waits);
+        let (n0, ns0) = {
+            use std::sync::atomic::Ordering::Relaxed;
+            (crate::kernels::LAUNCHES.0.load(Relaxed), crate::kernels::LAUNCHES.1.load(Relaxed))
+        };
+        let out = self.step_batch(tokens);
+        self.verify_tree = None;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let v = &mut self.verify_stats;
+            v[0] += 1.0;
+            v[1] += tokens.len() as f64;
+            v[2] += t0.elapsed().as_secs_f64();
+            v[3] += self.waits[0] - w0[0];
+            v[4] += self.waits[2] - w0[2];
+            v[5] += (crate::kernels::LAUNCHES.1.load(Relaxed) - ns0) as f64 * 1e-9;
+            v[6] += (crate::kernels::LAUNCHES.0.load(Relaxed) - n0) as f64;
+        }
+        self.replay.on.set(false);
+        self.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        if let Some(p) = self.peer.as_mut() {
+            p.replay.on.set(false);
+            p.replay.pass = keep.then(|| (p0, tokens.to_vec()));
+        }
+        out
+    }
+
     /// `step_batch` for a speculative verify pass (2..=MAX_VERIFY tokens): it also keeps what `rollback` needs to
     /// keep a prefix of them without reading it again.
     pub fn step_batch_verify(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
@@ -7623,6 +7861,169 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// `rollback_replay` of this stage only (a pair's stage on its own thread): the second stage's rollback is its own call.
     pub fn rollback_replay_local(&mut self, snap: &Snapshot<'c>, kept: &[u32]) -> Result<bool, String> {
         self.rollback_replay_inner(snap, kept, false)
+    }
+
+    /// Compacts accepted non-contiguous tree rows (`kept_rows` strictly increasing, starting at `0`), restores `snap`,
+    /// replays DeltaNet/PLE recurrences, pools newly completed indexer blocks, and updates DFlash context K/V.
+    pub fn rollback_tree(&mut self, snap: &Snapshot<'c>, kept_rows: &[usize], kept_toks: &[u32]) -> Result<(), String> {
+        if !self.rollback_replay_tree_inner(snap, kept_rows, kept_toks, true)? {
+            self.prefill_batch(kept_toks);
+        }
+        Ok(())
+    }
+
+    /// Stage-local counterpart of `rollback_tree` for 2-GPU `SlotHandle` deferred rollback.
+    pub fn rollback_replay_tree_local(&mut self, snap: &Snapshot<'c>, kept_rows: &[usize], kept_toks: &[u32]) -> Result<bool, String> {
+        self.rollback_replay_tree_inner(snap, kept_rows, kept_toks, false)
+    }
+
+    fn rollback_replay_tree_inner(&mut self, snap: &Snapshot<'c>, kept_rows: &[usize], kept_toks: &[u32], with_peer: bool) -> Result<bool, String> {
+        let pass = self.replay.pass.take();
+        let df_ok = self.replay.df_ok.replace(false);
+        let p0 = snap.tokens.len();
+        let valid_rows = !kept_rows.is_empty()
+            && kept_rows.len() == kept_toks.len()
+            && kept_rows[0] == 0
+            && kept_rows.windows(2).all(|w| w[0] < w[1]);
+        let fits = valid_rows
+            && pass.as_ref().is_some_and(|(rp0, toks)| {
+                *rp0 == p0
+                    && self.tokens.len() == p0 + toks.len()
+                    && kept_rows.iter().enumerate().all(|(i, &r)| r < toks.len() && toks[r] == kept_toks[i])
+            });
+        if !fits {
+            self.restore_local(snap)?;
+            if with_peer {
+                if let (Some(p), Some(ps)) = (self.peer.as_mut(), snap.peer.as_ref()) {
+                    let _ = p.rollback_replay_tree_inner(ps, kept_rows, kept_toks, true)?;
+                }
+            }
+            return Ok(false);
+        }
+        let keep = kept_rows.len();
+        let (lo, hi) = self.layers;
+        let c = &self.m.cfg;
+        let (kd, vh) = (c.ssm_k_heads * c.ssm_head_dim, c.ssm_v_heads);
+        let chd = 2 * kd + vh * c.ssm_head_dim;
+        let ch = c.hidden * c.streams;
+        let id = c.idx_dim;
+        let needs_compact = kept_rows.iter().enumerate().any(|(i, &r)| i != r);
+        if needs_compact {
+            let src_packed: u32 = kept_rows.iter().enumerate().fold(0u32, |acc, (k, &r)| acc | (((r as u32) & 0xf) << (4 * k)));
+            let kv_words = self.kv_row_bytes / 4;
+            for l in lo..hi {
+                if let Some(at) = self.attn[l].as_ref() {
+                    let kv_off = (p0 * self.kv_row_bytes) as u64;
+                    let raw_off = (p0 * id * 4) as u64;
+                    self.k1("compact_rows_u32", kv_words, &[Arg::Ptr(at.k.ptr + kv_off), Arg::U32(kv_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                    self.k1("compact_rows_u32", kv_words, &[Arg::Ptr(at.v.ptr + kv_off), Arg::U32(kv_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                    self.k1("compact_rows_u32", id, &[Arg::Ptr(at.raw.ptr + raw_off), Arg::U32(id as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                } else {
+                    let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+                    let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+                    self.k1("compact_rows_u32", chd, &[Arg::Ptr(qkv), Arg::U32(chd as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                    self.k1("compact_rows_u32", vh, &[Arg::Ptr(ba), Arg::U32(vh as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                    self.k1("compact_rows_u32", vh, &[Arg::Ptr(ba + (MAX_VERIFY * vh * 4) as u64), Arg::U32(vh as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                }
+                if l == c.ple_layer {
+                    self.k1("compact_rows_u32", ch, &[Arg::Ptr(self.replay.ple.ptr), Arg::U32(ch as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                }
+            }
+            if df_ok {
+                if let Some(df) = self.dflash.as_ref() {
+                    let nfeat = crate::dflash::NFEAT;
+                    self.k1("compact_rows_u32", nfeat, &[Arg::Ptr(df.bufs.feat.ptr), Arg::U32(nfeat as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                }
+            }
+        }
+        self.restore_local(snap)?;
+        let peer_fits = match (with_peer, self.peer.as_mut(), snap.peer.as_ref()) {
+            (false, _, _) => None,
+            (true, Some(p), Some(ps)) => Some(p.rollback_replay_tree_inner(ps, kept_rows, kept_toks, true)?),
+            (true, None, None) => None,
+            _ => return Err("rollback_tree: the snapshot and the session do not both have a second stage".into()),
+        };
+        if peer_fits.is_some_and(|pf| !pf) {
+            return Err("rollback_tree: the two stages disagree whether the tree verify pass recorded the kept tokens".into());
+        }
+        let fast_replay = self.tensor_prompt && replay_fast_on()
+            && c.ssm_head_dim == 128 && vh == 3 * c.ssm_k_heads && self.bb.x.bytes >= keep * chd * 4
+            && !std::env::var("SHADOWZERO_DELTA_F32").is_ok_and(|v| v == "0")
+            && !std::env::var("SHADOWZERO_DELTA_F4").is_ok_and(|v| v == "0")
+            && !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0");
+        if fast_replay {
+            let graphs = self.graphs_on && verify_graphs()
+                && self.trace.is_none() && self.stop_after.is_none() && self.prof.is_none();
+            if graphs {
+                if self.replay_graphs.len() > 64 {
+                    self.replay_graphs.clear();
+                }
+                let key = (keep, self.bb.x.ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.bb_sig);
+                if !self.replay_graphs.contains_key(&key) {
+                    self.gstream.begin_capture().unwrap();
+                    self.capturing.set(true);
+                    self.emit_fast_replay(keep);
+                    self.capturing.set(false);
+                    let g = self.gstream.end_capture().unwrap_or_else(|e| panic!("replay graph capture x {keep}: {e}"));
+                    self.replay_graphs.insert(key, g);
+                }
+                if let Err(e) = self.replay_graphs[&key].launch(&self.gstream) {
+                    panic!("replay graph (m_keep {keep}): {e}");
+                }
+            } else {
+                self.emit_fast_replay(keep);
+            }
+        } else {
+            for l in lo..hi {
+                if l == c.ple_layer {
+                    let p = format!("blk.{l}");
+                    for j in 0..keep {
+                        self.k1("ple_conv_step", ch, &[
+                            Arg::Ptr(self.replay.ple.ptr + (j * ch * 4) as u64), Arg::Ptr(self.ple_state.ptr),
+                            Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))), Arg::Ptr(self.b.gv.ptr),
+                            Arg::U32(ch as u32), Arg::U32(c.ple_conv_k as u32), Arg::U32(c.ple_ngram as u32),
+                        ]);
+                    }
+                }
+                if c.is_attention(l) {
+                    continue;
+                }
+                let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+                let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+                for j in 0..keep {
+                    self.delta_mid(l, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
+                                   ba + ((MAX_VERIFY + j) * vh * 4) as u64, self.b.o.ptr);
+                }
+            }
+        }
+        let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+        for l in lo..hi {
+            if !c.is_attention(l) {
+                continue;
+            }
+            let ratio = c.compress[l].max(1);
+            let target_nb = (p0 + keep) / ratio;
+            let done = self.attn[l].as_ref().unwrap().nblocks;
+            if target_nb > done {
+                let p = format!("blk.{l}");
+                let at = self.attn[l].as_ref().unwrap();
+                self.k("pool_blocks", (target_nb - done) as u32, 128, &[
+                    Arg::Ptr(at.raw.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(self.sv(&format!("{p}.indexer.k_norm.weight"))),
+                    Arg::U32(done as u32), Arg::U32(ratio as u32), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(rd), Arg::F32(th),
+                ]);
+                self.attn[l].as_mut().unwrap().nblocks = target_nb;
+            }
+        }
+        self.tokens.extend_from_slice(kept_toks);
+        if self.dflash.is_some() && df_ok {
+            self.dflash_observe(keep, p0);
+        }
+        if let Some(mt) = self.mtp.as_mut() {
+            let last = mt.bufs.last_r.ptr;
+            mt.pending = true;
+            self.k1("copy", ch, &[Arg::Ptr(last), Arg::Ptr(row(&self.bb.r, ch, *kept_rows.last().unwrap())), Arg::U32(ch as u32)]);
+        }
+        Ok(true)
     }
 
     fn rollback_replay_inner(&mut self, snap: &Snapshot<'c>, kept: &[u32], with_peer: bool) -> Result<bool, String> {
@@ -8142,7 +8543,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // a verify pass asks for its n-gram rows now, on the model's background thread, and joins at the PLE layer (STATUS 162; `SHADOWZERO_PLE_ASYNC=0`: at the layer, as before)
         let ple_async = m <= MAX_VERIFY && (lo..hi).contains(&c.ple_layer) && !std::env::var("SHADOWZERO_PLE_ASYNC").is_ok_and(|v| v == "0");
         if ple_async {
-            self.m.ple_prefetch_start((0..m).flat_map(|j| ple_rows(c, &self.tokens[..p0 + j + 1])).collect());
+            let rows: Vec<i64> = if let Some(tree) = self.verify_tree {
+                (0..m).flat_map(|j| ple_rows_tree(c, &self.tokens[..p0], &self.tokens[p0..p0 + m], tree, j)).collect()
+            } else {
+                (0..m).flat_map(|j| ple_rows(c, &self.tokens[..p0 + j + 1])).collect()
+            };
+            self.m.ple_prefetch_start(rows);
         }
         // a pass bigger than the temporaries' rows runs layer by layer in sub-chunks (the first takes the remainder, so the last is a full one), the residual streams
         // of every row in `rbig`; `bb.r` is a view of the sub-chunk being run
@@ -8153,7 +8559,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             && !std::env::var("SHADOWZERO_PLE_PROMPT_ASYNC").is_ok_and(|v| v == "0")
         {
             for &(s0, ms) in &subs {
-                let rows: Vec<i64> = (0..ms).flat_map(|j| ple_rows(c, &self.tokens[..p0 + s0 + j + 1])).collect();
+                let rows: Vec<i64> = if let Some(tree) = self.verify_tree {
+                    (0..ms).flat_map(|j| ple_rows_tree(c, &self.tokens[..p0], &self.tokens[p0 + s0..p0 + s0 + ms], tree, j)).collect()
+                } else {
+                    (0..ms).flat_map(|j| ple_rows(c, &self.tokens[..p0 + s0 + j + 1])).collect()
+                };
                 self.ple_tickets.push_back(self.m.ple_prefetch_enqueue(rows));
             }
         }
@@ -8288,7 +8698,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         let mut rn_ready = false;
         self.lt_point("(start)");
-        let piped = self.pipeline_ok(m);
+        let piped = self.verify_tree.is_none() && self.pipeline_ok(m);
         if piped {
             rn_ready = self.layers_pipelined(m, p0, &mut logs, graphs);
         }
@@ -8319,12 +8729,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     } else if let Some(seq) = self.ple_tickets.pop_front() {
                         self.m.ple_prefetch_wait_seq(seq);
                     } else {
-                        let all: Vec<i64> = (0..m).flat_map(|j| ple_rows(c, &self.tokens[..p0 + j + 1])).collect();
+                        let all: Vec<i64> = if let Some(tree) = self.verify_tree {
+                            (0..m).flat_map(|j| ple_rows_tree(c, &self.tokens[..p0], &self.tokens[p0..p0 + m], tree, j)).collect()
+                        } else {
+                            (0..m).flat_map(|j| ple_rows(c, &self.tokens[..p0 + j + 1])).collect()
+                        };
                         self.m.ple_prefetch(&all);
                     }
                     let t_pref = t_ple_block.elapsed().as_secs_f64();
                     // the whole batch at once with `--tensor-prompt` (`SHADOWZERO_PLE_BATCH=0`: token by token)
                     let batched = self.tensor_prompt && m >= 2 && (!self.replay.on.get() || m <= MAX_VERIFY) && !std::env::var("SHADOWZERO_PLE_BATCH").is_ok_and(|v| v == "0") && self.ple_batch(l, p0, m);
+                    if self.verify_tree.is_some() {
+                        assert!(batched, "tree verify requires batched PLE execution");
+                    }
                     for j in (if batched { m } else { 0 })..m {
                         let r = row(&self.bb.r, ch, j);
                         self.ple_at(l, p0 + j + 1, r);
@@ -8512,7 +8929,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     }
                     p.hop_src = Some(src);
                     p.logits_last = self.logits_last;
+                    p.verify_tree = self.verify_tree;
                     let logits = p.batch(toks, with_logits);
+                    p.verify_tree = None;
                     p.logits_last = false;
                     self.stage_at.set(0);
                     return logits;
@@ -8542,7 +8961,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 p.layers_in = Some(out);
                 p.feat_in = feats;
                 p.logits_last = self.logits_last;
+                p.verify_tree = self.verify_tree;
                 let logits = p.batch(toks, with_logits);
+                p.verify_tree = None;
                 p.logits_last = false;
                 return logits;
             }
@@ -8552,10 +8973,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if let Some((_, log)) = self.route_log.as_mut() {
             log.extend(logs.into_iter().flatten());
         }
-        if self.mtp.is_some() {
+        if self.mtp.is_some() && self.verify_tree.is_none() {
             self.mtp_observe(self.bb.r.ptr, toks, p0);
         }
-        if self.dflash.is_some() && self.df_feat_ok {
+        if self.verify_tree.is_some() {
+            self.replay.df_ok.set(self.df_feat_ok);
+        } else if self.dflash.is_some() && self.df_feat_ok {
             self.dflash_observe(m_obs, p0_obs);
         }
         self.df_feat_ok = true;
@@ -9088,7 +9511,27 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
         let _ = h;
         self.multi_cols(l, 0, on, m);
-        if d == 128 {
+        if let Some(tree) = self.verify_tree {
+            assert!(d == 128 && vh == 3 * c.ssm_k_heads && vd == vh * d, "tree verify requires DeltaNet d=128 kh*3=vh");
+            let (s, conv) = self.delta[l].as_ref().unwrap();
+            let kh = c.ssm_k_heads;
+            let parents = tree.parents_packed();
+            self.k2("conv_silu_steps_tree_f", (ch as u32).div_ceil(256), m as u32, 256, &[
+                Arg::Ptr(qkv_p), Arg::Ptr(conv.ptr), Arg::Ptr(self.sv(&format!("{p}.ssm_conv1d.weight"))),
+                Arg::Ptr(bb.x.ptr), Arg::U32(ch as u32), Arg::U32(c.conv_k as u32), Arg::U32(parents),
+            ]);
+            self.k2("l2norm_qk_rows_f", (2 * kh) as u32, m as u32, 128, &[
+                Arg::Ptr(bb.x.ptr), Arg::U32(kh as u32), Arg::U32(d as u32),
+                Arg::F32((d as f32).sqrt()), Arg::U32(ch as u32),
+            ]);
+            self.k("delta_steps128_tree_kh2", (kh * 8) as u32, 64, &[
+                Arg::Ptr(bb.x.ptr), Arg::Ptr(bb.x.ptr + (kd * 4) as u64), Arg::Ptr(bb.x.ptr + (2 * kd * 4) as u64),
+                Arg::U32(ch as u32), Arg::Ptr(beta_p), Arg::Ptr(alpha_p), Arg::U32(vh as u32),
+                Arg::Ptr(self.sv(&format!("{p}.ssm_a"))), Arg::Ptr(self.sv(&format!("{p}.ssm_dt.bias"))), Arg::Ptr(s.ptr),
+                Arg::Ptr(bb.o.ptr), Arg::U32(vd as u32), Arg::U32(kh as u32), Arg::U32(m as u32), Arg::U32(parents),
+            ]);
+            self.gated_norm_rows(&format!("{p}.ssm_norm.weight"), d, vh, vd, m);
+        } else if d == 128 {
             // conv and norms token by token (the conv window moves), then the recurrence for all of them at once
             let (s, conv) = self.delta[l].as_ref().unwrap();
             let kh = c.ssm_k_heads;
@@ -9180,7 +9623,126 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.mv_cols(&format!("{p}.indexer.k_proj.weight"), bb.u.ptr, h, at.raw.ptr + (p0 * id * 4) as u64, id, m);
         }
         let ratio = c.compress[l].max(1);
-        if self.trace.is_none() {
+        if let Some(tree) = self.verify_tree {
+            assert!(self.trace.is_none(), "tree verify cannot run with trace enabled");
+            let (nh, nkv, hd) = (c.n_head, c.n_kv_head, c.head_dim);
+            let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+            let at = self.attn[l].as_ref().unwrap();
+            let bb = &self.bb;
+            let qgk = if self.kv_q8 {
+                if !rope_f32_on() {
+                    "head_norm_rope_qgk_rows_tree_q8"
+                } else {
+                    self.nk("head_norm_rope_qgk_rows_tree_q8", "head_norm_rope_qgk_rows_tree_fq8")
+                }
+            } else if !rope_f32_on() {
+                "head_norm_rope_qgk_rows_tree"
+            } else {
+                self.nk("head_norm_rope_qgk_rows_tree", "head_norm_rope_qgk_rows_tree_f")
+            };
+            if qgk.ends_with("_f") || qgk.ends_with("_fq8") {
+                self.k("rope_pow_table", 1, 128, &[Arg::F32(th), Arg::U32(rd)]);
+            }
+            let depths = tree.depths_packed();
+            self.k2(qgk, (nh + nkv) as u32, m as u32, 128, &[
+                Arg::Ptr(bb.qg.ptr), Arg::Ptr(bb.q.ptr), Arg::Ptr(bb.gate.ptr), Arg::Ptr(self.sv(&format!("{p}.attn_q_norm.weight"))),
+                Arg::Ptr(bb.kk.ptr), Arg::Ptr(at.k.ptr), Arg::Ptr(self.sv(&format!("{p}.attn_k_norm.weight"))),
+                Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::U32(hd as u32), Arg::F32(eps), Arg::U32(p0 as u32),
+                Arg::U32(rd), Arg::F32(th), Arg::U32(depths),
+            ]);
+            let keep = c.idx_budget / ratio;
+            let (anc_lo, anc_hi) = tree.anc_masks();
+            if p0 / ratio <= keep {
+                let dense_f32 = self.tensor_prompt && att_f32_on();
+                assert!(dense_f32 && m <= 2 * ATT_ROWS, "tree verify dense attention requires tensor_prompt + att_f32_on");
+                let group = nh / nkv;
+                let tcd = hd % 16 == 0 && hd <= 256 && att_tcd_on();
+                let hb = if tcd { 8.min(group) } else { att_hb().min(group) };
+                let dk = match (self.kv_q8, tcd) {
+                    (true, true) => "attention_group_dense_rows_tree_tc_q8",
+                    (true, false) => "attention_group_dense_rows_tree_f32_q8",
+                    (false, true) => "attention_group_dense_rows_tree_tc",
+                    (false, false) => "attention_group_dense_rows_tree_f32",
+                };
+                self.k2(dk, (nkv * group.div_ceil(hb)) as u32, m as u32, 256, &[
+                    Arg::Ptr(bb.q.ptr), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::U32((p0 + m) as u32),
+                    Arg::Ptr(bb.gate.ptr), Arg::Ptr(bb.ao.ptr), Arg::Ptr(bb.att.ptr),
+                    Arg::U32(self.cap as u32), Arg::U32(nkv as u32), Arg::U32(hd as u32), Arg::U32(group as u32),
+                    Arg::U32(nh as u32), Arg::U32(hb as u32), Arg::U32(p0 as u32), Arg::U32(anc_lo), Arg::U32(anc_hi),
+                ]);
+            } else {
+                assert!(!sel_cpu_on() && m <= sel_rows(), "tree verify sparse attention requires GPU block selection");
+                let sstride = self.cap / ratio + 1;
+                let tstride_eff = c.idx_budget + ratio + m;
+                let idx_heads = c.idx_heads;
+                self.k2("head_norm_rope_rows_tree", idx_heads as u32, m as u32, 128, &[
+                    Arg::Ptr(bb.iq.ptr), Arg::U32(id as u32), Arg::U32(iqd as u32), Arg::Ptr(bb.sel_iqn.ptr), Arg::U32(id as u32),
+                    Arg::U32(iqd as u32), Arg::Ptr(self.sv(&format!("{p}.indexer.q_norm.weight"))), Arg::U32(id as u32), Arg::F32(eps),
+                    Arg::U32(p0 as u32), Arg::U32(rd), Arg::F32(th), Arg::U32(depths),
+                ]);
+                let max_nb = p0 / ratio;
+                let n0_aligned = (max_nb * ratio) as u32;
+                let idx_kernel = if self.tensor_prompt && idx_f32_on() { "index_scores_rows_f32" } else { "index_scores_rows" };
+                if idx_kernel == "index_scores_rows_f32" && idx_heads <= 4 && id % 4 == 0 && id <= 256 && idx_v2_on() {
+                    self.k2("index_scores_rows_f32v2", (max_nb as u32).div_ceil(256), m.div_ceil(4) as u32, 128, &[
+                        Arg::Ptr(bb.sel_iqn.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(bb.sel_scores.ptr), Arg::U32(n0_aligned),
+                        Arg::U32(ratio as u32), Arg::U32(idx_heads as u32), Arg::U32(id as u32), Arg::U32(iqd as u32),
+                        Arg::U32(sstride as u32), Arg::U32(m as u32),
+                    ]);
+                } else {
+                    self.k2(idx_kernel, (max_nb as u32).div_ceil(256), m as u32, 256, &[
+                        Arg::Ptr(bb.sel_iqn.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(bb.sel_scores.ptr), Arg::U32(n0_aligned),
+                        Arg::U32(ratio as u32), Arg::U32(idx_heads as u32), Arg::U32(id as u32), Arg::U32(iqd as u32),
+                        Arg::U32(sstride as u32),
+                    ]);
+                }
+                let lens = bb.sel_toks.ptr + (sel_rows() * tstride_eff * 4) as u64;
+                self.k2("select_blocks_tree_rows", m as u32, 1, 256, &[
+                    Arg::Ptr(bb.sel_scores.ptr), Arg::Ptr(bb.sel_toks.ptr), Arg::Ptr(lens), Arg::U32(sstride as u32),
+                    Arg::U32(tstride_eff as u32), Arg::U32(p0 as u32), Arg::U32(ratio as u32), Arg::U32(keep as u32),
+                    Arg::U32(anc_lo), Arg::U32(anc_hi),
+                ]);
+                let per_launch = (ATT_ROWS * self.cap / tstride_eff).clamp(1, sel_rows());
+                for r0 in (0..m).step_by(per_launch) {
+                    let n = (m - r0).min(per_launch);
+                    let group = nh / nkv;
+                    let args = [
+                        Arg::Ptr(row(&bb.q, qd, r0)), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::Ptr(row(&bb.sel_toks, tstride_eff, r0)),
+                        Arg::U32(tstride_eff as u32), Arg::Ptr(lens + (r0 * 4) as u64), Arg::Ptr(row(&bb.gate, qd, r0)),
+                        Arg::Ptr(row(&bb.ao, qd, r0)), Arg::Ptr(bb.att.ptr), Arg::U32(tstride_eff as u32), Arg::U32(nkv as u32),
+                        Arg::U32(hd as u32), Arg::U32(group as u32), Arg::U32(nh as u32),
+                    ];
+                    if hd % 16 == 0 && hd <= 256 {
+                        let hb = att_hb().min(group);
+                        let f32_on = self.tensor_prompt && att_f32_on();
+                        let v2 = f32_on && att_v2_on();
+                        let v3 = v2 && group <= 12 && att_v3_on();
+                        let tc_mode = att_tc_mode();
+                        let tc = v3 && tc_mode != 0;
+                        if self.kv_q8 {
+                            if v3 {
+                                let mut a = args.to_vec();
+                                a.push(Arg::U32(group as u32));
+                                let kernel = if tc { "attention_group_sel_rows_tc_q8" } else { "attention_group_sel_rows_v3_q8" };
+                                self.k2(kernel, nkv as u32, n as u32, 256, &a);
+                            } else {
+                                self.k2("attention_heads_sel_rows_q8", nh as u32, n as u32, 256, &args);
+                            }
+                        } else {
+                            let mut a = args.to_vec();
+                            a.push(Arg::U32(hb as u32));
+                            let tc2 = tc && hd == 256 && tc_mode == 2;
+                            let kernel = if tc2 { "attention_group_sel_rows_tc2" } else if tc { "attention_group_sel_rows_tc" } else if v3 { "attention_group_sel_rows_v3" } else if v2 { "attention_group_sel_rows_v2" } else if f32_on { "attention_group_sel_rows_f32" } else { "attention_group_sel_rows" };
+                            let hb = if v3 { group } else if v2 { 4 } else { hb };
+                            self.k2(kernel, (nkv * group.div_ceil(hb)) as u32, n as u32, 256, &a);
+                        }
+                    } else {
+                        let sk = if self.kv_q8 { "attention_heads_sel_rows_q8" } else { "attention_heads_sel_rows" };
+                        self.k2(sk, nh as u32, n as u32, 256, &args);
+                    }
+                }
+            }
+        } else if self.trace.is_none() {
             // the tokens before the first one that needs the sparse selection: everything per token in one launch per step, in
             // token order; the rest select their positions sel_rows() at a time (one scores download for each group)
             let (nh, nkv, hd) = (c.n_head, c.n_kv_head, c.head_dim);
@@ -10740,7 +11302,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let mut all_rows: Vec<i64> = Vec::new();
             let mut per_tok = 0usize;
             for j in 0..m {
-                let rows = ple_rows(c, &self.tokens[..p0 + j + 1]);
+                let rows = if let Some(tree) = self.verify_tree {
+                    ple_rows_tree(c, &self.tokens[..p0], &self.tokens[p0..p0 + m], tree, j)
+                } else {
+                    ple_rows(c, &self.tokens[..p0 + j + 1])
+                };
                 if j == 0 {
                     per_tok = rows.len();
                 } else if rows.len() != per_tok {
@@ -10760,7 +11326,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         if e.is_empty() {
             for j in 0..m {
-                for row in ple_rows(c, &self.tokens[..p0 + j + 1]) {
+                let rows = if let Some(tree) = self.verify_tree {
+                    ple_rows_tree(c, &self.tokens[..p0], &self.tokens[p0..p0 + m], tree, j)
+                } else {
+                    ple_rows(c, &self.tokens[..p0 + j + 1])
+                };
+                for row in rows {
                     e.extend(self.m.ple_row(row));
                 }
                 if j == 0 {
@@ -10789,9 +11360,18 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             self.k1("copy", m * ch, &[Arg::Ptr(self.replay.ple.ptr), Arg::Ptr(d_gvn), Arg::U32((m * ch) as u32)]);
         }
         let (k, dil) = (c.ple_conv_k as u32, c.ple_ngram as u32);
-        self.k2("ple_conv_rows_f", (ch as u32).div_ceil(256), m as u32, 256, &[Arg::Ptr(d_gvn), Arg::Ptr(self.ple_state.ptr), Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))),
-                                                                          Arg::Ptr(c_gv), Arg::Ptr(bb.r.ptr), Arg::U32(ch as u32), Arg::U32(k), Arg::U32(dil)]);
-        self.k1("ple_state_update", ch, &[Arg::Ptr(d_gvn), Arg::Ptr(self.ple_state.ptr), Arg::U32(ch as u32), Arg::U32((k - 1) * dil), Arg::U32(m as u32)]);
+        if let Some(tree) = self.verify_tree {
+            self.k2("ple_conv_rows_tree_f", (ch as u32).div_ceil(256), m as u32, 256, &[
+                Arg::Ptr(d_gvn), Arg::Ptr(self.ple_state.ptr), Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))),
+                Arg::Ptr(c_gv), Arg::Ptr(bb.r.ptr), Arg::U32(ch as u32), Arg::U32(k), Arg::U32(dil), Arg::U32(tree.parents_packed()),
+            ]);
+        } else {
+            self.k2("ple_conv_rows_f", (ch as u32).div_ceil(256), m as u32, 256, &[
+                Arg::Ptr(d_gvn), Arg::Ptr(self.ple_state.ptr), Arg::Ptr(self.sv(&format!("{p}.ple_conv1d.weight"))),
+                Arg::Ptr(c_gv), Arg::Ptr(bb.r.ptr), Arg::U32(ch as u32), Arg::U32(k), Arg::U32(dil),
+            ]);
+            self.k1("ple_state_update", ch, &[Arg::Ptr(d_gvn), Arg::Ptr(self.ple_state.ptr), Arg::U32(ch as u32), Arg::U32((k - 1) * dil), Arg::U32(m as u32)]);
+        }
         true
     }
 
@@ -11124,6 +11704,43 @@ mod snapshot_disk_tests {
         b3.add_rows(0, 50, &rows).unwrap();
         assert!(b3.finish().is_ok());
         assert!(Snapshot::builder_from_disk(&state[..state.len() - 5], full.tokens.clone()).is_err(), "a cut state");
+    }
+}
+
+#[cfg(test)]
+mod verify_tree_tests {
+    use super::*;
+
+    #[test]
+    fn verify_tree_metadata_and_ancestors_match_spec() {
+        let lin = VerifyTree::linear(4);
+        assert!(lin.is_root_fork());
+        assert_eq!(lin.parents[..4], [-1, 0, 1, 2]);
+        assert_eq!(lin.depths[..4], [0, 1, 2, 3]);
+        assert_eq!(lin.parents_packed(), 0x210f);
+        assert_eq!(lin.depths_packed(), 0x3210);
+        let (lo, hi) = lin.anc_masks();
+        assert_eq!(lo, 0b0000_1111_0000_0111_0000_0011_0000_0001);
+        assert_eq!(hi, 0);
+        assert_eq!(lin.ancestors_of(3), vec![0, 1, 2, 3]);
+
+        // Root-fork: trunk len=3 (rows 0..=3), branch len=2 (rows 4,5 forking at 0)
+        let tf = VerifyTree::root_fork(3, 2);
+        assert_eq!(tf.len, 6);
+        assert!(tf.is_root_fork());
+        assert_eq!(tf.parents[..6], [-1, 0, 1, 2, 0, 4]);
+        assert_eq!(tf.depths[..6], [0, 1, 2, 3, 1, 2]);
+        assert_eq!(tf.parents_packed(), 0x0040_210f);
+        assert_eq!(tf.depths_packed(), 0x0021_3210);
+        let (lo, hi) = tf.anc_masks();
+        assert_eq!(lo, 0x0f_07_03_01);
+        assert_eq!(hi, 0x00_00_31_11);
+        assert_eq!(tf.ancestors_of(4), vec![0, 4]);
+        assert_eq!(tf.ancestors_of(5), vec![0, 4, 5]);
+
+        let mut bad = tf;
+        bad.parents[5] = 0; // two forks off root (not supported single root-fork)
+        assert!(!bad.is_root_fork());
     }
 }
 

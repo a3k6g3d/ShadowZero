@@ -58,6 +58,16 @@ pub struct DfTensor {
     pub cols: usize,
 }
 
+/// Root-fork branch alternative extracted by `df_walk*` at slot 0 -> slot 1.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftBranch {
+    pub alt0: u32,
+    pub p_alt0: f32,
+    pub alt1: u32,
+    pub p_alt1: f32,
+    pub alt1_q: [f32; TOP_K],
+}
+
 /// Sampled block proposal + candidate distributions (for lossless speculative rejection sampling).
 #[derive(Debug, Clone)]
 pub struct SampledDraft {
@@ -66,6 +76,7 @@ pub struct SampledDraft {
     pub margins: Vec<f32>,
     pub cands: Vec<[u32; TOP_K]>,
     pub q: Vec<[f32; TOP_K]>,
+    pub branch: Option<DraftBranch>,
 }
 
 /// Parameters controlling temperature/nucleus/top-k sampling in a single DFlash draft round.
@@ -105,11 +116,11 @@ pub struct DfObserveCache {
 }
 
 /// Contiguous byte layout inside `DflashBufs::draft_pack`:
-/// `[out: 3 * BLOCK] [cand: BLOCK * TOP_K] [walk_q: BLOCK * TOP_K]` (in 4-byte words).
+/// `[out: 3 * BLOCK + 4] [cand: BLOCK * TOP_K] [walk_q: (BLOCK + 1) * TOP_K]` (in 4-byte words).
 pub const PACK_OUT_OFF: usize = 0;
-pub const PACK_CAND_OFF: usize = 3 * BLOCK * 4;
-pub const PACK_WALK_Q_OFF: usize = (3 * BLOCK + BLOCK * TOP_K) * 4;
-pub const PACK_TOTAL_BYTES: usize = (3 * BLOCK + 2 * BLOCK * TOP_K) * 4;
+pub const PACK_CAND_OFF: usize = (3 * BLOCK + 4) * 4;
+pub const PACK_WALK_Q_OFF: usize = (3 * BLOCK + 4 + BLOCK * TOP_K) * 4;
+pub const PACK_TOTAL_BYTES: usize = (3 * BLOCK + 4 + (2 * BLOCK + 1) * TOP_K) * 4;
 
 /// The drafter's activations (BLOCK rows each unless said).
 pub struct DflashBufs<'c> {

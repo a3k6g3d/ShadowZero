@@ -5,8 +5,10 @@
 //! rewound, so anything less than an exact prefix resets the session and reads the prompt whole.  Decoding is greedy
 //! unless the request carries sampling parameters (`sampler.rs`: temperature, top-k, top-p, min-p, penalties, seed).
 
+use crate::sampler::DraftPairOutcome;
 use crate::slotsess::{SessApi, SlotPair};
-use shadowzero_cuda::session::{GpuSession, Tiers};
+use shadowzero_cuda::dflash::DraftBranch;
+use shadowzero_cuda::session::{GpuSession, Tiers, VerifyTree};
 use shadowzero_model::chat::{render_for_arch, Message, Options};
 use shadowzero_model::forward::{check_layout, Model};
 use shadowzero_model::gguf::Gguf;
@@ -1828,10 +1830,7 @@ impl SurvivalCalibrator {
         out
     }
 
-    fn pick_len(&self, mode: SurvivalMode, probs: &[f32], margins: &[f32]) -> (usize, f64) {
-        if probs.is_empty() {
-            return (0, 1.0);
-        }
+    fn surv_curve(&self, mode: SurvivalMode, probs: &[f32], margins: &[f32]) -> (usize, [f64; SURV_POS]) {
         let m = probs.len().min(SURV_POS);
         let mut surv = [0.0f64; SURV_POS];
         let mut prev = 1.0f64;
@@ -1844,6 +1843,32 @@ impl SurvivalCalibrator {
             surv[i] = s;
             prev = s;
         }
+        (m, surv)
+    }
+
+    fn logistic_lambda(&self, costs: &[f64; DP_MAX_T + 1], m: usize) -> f64 {
+        if self.lambda > 0.0 {
+            return self.lambda;
+        }
+        let mut best = 1.0 / costs[1].max(1e-6);
+        let mut ep = 1.0;
+        let mut pp = 1.0;
+        for k in 1..=m {
+            pp *= self.pos_prior_prob(k - 1);
+            ep += pp;
+            let c = costs[(1 + k).min(DP_MAX_T)];
+            if c > 1e-6 {
+                best = best.max(ep / c);
+            }
+        }
+        best
+    }
+
+    fn pick_len(&self, mode: SurvivalMode, probs: &[f32], margins: &[f32]) -> (usize, f64) {
+        if probs.is_empty() {
+            return (0, 1.0);
+        }
+        let (m, surv) = self.surv_curve(mode, probs, margins);
         match mode {
             SurvivalMode::Cost => {
                 let costs = self.monotone_costs();
@@ -1862,22 +1887,7 @@ impl SurvivalCalibrator {
             }
             SurvivalMode::Logistic => {
                 let costs = self.monotone_costs();
-                let lam = if self.lambda > 0.0 {
-                    self.lambda
-                } else {
-                    let mut best = 1.0 / costs[1].max(1e-6);
-                    let mut ep = 1.0;
-                    let mut pp = 1.0;
-                    for k in 1..=m {
-                        pp *= self.pos_prior_prob(k - 1);
-                        ep += pp;
-                        let c = costs[(1 + k).min(DP_MAX_T)];
-                        if c > 1e-6 {
-                            best = best.max(ep / c);
-                        }
-                    }
-                    best
-                };
+                let lam = self.logistic_lambda(&costs, m);
                 let c0 = costs[1];
                 let mut e = 1.0;
                 let mut best_k = 1usize;
@@ -1903,10 +1913,75 @@ impl SurvivalCalibrator {
         }
     }
 
+    /// Chooses between linear `(k_lin, 0)` and a single root-fork tree `(k_trunk, k_branch in 1..=2)` within `cap`,
+    /// requiring the branch tree to improve EV-per-ms (or net Lagrangian objective) by at least `margin`.
+    fn pick_tree(&self, mode: SurvivalMode, probs: &[f32], margins: &[f32], branch: &DraftBranch, cap: usize, margin: f64) -> (usize, usize, f64) {
+        let (k_lin, s_lin) = self.pick_len(mode, probs, margins);
+        if branch.p_alt0 <= 0.0 || probs.is_empty() || cap < 2 || !matches!(mode, SurvivalMode::Cost | SurvivalMode::Logistic) {
+            return (k_lin, 0, s_lin);
+        }
+        let (m, surv) = self.surv_curve(mode, probs, margins);
+        let costs = self.monotone_costs();
+        let lam = self.logistic_lambda(&costs, m);
+        let c0 = costs[1];
+        let p_b0 = self.cond_prob(0, branch.p_alt0).min(1.0 - surv[0]).max(0.0);
+        if p_b0 <= 1e-6 {
+            return (k_lin, 0, s_lin);
+        }
+        let p_b1 = if branch.p_alt1 > 0.0 && m >= 2 {
+            p_b0 * self.cond_prob(1, branch.p_alt1).max(0.0)
+        } else {
+            0.0
+        };
+        let eval = |e: f64, total_k: usize| -> f64 {
+            let cost = costs[(1 + total_k).min(DP_MAX_T)];
+            match mode {
+                SurvivalMode::Logistic => e - lam * (cost - c0),
+                _ => e / cost.max(1e-6),
+            }
+        };
+        let e_lin: f64 = 1.0 + surv[..k_lin].iter().sum::<f64>();
+        let score_lin = eval(e_lin, k_lin);
+        let min_tree = match mode {
+            SurvivalMode::Logistic => score_lin + margin,
+            _ => score_lin * (1.0 + margin),
+        };
+        let mut best_score = min_tree;
+        let mut best = (k_lin, 0usize, s_lin);
+        for k_t in 1..=m.min(cap) {
+            let e_trunk: f64 = 1.0 + surv[..k_t].iter().sum::<f64>();
+            for k_b in 1..=2usize {
+                if k_t + k_b > cap {
+                    continue;
+                }
+                if k_b == 2 && (p_b1 <= 1e-6 || probs.len() < 2) {
+                    continue;
+                }
+                let e_tree = e_trunk + p_b0 + if k_b == 2 { p_b1 } else { 0.0 };
+                let score = eval(e_tree, k_t + k_b);
+                if score > best_score {
+                    best_score = score;
+                    best = (k_t, k_b, surv[k_t - 1]);
+                }
+            }
+        }
+        best
+    }
+
     fn observe(&mut self, probs: &[f32], margins: &[f32], accepted: usize, t_neural: usize, round_ms: f64, record_cost: bool) {
+        self.observe_inner(probs, margins, accepted, accepted + 1, t_neural, round_ms, record_cost);
+    }
+
+    fn observe_tree(&mut self, probs: &[f32], margins: &[f32], acc_trunk: usize, total_kept: usize, batch_len: usize, round_ms: f64) {
+        let obs_probs = if acc_trunk > 0 { probs } else { &probs[..probs.len().min(1)] };
+        self.observe_inner(obs_probs, margins, acc_trunk, total_kept, batch_len, round_ms, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_inner(&mut self, probs: &[f32], margins: &[f32], accepted: usize, cost_tokens: usize, t_neural: usize, round_ms: f64, record_cost: bool) {
         self.rounds += 1;
         if !probs.is_empty() {
-            self.k_hist[probs.len().min(DP_MAX_T - 1)] += 1;
+            self.k_hist[t_neural.saturating_sub(1).min(DP_MAX_T - 1)] += 1;
         }
         for (i, &p) in probs.iter().enumerate().take(SURV_POS) {
             let b = Self::bin(p);
@@ -1983,7 +2058,7 @@ impl SurvivalCalibrator {
             }
             if let Some(ems) = eff_ms {
                 if ems > 0.0 {
-                    let rate = (accepted + 1) as f64 / ems;
+                    let rate = cost_tokens.max(1) as f64 / ems;
                     self.lambda = if self.lambda > 0.0 {
                         LOG_LAM_DECAY * self.lambda + (1.0 - LOG_LAM_DECAY) * rate
                     } else {
@@ -2910,6 +2985,9 @@ fn answer<'c>(
     let surv_mode = SurvivalMode::from_env();
     let surv_sampled = sampler.is_some();
     let spec_sample_on = !std::env::var("SHADOWZERO_SPEC_SAMPLE").is_ok_and(|v| v == "0");
+    let tree_mode = has_df && surv_mode != SurvivalMode::Off && df_tree_on() && sess.tree_verify_available(2);
+    let tree_margin = df_tree_margin();
+    let (mut tree_rounds, mut tree_branch_hits, mut tree_branch_toks) = (0usize, 0usize, 0usize);
     let surv_cap: usize = std::env::var("SHADOWZERO_DF_SURVIVAL_CAP")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -3108,18 +3186,19 @@ fn answer<'c>(
             } else {
                 false
             };
-            let (draft, round_kind, neural_probs, neural_margins, neural_dist) = if use_lookup {
+            let (draft, round_kind, neural_probs, neural_margins, neural_dist, tree_branch) = if use_lookup {
                 spec_n.3 += 1;
                 let t = 1 + repeat.len();
-                (repeat, RoundKind::Lookup { t, match_len }, None, None, None)
+                (repeat, RoundKind::Lookup { t, match_len }, None, None, None, None)
             } else if has_df {
                 let mut d_probs: Option<Vec<f32>> = None;
                 let mut d_margins: Option<Vec<f32>> = None;
                 let mut d_dist: Option<NeuralDist> = None;
+                let mut d_branch: Option<(usize, DraftBranch)> = None;
                 let mut end_surv: Option<f64> = None;
                 let draft_cap = if surv_mode != SurvivalMode::Off { surv_cap.min(rem) } else { k_neural };
-                let mut d = if let (Some(sm), true) = (sampler.as_ref(), spec_sample_on) {
-                    let mut sd = sess.dflash_draft_sampled(
+                let sampled_draft = if let (Some(sm), true) = (sampler.as_ref(), spec_sample_on) {
+                    Some(sess.dflash_draft_sampled(
                         next,
                         draft_cap,
                         shadowzero_cuda::dflash::DraftSampleOpts {
@@ -3130,12 +3209,26 @@ fn answer<'c>(
                             seed: sm.seed,
                             gen_pos: n,
                         },
-                    );
+                    ))
+                } else if tree_mode {
+                    Some(sess.dflash_draft_scored_branch(next, draft_cap))
+                } else {
+                    None
+                };
+                let mut d = if let Some(mut sd) = sampled_draft {
+                    let is_sampled_dist = sampler.is_some() && spec_sample_on && !sd.cands.is_empty();
                     if !sd.tokens.is_empty() {
-                        let k_pick = if surv_mode != SurvivalMode::Off {
-                            let (kp, s_end) = surv_cal.pick_len(surv_mode, &sd.max_probs, &sd.margins);
-                            end_surv = Some(s_end);
-                            kp
+                        let (k_pick, k_b, s_end) = if surv_mode != SurvivalMode::Off {
+                            if let Some(br) = sd.branch.filter(|b| tree_mode && b.p_alt0 > 0.0 && b.alt0 != sd.tokens[0]) {
+                                let (kt, kb, s) = surv_cal.pick_tree(surv_mode, &sd.max_probs, &sd.margins, &br, draft_cap, tree_margin);
+                                if kb > 0 {
+                                    d_branch = Some((kb, br));
+                                }
+                                (kt, kb, s)
+                            } else {
+                                let (kp, s) = surv_cal.pick_len(surv_mode, &sd.max_probs, &sd.margins);
+                                (kp, 0, s)
+                            }
                         } else {
                             let mut kp = 0usize;
                             for &p in &sd.max_probs {
@@ -3144,16 +3237,20 @@ fn answer<'c>(
                                     break;
                                 }
                             }
-                            kp.max(1)
+                            (kp.max(1), 0, 1.0)
                         };
+                        let _ = k_b;
+                        end_surv = Some(s_end);
                         sd.tokens.truncate(k_pick);
                         sd.max_probs.truncate(k_pick);
                         sd.margins.truncate(k_pick);
-                        sd.cands.truncate(k_pick);
-                        sd.q.truncate(k_pick);
                         d_probs = Some(sd.max_probs);
                         d_margins = Some(sd.margins);
-                        d_dist = Some((sd.cands, sd.q));
+                        if is_sampled_dist {
+                            sd.cands.truncate(k_pick.max(2));
+                            sd.q.truncate(k_pick);
+                            d_dist = Some((sd.cands, sd.q));
+                        }
                     }
                     sd.tokens
                 } else if surv_mode != SurvivalMode::Off {
@@ -3176,7 +3273,7 @@ fn answer<'c>(
                 }
                 let t_mtp = 1 + d.len();
                 let mut rk = RoundKind::Neural { t: t_mtp };
-                if !d.is_empty() && chain_on {
+                if !d.is_empty() && d_branch.is_none() && chain_on {
                     let max_chain = (shadowzero_cuda::session::MAX_VERIFY - 1)
                         .min(rem)
                         .saturating_sub(d.len());
@@ -3200,7 +3297,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk, d_probs, d_margins, d_dist)
+                (d, rk, d_probs, d_margins, d_dist, d_branch)
             } else if has_mtp {
                 let mut d = sess.mtp_draft(next, k_neural, spec_min_p);
                 let t_mtp = 1 + d.len();
@@ -3230,7 +3327,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk, None, None, None)
+                (d, rk, None, None, None, None)
             } else if let Some(sd) = suffix_drafter.as_ref() {
                 let (d, m_len) = sd.propose_with_min(k_lookup_max, 3);
                 let mut d = d;
@@ -3238,11 +3335,11 @@ fn answer<'c>(
                     d = lookup(&hist, k_neural);
                 }
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: m_len.max(2) }, None, None, None)
+                (d, RoundKind::Lookup { t, match_len: m_len.max(2) }, None, None, None, None)
             } else {
                 let d = lookup(&hist, k_neural);
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: 3 }, None, None, None)
+                (d, RoundKind::Lookup { t, match_len: 3 }, None, None, None, None)
             };
             let draft_s = t_d.elapsed().as_secs_f64();
             spec_t[0] += draft_s;
@@ -3270,6 +3367,271 @@ fn answer<'c>(
             match snap.as_mut() {
                 Some(s) => sess.snapshot_again(s)?,
                 None => snap = Some(sess.snapshot(false)?),
+            }
+            if let Some((k_branch, br)) = tree_branch {
+                let k_t = draft.len();
+                let b0 = 1 + k_t;
+                let tree = VerifyTree::root_fork(k_t, k_branch);
+                let mut batch: Vec<u32> = Vec::with_capacity(1 + k_t + k_branch);
+                batch.push(next);
+                batch.extend_from_slice(&draft);
+                batch.push(br.alt0);
+                if k_branch == 2 {
+                    batch.push(br.alt1);
+                }
+                let base_pos = sess.tokens().len();
+                let t_v = Instant::now();
+                let top = if top_mode { sess.step_batch_verify_tree_top_k(&batch, tree, top_need_k) } else { None };
+                let (mut outs, mut outs_top) = match top {
+                    Some(t) => (Vec::new(), t),
+                    None => (sess.step_batch_verify_tree(&batch, tree), Vec::new()),
+                };
+                let verify_s = t_v.elapsed().as_secs_f64();
+                spec_t[1] += verify_s;
+                tree_rounds += 1;
+
+                let mut kept_rows = vec![0usize];
+                let mut kept_toks = vec![next];
+                let mut acc_trunk = 0usize;
+                let mut cancelled = false;
+
+                fn row_target(
+                    outs_top: &[Vec<(f32, u32)>],
+                    outs: &[Vec<f32>],
+                    generated: &[u32],
+                    row: usize,
+                    sm_opt: Option<&mut crate::sampler::Sampler>,
+                    pos: usize,
+                ) -> u32 {
+                    match (outs_top.get(row), sm_opt) {
+                        (Some(top), Some(sm)) => sm.sample_top(top, pos),
+                        (Some(top), None) => top[0].1,
+                        (None, Some(sm)) => sm.sample(&outs[row], pos, generated),
+                        (None, None) => argmax(&outs[row]),
+                    }
+                }
+                let slot0_outcome = if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
+                    match outs_top.first() {
+                        Some(top) => sm.verify_draft_pair_top(top, draft[0], br.alt0, &dc[0], &dq[0], n),
+                        None => sm.verify_draft_pair_full(&outs[0], &gen, draft[0], br.alt0, &dc[0], &dq[0], n),
+                    }
+                } else {
+                    let want = row_target(&outs_top, &outs, &gen, 0, sampler.as_mut(), n);
+                    if want == draft[0] {
+                        DraftPairOutcome::AcceptTrunk
+                    } else if want == br.alt0 {
+                        DraftPairOutcome::AcceptBranch
+                    } else {
+                        DraftPairOutcome::Reject(want)
+                    }
+                };
+
+                match slot0_outcome {
+                    DraftPairOutcome::AcceptTrunk => {
+                        let stop0 = tok.is_eog(draft[0]) || stops.contains(&draft[0]);
+                        spec_pos[0].0 += 1;
+                        if stop0 {
+                            forced_next = Some(draft[0]);
+                        } else {
+                            n += 1;
+                            if sampler.is_some() {
+                                gen.push(draft[0]);
+                            }
+                            acc_trunk = 1;
+                            spec_pos[0].1 += 1;
+                            kept_rows.push(1);
+                            kept_toks.push(draft[0]);
+                            hist.push(draft[0]);
+                            if let Some(sd) = suffix_drafter.as_mut() {
+                                sd.push(draft[0]);
+                            }
+                            if loop_guard {
+                                made.push(draft[0]);
+                            }
+                            if !em.push(tok, draft[0], think_end, &req.tx) {
+                                cancelled = true;
+                            } else {
+                                for i in 1..k_t {
+                                    let d = draft[i];
+                                    spec_pos[i.min(7)].0 += 1;
+                                    let stop_d = tok.is_eog(d) || stops.contains(&d);
+                                    let accepted = if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
+                                        if i < dc.len() && i < dq.len() {
+                                            let v = match outs_top.get(i) {
+                                                Some(top) => sm.verify_draft_top(top, d, &dc[i], &dq[i], n),
+                                                None => sm.verify_draft_full(&outs[i], &gen, d, &dc[i], &dq[i], n),
+                                            };
+                                            match v {
+                                                Ok(()) => {
+                                                    if stop_d {
+                                                        forced_next = Some(d);
+                                                        false
+                                                    } else {
+                                                        true
+                                                    }
+                                                }
+                                                Err(repl) => {
+                                                    forced_next = Some(repl);
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            row_target(&outs_top, &outs, &gen, i, Some(sm), n) == d && !stop_d
+                                        }
+                                    } else {
+                                        row_target(&outs_top, &outs, &gen, i, sampler.as_mut(), n) == d && !stop_d
+                                    };
+                                    if !accepted {
+                                        break;
+                                    }
+                                    n += 1;
+                                    if sampler.is_some() {
+                                        gen.push(d);
+                                    }
+                                    acc_trunk += 1;
+                                    spec_pos[i.min(7)].1 += 1;
+                                    kept_rows.push(1 + i);
+                                    kept_toks.push(d);
+                                    hist.push(d);
+                                    if let Some(sd) = suffix_drafter.as_mut() {
+                                        sd.push(d);
+                                    }
+                                    if loop_guard {
+                                        made.push(d);
+                                    }
+                                    if !em.push(tok, d, think_end, &req.tx) {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DraftPairOutcome::AcceptBranch => {
+                        spec_pos[0].0 += 1;
+                        tree_branch_hits += 1;
+                        let stop_b0 = tok.is_eog(br.alt0) || stops.contains(&br.alt0);
+                        if stop_b0 {
+                            if sampler.is_some() {
+                                forced_next = Some(br.alt0);
+                            }
+                        } else {
+                            n += 1;
+                            if sampler.is_some() {
+                                gen.push(br.alt0);
+                            }
+                            kept_rows.push(b0);
+                            kept_toks.push(br.alt0);
+                            tree_branch_toks += 1;
+                            hist.push(br.alt0);
+                            if let Some(sd) = suffix_drafter.as_mut() {
+                                sd.push(br.alt0);
+                            }
+                            if loop_guard {
+                                made.push(br.alt0);
+                            }
+                            if !em.push(tok, br.alt0, think_end, &req.tx) {
+                                cancelled = true;
+                            } else if k_branch == 2 {
+                                let stop_b1 = tok.is_eog(br.alt1) || stops.contains(&br.alt1);
+                                let acc_b1 = if let (Some(sm), Some((ref dc, _))) = (sampler.as_mut(), neural_dist.as_ref()) {
+                                    if dc.len() >= 2 {
+                                        let v = match outs_top.get(b0) {
+                                            Some(top) => sm.verify_draft_top(top, br.alt1, &dc[1], &br.alt1_q, n),
+                                            None => sm.verify_draft_full(&outs[b0], &gen, br.alt1, &dc[1], &br.alt1_q, n),
+                                        };
+                                        match v {
+                                            Ok(()) => {
+                                                if stop_b1 {
+                                                    forced_next = Some(br.alt1);
+                                                    false
+                                                } else {
+                                                    true
+                                                }
+                                            }
+                                            Err(repl) => {
+                                                forced_next = Some(repl);
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        row_target(&outs_top, &outs, &gen, b0, Some(sm), n) == br.alt1 && !stop_b1
+                                    }
+                                } else {
+                                    row_target(&outs_top, &outs, &gen, b0, sampler.as_mut(), n) == br.alt1 && !stop_b1
+                                };
+                                if acc_b1 {
+                                    n += 1;
+                                    if sampler.is_some() {
+                                        gen.push(br.alt1);
+                                    }
+                                    kept_rows.push(b0 + 1);
+                                    kept_toks.push(br.alt1);
+                                    tree_branch_toks += 1;
+                                    hist.push(br.alt1);
+                                    if let Some(sd) = suffix_drafter.as_mut() {
+                                        sd.push(br.alt1);
+                                    }
+                                    if loop_guard {
+                                        made.push(br.alt1);
+                                    }
+                                    if !em.push(tok, br.alt1, think_end, &req.tx) {
+                                        cancelled = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DraftPairOutcome::Reject(rep) => {
+                        spec_pos[0].0 += 1;
+                        if sampler.is_some() {
+                            forced_next = Some(rep);
+                        }
+                    }
+                }
+
+                let keep_len = kept_toks.len();
+                let total_accepted = keep_len - 1;
+                let last_row = *kept_rows.last().unwrap();
+                sess.note_verify(keep_len, batch.len());
+                spec_n.0 += 1;
+                spec_n.1 += draft.len() + k_branch;
+                spec_n.2 += total_accepted;
+                let t_r = Instant::now();
+                sess.rollback_tree(snap.as_ref().unwrap(), &kept_rows, &kept_toks)?;
+                let rollback_s = t_r.elapsed().as_secs_f64();
+                spec_t[2] += rollback_s;
+
+                let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
+                if let Some(ref np) = neural_probs {
+                    let nm = neural_margins.as_deref().unwrap_or(&[]);
+                    surv_cal.observe_tree(np, nm, acc_trunk, keep_len, batch.len(), round_ms);
+                }
+                if policy_on {
+                    draft_policy.observe(false, batch.len(), total_accepted, 0, round_ms);
+                }
+                if let Some(dir) = df_dump_topk_dir() {
+                    if !outs_top.is_empty() {
+                        for (j, &r) in kept_rows.iter().enumerate() {
+                            append_df_topk_pairs(dir, (base_pos + j + 1) as u32, &outs_top[r]);
+                        }
+                    } else {
+                        for (j, &r) in kept_rows.iter().enumerate() {
+                            append_df_topk_full(dir, (base_pos + j + 1) as u32, &outs[r]);
+                        }
+                    }
+                }
+                if outs_top.is_empty() {
+                    *last_logits = outs.swap_remove(last_row);
+                } else {
+                    last_top = Some(outs_top.swap_remove(last_row));
+                    last_logits.clear();
+                }
+                if cancelled {
+                    finish = "cancelled";
+                    break;
+                }
+                continue;
             }
             let batch: Vec<u32> = std::iter::once(next).chain(draft.iter().copied()).collect();
             let base_pos = sess.tokens().len();
@@ -3451,9 +3813,14 @@ fn answer<'c>(
         } else {
             String::new()
         };
+        let tree_extra = if tree_mode || tree_rounds > 0 {
+            format!(" tree=(rounds={tree_rounds} hits={tree_branch_hits} toks={tree_branch_toks} margin={tree_margin:.4})")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "shadowzero serve: survival: mode={:?} cap={} req_k_hist={:?} total_k_hist={:?} cost_ms=[{}]{}",
-            surv_mode, surv_cap, req_hist, surv_cal.k_hist, costs.join(" "), log_extra
+            "shadowzero serve: survival: mode={:?} cap={} req_k_hist={:?} total_k_hist={:?} cost_ms=[{}]{}{}",
+            surv_mode, surv_cap, req_hist, surv_cal.k_hist, costs.join(" "), log_extra, tree_extra
         );
         surv_cal.save_global(surv_sampled);
     }
@@ -3467,6 +3834,14 @@ fn answer<'c>(
         spec_n,
         spec_pos,
     })
+}
+
+fn df_tree_on() -> bool {
+    std::env::var("SHADOWZERO_DF_TREE").is_ok_and(|v| v == "1")
+}
+
+fn df_tree_margin() -> f64 {
+    std::env::var("SHADOWZERO_DF_TREE_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.005)
 }
 
 #[cfg(test)]
@@ -4193,5 +4568,38 @@ OUTPUT{k} {}
             fit.iter().any(|m| is_collapsed_summary(m) && m.content.contains("MAX_NOTE_CHARS=400")),
             "collapsed summary must stay intact across fit_context"
         );
+    }
+
+    #[test]
+    fn survival_calibrator_pick_tree_triggers_on_uncertain_fork_and_stays_linear_when_confident() {
+        let mut cal = SurvivalCalibrator::new();
+        cal.cost[1..=6].copy_from_slice(&[19.0, 26.0, 29.0, 33.0, 37.0, 41.0]);
+        cal.cost_n[1..=6].fill(10.0);
+
+        // Uncertain slot 0 with a strong alternative branch -> should trigger root-fork tree
+        let unc_probs = [0.55f32, 0.85, 0.80, 0.70, 0.60];
+        let unc_margins = [0.2f32, 2.0, 1.5, 1.0, 0.5];
+        let good_branch = DraftBranch {
+            alt0: 42,
+            p_alt0: 0.42,
+            alt1: 43,
+            p_alt1: 0.85,
+            alt1_q: [0.0; shadowzero_cuda::dflash::TOP_K],
+        };
+        let (k_t, k_b, _) = cal.pick_tree(SurvivalMode::Cost, &unc_probs, &unc_margins, &good_branch, 5, 0.005);
+        assert!(k_b >= 1 && 1 + k_t + k_b <= 6, "expected branch tree on uncertain root, got k_t={k_t} k_b={k_b}");
+
+        // Confident linear chain -> should stay strictly linear (k_b == 0)
+        let conf_probs = [0.99f32, 0.98, 0.97, 0.95, 0.92];
+        let conf_margins = [6.0f32; 5];
+        let weak_branch = DraftBranch {
+            alt0: 42,
+            p_alt0: 0.01,
+            alt1: 43,
+            p_alt1: 0.50,
+            alt1_q: [0.0; shadowzero_cuda::dflash::TOP_K],
+        };
+        let (_, k_b_conf, _) = cal.pick_tree(SurvivalMode::Cost, &conf_probs, &conf_margins, &weak_branch, 5, 0.005);
+        assert_eq!(k_b_conf, 0, "confident linear path must not pay branch cost");
     }
 }

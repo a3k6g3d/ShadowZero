@@ -5,7 +5,7 @@
 //! `begin_exclusive` / `end_exclusive` hold both across several calls (the prompt phase of `answer`, which lends the expert cache).  The stages' slot is switched at the start of each
 //! call (`activate_slot`), so a call always runs on its own conversation.
 
-use shadowzero_cuda::session::{GpuSession, PairParts, Snapshot, MAX_VERIFY};
+use shadowzero_cuda::session::{GpuSession, PairParts, Snapshot, VerifyTree, MAX_VERIFY};
 use std::sync::{Mutex, MutexGuard};
 
 fn lock(m: &Mutex<()>) -> MutexGuard<'_, ()> {
@@ -23,6 +23,7 @@ pub struct SlotPair<'c, 'm> {
     capacity: usize,
     batch_max: usize,
     top_ok: bool,
+    tree_ok: bool,
     has_mtp: bool,
     has_cert_head_proxy: bool,
     drafter_min_p: Option<f32>,
@@ -39,13 +40,20 @@ impl<'c, 'm> SlotPair<'c, 'm> {
         let drafter_min_p = sess.drafter().map(|d| d.min_p);
         // SAFETY: nothing else is running yet.
         let top_ok = unsafe { parts.b() }.top_available(2);
-        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_max, top_ok, has_mtp, has_cert_head_proxy, drafter_min_p })
+        // SAFETY: nothing else is running yet.
+        let tree_ok = unsafe { parts.a() }.tree_verify_available(2) && unsafe { parts.b() }.tree_verify_available(2);
+        Ok(SlotPair { parts, a_lock: Mutex::new(()), b_lock: Mutex::new(()), slots, capacity, batch_max, top_ok, tree_ok, has_mtp, has_cert_head_proxy, drafter_min_p })
     }
 
     pub fn handle(&self, slot: usize) -> SlotHandle<'_, 'c, 'm> {
         assert!(slot < self.slots);
         SlotHandle { pair: self, slot, held: None, b_lease: None, pending_a_rb: None, times: [0.0; 4], lease_since: None, gave_up: 0, rounds: 0 }
     }
+}
+
+enum PendingRb {
+    Linear(Vec<u32>),
+    Tree(Vec<usize>, Vec<u32>),
 }
 
 pub struct SlotHandle<'a, 'c, 'm> {
@@ -58,7 +66,7 @@ pub struct SlotHandle<'a, 'c, 'm> {
     b_lease: Option<MutexGuard<'a, ()>>,
     /// A rollback of this conversation whose second-stage half is done and whose first-stage half waits for the next `snapshot_again` (or `flush_round`): the first stage's work
     /// for the next round runs after the second stage's lease is given up, so that another request's second-stage pass is not held back by it (the probe's section order).
-    pending_a_rb: Option<Vec<u32>>,
+    pending_a_rb: Option<PendingRb>,
     /// `SHADOWZERO_SLOT_TIMES=1`: seconds waiting for the first / second stage's lock, holding the second stage's lease, inside the first stage's parts; leases given up for a busy first stage
     times: [f64; 4],
     lease_since: Option<std::time::Instant>,
@@ -176,6 +184,13 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
         self.lease_b().stage_b_verify_k(src, tokens, top, need_k)
     }
 
+    fn verify_tree(&mut self, tokens: &[u32], tree: VerifyTree, top: bool, need_k: usize) -> VerifyBatchOut {
+        self.drop_lease();
+        self.rounds += 1;
+        let src = self.with_a(|a| a.stage_a_verify_tree(tokens, tree));
+        self.lease_b().stage_b_verify_tree_k(src, tokens, tree, top, need_k)
+    }
+
     fn snapshot_again(&mut self, snap: &mut Snapshot<'c>) -> Result<(), String> {
         if self.held.is_some() {
             return self.excl(|a| a.snapshot_again(snap));
@@ -186,10 +201,14 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
         self.drop_lease();
         let pending = self.pending_a_rb.take();
         self.with_a(|a| {
-            if let Some(kept) = pending {
-                if !a.rollback_replay_local(snap, &kept)? {
+            match pending {
+                Some(PendingRb::Linear(kept)) if !a.rollback_replay_local(snap, &kept)? => {
                     return Err("rollback: the first stage did not record the pass the second stage replayed".to_string());
                 }
+                Some(PendingRb::Tree(rows, kept)) if !a.rollback_replay_tree_local(snap, &rows, &kept)? => {
+                    return Err("rollback_tree: the first stage did not record the pass the second stage replayed".to_string());
+                }
+                _ => {}
             }
             a.snapshot_again_local(snap)
         })
@@ -197,11 +216,20 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
 
     /// Applies a deferred rollback now (the end of a request's rounds, or a step that is not a round): `snap` is the round's snapshot.
     fn flush_round(&mut self, snap: Option<&Snapshot<'c>>) -> Result<(), String> {
-        let Some(kept) = self.pending_a_rb.take() else { return Ok(()) };
+        let Some(pending) = self.pending_a_rb.take() else { return Ok(()) };
         let snap = snap.ok_or("a rollback is pending but the round has no snapshot")?;
         self.b_lease = None;
-        if !self.with_a(|a| a.rollback_replay_local(snap, &kept))? {
-            return Err("rollback: the first stage did not record the pass the second stage replayed".into());
+        match pending {
+            PendingRb::Linear(kept) => {
+                if !self.with_a(|a| a.rollback_replay_local(snap, &kept))? {
+                    return Err("rollback: the first stage did not record the pass the second stage replayed".into());
+                }
+            }
+            PendingRb::Tree(rows, kept) => {
+                if !self.with_a(|a| a.rollback_replay_tree_local(snap, &rows, &kept))? {
+                    return Err("rollback_tree: the first stage did not record the pass the second stage replayed".into());
+                }
+            }
         }
         Ok(())
     }
@@ -213,11 +241,23 @@ impl<'a, 'c, 'm> SlotHandle<'a, 'c, 'm> {
         let ps = snap.peer().ok_or("the snapshot of a pair has no second stage")?;
         if self.lease_b().rollback_replay_local(ps, kept)? {
             // the first stage replays the same tokens with the next snapshot, after the second stage's lease is given up
-            self.pending_a_rb = Some(kept.to_vec());
+            self.pending_a_rb = Some(PendingRb::Linear(kept.to_vec()));
             return Ok(());
         }
         // the pass did not record them: the whole pair goes back and reads the kept tokens again (the second stage has restored already: once more is harmless)
         self.excl(|a| a.rollback(snap, kept))
+    }
+
+    fn rollback_tree(&mut self, snap: &Snapshot<'c>, kept_rows: &[usize], kept_toks: &[u32]) -> Result<(), String> {
+        if self.held.is_some() {
+            return self.excl(|a| a.rollback_tree(snap, kept_rows, kept_toks));
+        }
+        let ps = snap.peer().ok_or("the snapshot of a pair has no second stage")?;
+        if self.lease_b().rollback_replay_tree_local(ps, kept_rows, kept_toks)? {
+            self.pending_a_rb = Some(PendingRb::Tree(kept_rows.to_vec(), kept_toks.to_vec()));
+            return Ok(());
+        }
+        self.excl(|a| a.rollback_tree(snap, kept_rows, kept_toks))
     }
 }
 
@@ -302,6 +342,28 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
             }
         }
     }
+    pub fn tree_verify_available(&self, m: usize) -> bool {
+        both!(self, s => s.tree_verify_available(m), h => h.pair.tree_ok && (2..=MAX_VERIFY.min(h.pair.batch_max)).contains(&m))
+    }
+    pub fn step_batch_verify_tree(&mut self, tokens: &[u32], tree: VerifyTree) -> Vec<Vec<f32>> {
+        match self {
+            SessApi::Direct(s) => s.step_batch_verify_tree(tokens, tree),
+            SessApi::Slot(h) if h.held.is_some() || tokens.len() > MAX_VERIFY || tokens.len() > h.pair.batch_max => h.excl(|a| a.step_batch_verify_tree(tokens, tree)),
+            SessApi::Slot(h) => h.verify_tree(tokens, tree, false, 64).0,
+        }
+    }
+    pub fn step_batch_verify_tree_top_k(&mut self, tokens: &[u32], tree: VerifyTree, need_k: usize) -> Option<Vec<Vec<(f32, u32)>>> {
+        match self {
+            SessApi::Direct(s) => s.step_batch_verify_tree_top_k(tokens, tree, need_k),
+            SessApi::Slot(h) if h.held.is_some() => h.excl(|a| a.step_batch_verify_tree_top_k(tokens, tree, need_k)),
+            SessApi::Slot(h) => {
+                if !h.pair.top_ok || !h.pair.tree_ok || !(2..=MAX_VERIFY.min(h.pair.batch_max)).contains(&tokens.len()) {
+                    return None;
+                }
+                Some(h.verify_tree(tokens, tree, true, need_k).1)
+            }
+        }
+    }
     pub fn snapshot(&mut self, with_kv: bool) -> Result<Snapshot<'c>, String> {
         both!(self, s => s.snapshot(with_kv), h => h.excl(|a| a.snapshot(with_kv)))
     }
@@ -316,6 +378,9 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     }
     pub fn rollback(&mut self, snap: &Snapshot<'c>, kept: &[u32]) -> Result<(), String> {
         both!(self, s => s.rollback(snap, kept), h => h.rollback(snap, kept))
+    }
+    pub fn rollback_tree(&mut self, snap: &Snapshot<'c>, kept_rows: &[usize], kept_toks: &[u32]) -> Result<(), String> {
+        both!(self, s => s.rollback_tree(snap, kept_rows, kept_toks), h => h.rollback_tree(snap, kept_rows, kept_toks))
     }
     pub fn restore_cache(&mut self) {
         both!(self, s => s.restore_cache(), h => h.excl(|a| a.restore_cache()))
@@ -349,6 +414,9 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     }
     pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
         both!(self, s => s.dflash_draft_scored(next, k), h => h.lease_b().dflash_draft_scored(next, k))
+    }
+    pub fn dflash_draft_scored_branch(&mut self, next: u32, k: usize) -> shadowzero_cuda::dflash::SampledDraft {
+        both!(self, s => s.dflash_draft_scored_branch(next, k), h => h.lease_b().dflash_draft_scored_branch(next, k))
     }
     pub fn dflash_draft_sampled(&mut self, next: u32, k: usize, opts: shadowzero_cuda::dflash::DraftSampleOpts) -> shadowzero_cuda::dflash::SampledDraft {
         both!(self, s => s.dflash_draft_sampled(next, k, opts), h => h.lease_b().dflash_draft_sampled(next, k, opts))

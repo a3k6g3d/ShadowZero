@@ -364,6 +364,169 @@ impl Sampler {
     ) -> Result<(), u32> {
         Self::verify_draft_slice(&mut self.res_buf, self.seed, target_p, draft_tok, draft_cands, draft_q, pos)
     }
+}
+
+/// Outcome of lossless 2-branch SpecInfer rejection verification at a root fork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftPairOutcome {
+    AcceptTrunk,
+    AcceptBranch,
+    Reject(u32),
+}
+
+impl Sampler {
+    #[allow(clippy::too_many_arguments)]
+    fn verify_draft_pair_slice(
+        res_buf: &mut Vec<(u32, f64)>,
+        seed: u64,
+        target_p: &[(u32, f64)],
+        trunk_tok: u32,
+        branch_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> DraftPairOutcome {
+        let p_t = target_p.iter().find(|&&(id, _)| id == trunk_tok).map_or(0.0, |&(_, p)| p);
+        let q_t: f64 = draft_cands
+            .iter()
+            .zip(draft_q.iter())
+            .filter(|&(&c, _)| c == trunk_tok)
+            .map(|(_, &q)| q as f64)
+            .sum();
+        let u_acc = uniform_tagged(seed, pos, 0x000A_11CE_0001);
+        if q_t > 0.0 && u_acc * q_t < p_t {
+            return DraftPairOutcome::AcceptTrunk;
+        }
+        res_buf.clear();
+        let mut res_mass = 0.0;
+        let mut r_b = 0.0;
+        for &(id, p) in target_p {
+            let q_tok: f64 = draft_cands
+                .iter()
+                .zip(draft_q.iter())
+                .filter(|&(&c, _)| c == id)
+                .map(|(_, &q)| q as f64)
+                .sum();
+            let r = (p - q_tok).max(0.0);
+            if r > 0.0 {
+                if id == branch_tok {
+                    r_b = r;
+                }
+                res_buf.push((id, r));
+                res_mass += r;
+            }
+        }
+        if res_mass > 1e-15 {
+            if branch_tok != trunk_tok && r_b > 0.0 {
+                let u_b = uniform_tagged(seed, pos, 0x000A_11CE_0002);
+                if u_b * res_mass < r_b {
+                    return DraftPairOutcome::AcceptBranch;
+                }
+            }
+            let rem_mass = if branch_tok != trunk_tok { res_mass - r_b } else { res_mass };
+            if rem_mass > 1e-15 {
+                let mut u = uniform_tagged(seed, pos, 0x0B0B_0002) * rem_mass;
+                let mut last_id = None;
+                for &(id, r) in res_buf.iter() {
+                    if branch_tok != trunk_tok && id == branch_tok {
+                        continue;
+                    }
+                    last_id = Some(id);
+                    if u < r {
+                        return DraftPairOutcome::Reject(id);
+                    }
+                    u -= r;
+                }
+                if let Some(id) = last_id {
+                    return DraftPairOutcome::Reject(id);
+                }
+            }
+            if branch_tok != trunk_tok && r_b > 0.0 {
+                return DraftPairOutcome::AcceptBranch;
+            }
+        }
+        let mut u = uniform_tagged(seed, pos, 0x0B0B_0002);
+        for &(id, p) in target_p {
+            if u < p {
+                return DraftPairOutcome::Reject(id);
+            }
+            u -= p;
+        }
+        DraftPairOutcome::Reject(target_p.last().unwrap().0)
+    }
+
+    /// Lossless 2-branch SpecInfer verification directly from top-K logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_draft_pair_top(
+        &mut self,
+        top: &[(f32, u32)],
+        trunk_tok: u32,
+        branch_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> DraftPairOutcome {
+        if let Some(max) = self.collect_cand_top(top) {
+            self.fill_target_buf(max);
+        } else {
+            self.target_buf.clear();
+            self.target_buf.push((top[0].1, 1.0));
+        }
+        Self::verify_draft_pair_slice(
+            &mut self.res_buf,
+            self.seed,
+            &self.target_buf,
+            trunk_tok,
+            branch_tok,
+            draft_cands,
+            draft_q,
+            pos,
+        )
+    }
+
+    /// Lossless 2-branch SpecInfer verification directly from full vocabulary logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_draft_pair_full(
+        &mut self,
+        logits: &[f32],
+        generated: &[u32],
+        trunk_tok: u32,
+        branch_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> DraftPairOutcome {
+        if let Some(max) = self.collect_cand(logits, generated) {
+            self.fill_target_buf(max);
+        } else {
+            self.target_buf.clear();
+            self.target_buf.push((argmax(logits), 1.0));
+        }
+        Self::verify_draft_pair_slice(
+            &mut self.res_buf,
+            self.seed,
+            &self.target_buf,
+            trunk_tok,
+            branch_tok,
+            draft_cands,
+            draft_q,
+            pos,
+        )
+    }
+
+    /// Lossless 2-branch SpecInfer verification from pre-normalized target probabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_draft_pair(
+        &mut self,
+        target_p: &[(u32, f64)],
+        trunk_tok: u32,
+        branch_tok: u32,
+        draft_cands: &[u32; 16],
+        draft_q: &[f32; 16],
+        pos: usize,
+    ) -> DraftPairOutcome {
+        Self::verify_draft_pair_slice(&mut self.res_buf, self.seed, target_p, trunk_tok, branch_tok, draft_cands, draft_q, pos)
+    }
 
     /// The draw from `self.cand_buf` (largest first): the softmax at the temperature, min-p, top-p, then the uniform number of (seed, position).
     fn draw_buf(&mut self, max: f32, pos: usize) -> u32 {
@@ -560,5 +723,52 @@ mod tests {
         // Edge check: when penalised and non-finite, collect_cand handles cleanly
         let bad = vec![f32::NEG_INFINITY; 16];
         assert_eq!(sm.target_probs(&bad, &[]), vec![(0, 1.0)]);
+    }
+
+    #[test]
+    fn verify_draft_pair_preserves_exact_target_distribution() {
+        let mut sm = sampler(Sampling { temperature: Some(1.0), top_k: Some(64), top_p: Some(1.0), seed: Some(67890), ..Default::default() });
+        let target_p = vec![(10u32, 0.45f64), (20, 0.35), (30, 0.12), (40, 0.08)];
+        let mut draft_cands = [0u32; 16];
+        let mut draft_q = [0.0f32; 16];
+        draft_cands[0] = 20; draft_q[0] = 0.60;
+        draft_cands[1] = 10; draft_q[1] = 0.25;
+        draft_cands[2] = 30; draft_q[2] = 0.10;
+        draft_cands[3] = 40; draft_q[3] = 0.05;
+
+        let n = 100_000usize;
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut trunk_hits = 0usize;
+        let mut branch_hits = 0usize;
+        for pos in 0..n {
+            let u = uniform_tagged(4242, pos, 0xD4AF7);
+            let mut acc = 0.0f64;
+            let mut d = draft_cands[3];
+            for idx in 0..4 {
+                acc += draft_q[idx] as f64;
+                if u < acc {
+                    d = draft_cands[idx];
+                    break;
+                }
+            }
+            let b = if d == 10 { 20 } else { 10 };
+            let tok = match sm.verify_draft_pair(&target_p, d, b, &draft_cands, &draft_q, pos) {
+                DraftPairOutcome::AcceptTrunk => {
+                    trunk_hits += 1;
+                    d
+                }
+                DraftPairOutcome::AcceptBranch => {
+                    branch_hits += 1;
+                    b
+                }
+                DraftPairOutcome::Reject(rep) => rep,
+            };
+            *counts.entry(tok).or_insert(0) += 1;
+        }
+        assert!(trunk_hits > 0 && branch_hits > 0, "expected both trunk and branch accepts");
+        for &(id, p) in &target_p {
+            let emp = *counts.get(&id).unwrap_or(&0) as f64 / n as f64;
+            assert!((emp - p).abs() < 0.005, "token {id}: expected marginal {p}, got {emp}");
+        }
     }
 }
