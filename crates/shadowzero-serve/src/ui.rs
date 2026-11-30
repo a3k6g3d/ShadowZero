@@ -882,14 +882,16 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .bubble > .copy-btn.bubble-copy { opacity: 0; }
     /* under your messages: Copy and Resend (on hover, or on the newest one always) */
     .msg-row.user { padding-bottom: 1.45rem; }
-    .msg-row.user .bubble > .msg-actions { position: absolute; right: 0.15rem; bottom: -1.6rem; display: flex; gap: 0.2rem; opacity: 0; transition: opacity 0.12s ease; }
+    /* as wide as the words need, past a short bubble's left edge: squeezed to the bubble they broke letter by letter (STATUS 251) */
+    .msg-row.user .bubble > .msg-actions { position: absolute; right: 0.15rem; bottom: -1.6rem; display: flex; width: max-content; white-space: nowrap; gap: 0.2rem; opacity: 0; transition: opacity 0.12s ease; }
     .msg-row.user:hover .bubble > .msg-actions, .msg-row.user .bubble > .msg-actions:focus-within, .msg-row.user.newest .bubble > .msg-actions { opacity: 1; }
     .msg-act { background: none; border: 1px solid transparent; border-radius: 0.4rem; color: var(--text-dim); font: inherit; font-size: 0.74rem; line-height: 1.2; padding: 0.12rem 0.45rem; cursor: pointer; }
     .msg-act:hover, .msg-act:focus-visible { color: var(--text); border-color: var(--border); background: var(--surface-hover); outline: none; }
     .msg-act.confirm { color: var(--warning); border-color: var(--warning); }
     .msg-act[disabled] { opacity: 0.4; cursor: default; }
     /* after a run that was stopped: carry on from where it is */
-    .run-actions { display: flex; align-items: center; gap: 0.6rem; margin: 0.1rem 0 0.9rem 36px; font-size: 0.82rem; color: var(--text-muted); }
+    /* in the messages' centred column, under the replies' text (it sat at the window's left edge, STATUS 251) */
+    .run-actions { display: flex; align-items: center; gap: 0.6rem; width: 100%; max-width: 820px; box-sizing: border-box; margin: 0.1rem auto 0.9rem; padding-left: 36px; font-size: 0.82rem; color: var(--text-muted); }
     .run-actions button { background: var(--accent-light); border: 1px solid var(--accent); border-radius: 0.5rem; color: var(--text); font: inherit; font-size: 0.82rem; padding: 0.3rem 0.85rem; cursor: pointer; }
     .run-actions button:hover { background: var(--accent); }
     .msg-row:hover .bubble > .copy-btn.bubble-copy { opacity: 0.8; }
