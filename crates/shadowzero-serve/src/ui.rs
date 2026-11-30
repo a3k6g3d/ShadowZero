@@ -889,6 +889,20 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .msg-act:hover, .msg-act:focus-visible { color: var(--text); border-color: var(--border); background: var(--surface-hover); outline: none; }
     .msg-act.confirm { color: var(--warning); border-color: var(--warning); }
     .msg-act[disabled] { opacity: 0.4; cursor: default; }
+    /* a failed step says why under its own line, and a finished turn's steps fold into one line that keeps the failures (STATUS 253) */
+    .tool-error { margin: 0.2rem 0 0.15rem; padding: 0.3rem 0.55rem; border-radius: 0.4rem; background: rgba(239, 68, 68, 0.12); color: var(--danger); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.78rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+    .tool-call-block.open > .tool-error { display: none; }
+    .turn-summary { display: inline-flex; align-items: center; gap: 0.45rem; background: none; border: 1px solid var(--border); border-radius: 0.5rem; color: var(--text-muted); font: inherit; font-size: 0.82rem; padding: 0.22rem 0.65rem; margin: 0 0 0.35rem; cursor: pointer; }
+    .turn-summary:hover { color: var(--text); }
+    .turn-summary .turn-chev { font-size: 0.7rem; }
+    .turn-summary[aria-expanded=true] .turn-chev { transform: rotate(90deg); }
+    .turn-summary .turn-failed { color: var(--danger); }
+    .msg-row.turn-folded .think-block { display: none !important; }   /* a live reply shows its thinking by a style of its own */
+    .msg-row.turn-folded .tool-group > .tool-group-head,
+    .msg-row.turn-folded .tool-call-block:not([data-state=error]):not([data-state=denied]),
+    .msg-row.turn-folded .tool-group:not(:has(.tool-call-block[data-state=error], .tool-call-block[data-state=denied])) { display: none; }
+    .msg-row.turn-folded .tool-group > .tool-group-body { display: block; }
+    .msg-row.turn-folded.turn-empty { display: none; }
     /* while a run goes: what it is doing now, the step and the time (STATUS 252); the Stop button is the input box's */
     #activity-bar { display: flex; align-items: center; gap: 0.55rem; max-width: 820px; width: 100%; margin: 0 auto 0.45rem; padding: 0.35rem 0.75rem; box-sizing: border-box; border: 1px solid var(--border); border-radius: 0.6rem; background: var(--surface); font-size: 0.82rem; }
     #activity-bar[hidden] { display: none; }
@@ -1565,6 +1579,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <p class="set-help">ShadowZero writes a structured summary of the older part of the chat (goal, rules, decisions, what is done, facts, next steps) and from then on reads that, your first message word for word and the recent messages, instead of every older message cut to a line. The chat keeps every message; it can read any of them again. Off: older messages are only shortened, as before.</p>
           <label class="set-toggle"><input type="checkbox" id="set-self-ctx" onchange="setSelfCtxOn(this.checked)"> Let ShadowZero manage its own context (experimental)</label>
           <p class="set-help">Each tool result tells ShadowZero its message number and how full the prompt budget is; silent mid-window shortening is paused so usage reaches 75%, when it can call collapse(start, end, summary) on finished earlier steps (snapped to step bounds automatically). The chat keeps every message. While this is on, the 65% snapshot above is not used and a new page starts at 97% of the prompt budget instead of 90%.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-fold-turns" onchange="setFoldTurnsOn(this.checked)"> Fold a finished turn's steps into one line</label>
+          <p class="set-help">The line says how many steps ran, how many files changed and what failed; failed steps, replies and the closing card stay in view, and a click shows every step. Applies to chats opened or finished from now on.</p>
           <label class="set-toggle"><input type="checkbox" id="set-extract-on" onchange="setExtractOn(this.checked)"> Let ShadowZero read big files in parts (the extract tool)</label>
           <p class="set-help">For a question about a long log or a big file, each part is read by a separate request that sees only that part, and only what answers the question comes back into the chat. About 20 seconds per 30,000 characters.</p>
         </div>
@@ -3996,9 +4012,93 @@ void main() {
     }
     function toolCardHtml(tc, state, status, out) {
       const [verb, target, code] = toolStep(tc);
-      return `<div class="tool-call-block${state === 'running' ? ' running' : ''}" data-kind="${toolKind(tc.name)}" data-state="${state}">` +
+      const kind = toolKind(tc.name), a = tc.arguments || {};
+      const file = kind === 'edit' || kind === 'write' ? String(a.path || a.file || '') : '';
+      const why = state === 'error' || state === 'denied' ? errorLine(out) : '';
+      return `<div class="tool-call-block${state === 'running' ? ' running' : ''}" data-kind="${kind}" data-state="${state}"${file ? ` data-target="${escapeHtml(file)}"` : ''}>` +
         `<div class="tool-header" onclick="toggleToolOutput(this)"><span class="tool-step"><b>${escapeHtml(verb)}</b>${target ? (code ? '<code>' + escapeHtml(target) + '</code>' : escapeHtml(target)) : ''}</span><span class="tool-status">${escapeHtml(status)}</span></div>` +
+        (why ? `<div class="tool-error">${escapeHtml(why)}</div>` : '') +
         `<div class="tool-detail"><div class="tool-cmd">${toolDetailHtml(tc)}</div><div class="tool-output">${escapeHtml(out)}</div></div></div>`;
+    }
+    // ---- why a step failed, in one line (STATUS 253): ShadowZero's own "error: ..." message, else from a command's output the exception, the line
+    // that names the trouble, or the last line; without the output number, the context tag and the page's notes added to results
+    function errorLine(out) {
+      const lines = String(out || '').replace(/<\/?tool_response>/gi, '').split(/\r?\n/).map(l => l.trim())
+        .filter(l => l && !/^\(output #\d+\)$|^\(note:|^\[m\d+ /.test(l));
+      if (!lines.length) return '';
+      let line = '';
+      if (/^error\b/i.test(lines[0])) line = lines[0];
+      else if (lines.some(l => l.startsWith('Traceback (most recent call last)'))) line = [...lines].reverse().find(l => /^[\w.]*(Error|Exception|Exit|Interrupt)\b/.test(l)) || '';
+      if (!line) line = lines.find(l => /timed out after|^Cancelled:/.test(l)) || lines.find(l => /error|exception|fail|fatal|denied|cannot|can't|not found|not recognized/i.test(l)) || lines[lines.length - 1];
+      line = line.replace(/^error:\s*/i, '');
+      return line.length > 220 ? line.slice(0, 219) + '\u2026' : line;
+    }
+    function showToolError(card, out) {
+      const failed = card.dataset.state === 'error' || card.dataset.state === 'denied';
+      let el = card.querySelector(':scope > .tool-error');
+      if (!failed) { if (el) el.remove(); return; }
+      if (!el) { el = document.createElement('div'); el.className = 'tool-error'; card.insertBefore(el, card.querySelector(':scope > .tool-detail')); }
+      el.textContent = errorLine(out);
+    }
+    // ---- a finished turn (the replies between two of your messages) folded into one line: its steps, the files it changed, what failed and,
+    // for a run just ended, its time.  Folded, the replies' words, the closing card and the failed steps stay (STATUS 253)
+    let foldTurnsOn = localStorage.getItem('shadow_fold_turns') !== 'false';
+    function setFoldTurnsOn(on) { foldTurnsOn = !!on; localStorage.setItem('shadow_fold_turns', foldTurnsOn); }
+    const TURN_MIN_STEPS = 3;
+    function turnStats(cards) {
+      const files = new Set(cards.filter(c => c.dataset.target && c.dataset.state === 'done').map(c => c.dataset.target));
+      return { steps: cards.length, files: files.size, failed: cards.filter(c => c.dataset.state === 'error' || c.dataset.state === 'denied').length };
+    }
+    function turnSummaryHtml(s, seconds) {
+      const parts = [`${s.steps} steps`, s.files ? `${s.files} file${s.files === 1 ? '' : 's'} changed` : '', seconds ? clockText(seconds * 1000) : ''].filter(Boolean);
+      return `<span class="turn-chev" aria-hidden="true">\u25b8</span><span>${parts.join(' \u00b7 ')}</span>` + (s.failed ? `<span class="turn-failed">${s.failed} failed</span>` : '');
+    }
+    // it ends with an answer or a closing card, and nothing in it was stopped or is still going
+    function turnEnded(rows) {
+      const bubble = rows[rows.length - 1].querySelector(':scope > .bubble');
+      if (!bubble || rows.some(r => r.querySelector('.msg-error, .tool-call-block[data-state=stopped], .tool-call-block[data-state=running]'))) return false;
+      const parts = Array.from(bubble.children).filter(c => c.matches('.finish-card, .msg-content, .tool-group') && !(c.matches('.msg-content') && !c.textContent.trim()));
+      return parts.length > 0 && !parts[parts.length - 1].matches('.tool-group');
+    }
+    function foldTurn(rows, folded) {
+      rows.forEach((r, i) => {
+        const keeps = i === 0 || r.querySelector('.finish-card, .media-strip, .msg-error, .page-break, .tool-call-block[data-state=error], .tool-call-block[data-state=denied]')
+          || Array.from(r.querySelectorAll(':scope > .bubble > .msg-content')).some(c => c.textContent.trim());
+        r.classList.toggle('turn-folded', folded);
+        r.classList.toggle('turn-empty', folded && !keeps);
+      });
+      const btn = rows[0] && rows[0].querySelector('.turn-summary');
+      if (btn) btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+    }
+    function summarizeTurn(rows, seconds) {
+      if (!rows.length) return;
+      const old = rows.map(r => r.querySelector('.turn-summary')).find(Boolean);
+      const keep = old && old.dataset.touched ? old.getAttribute('aria-expanded') === 'false' : null;
+      const time = seconds || (old ? Number(old.dataset.seconds) || 0 : 0);
+      rows.forEach(r => { r.querySelectorAll('.turn-summary').forEach(b => b.remove()); r.classList.remove('turn-folded', 'turn-empty'); });
+      const stats = turnStats(rows.flatMap(r => Array.from(r.querySelectorAll('.tool-call-block'))));
+      const bubble = rows[0].querySelector(':scope > .bubble');
+      if (stats.steps < TURN_MIN_STEPS || !bubble) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'turn-summary';
+      btn.title = 'Show or hide the steps of this turn';
+      btn.dataset.seconds = String(time);
+      btn.innerHTML = turnSummaryHtml(stats, time);
+      btn.onclick = () => { btn.dataset.touched = '1'; foldTurn(rows, btn.getAttribute('aria-expanded') === 'true'); };
+      bubble.insertBefore(btn, bubble.firstElementChild);
+      foldTurn(rows, keep !== null ? keep : foldTurnsOn && turnEnded(rows));
+    }
+    // every turn drawn (a chat opened or read again), or with lastOnly the newest (a run just ended)
+    function foldTurns(seconds, lastOnly) {
+      const turns = [];
+      let rows = [];
+      for (const el of Array.from(messagesEl.children)) {
+        if (el.matches('.msg-row.user')) { if (rows.length) turns.push(rows); rows = []; }
+        else if (el.matches('.msg-row.assistant')) rows.push(el);
+      }
+      if (rows.length) turns.push(rows);
+      (lastOnly ? turns.slice(-1) : turns).forEach(t => summarizeTurn(t, lastOnly ? seconds : 0));
     }
     // "Ran 2 commands, read 3 files"
     function toolGroupText(kinds, failed, running) {
@@ -5405,6 +5505,7 @@ void main() {
               toolCard.dataset.state = toolCard.dataset.denied ? 'denied' : result.is_error ? 'error' : 'done';
               toolCard.querySelector('.tool-status').textContent = toolCard.dataset.denied ? 'Denied' : result.is_error ? 'Error' : 'Done';
               outputEl.textContent = result.output;
+              showToolError(toolCard, result.output);
               refreshToolGroupOf(toolCard);
               const mediaHtml = renderMediaCardsHtml(result.output, result.images, false);
               if (mediaHtml) {
@@ -5597,6 +5698,7 @@ void main() {
         showContinue(hitStuck ? 'Stopped: the same tool call again and again.' : 'Stopped.');
         scrollToBottom(false);
       }
+      if (!stale) { foldTurns(resume ? 0 : dt, true); scrollToBottom(false); }
       if (!stale) saveCurrent();
       remoteRun(runChat, false);
       sendBtn.textContent = 'Send';
@@ -5959,6 +6061,7 @@ void main() {
               history.push(...JSON.parse(JSON.stringify(outHist)));
               messagesEl.innerHTML = '';
               history.forEach((m, i) => renderSaved(m, i, history));
+              foldTurns();
               messagesEl.scrollTop = messagesEl.scrollHeight;
             }
           }
@@ -6450,6 +6553,7 @@ void main() {
       updateCtxPill(null);
       messagesEl.innerHTML = '';
       history.forEach((m, i) => renderSaved(m, i, history));
+      foldTurns();
       offerContinueIfStopped();
       messagesEl.scrollTop = messagesEl.scrollHeight;
       timingInfo.textContent = '';
@@ -6578,6 +6682,7 @@ void main() {
         messagesEl.innerHTML = '';
         history.forEach((m, i) => renderSaved(m, i, history));
       }
+      foldTurns();
       if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
     }
     // ---- the phone as a remote (remote.rs): the server passes the phone's messages to the newest
@@ -7058,6 +7163,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-page-break').checked = pageBreakOn;
       document.getElementById('set-extract-on').checked = extractOn;
       document.getElementById('set-self-ctx').checked = selfCtxOn;
+      document.getElementById('set-fold-turns').checked = foldTurnsOn;
       loadMemory();
       loadVault();
       pairRefresh();
