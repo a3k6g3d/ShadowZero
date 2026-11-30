@@ -1595,8 +1595,8 @@ const SURV_PRIOR_N: f64 = 8.0;
 const SURV_DECAY: f64 = 0.995;
 const SURV_COST_ALPHA: f64 = 0.10;
 const SURV_STALE_ROUNDS: u64 = 250;
-// Calibrated relative check cost curve on PCIe-streamed MoE (anchored around STATUS 214/222: ~32 ms base + ~2-3 ms/extra draft).
-const SURV_SHAPE: [f64; DP_MAX_T + 1] = [0.0, 0.85, 1.00, 1.08, 1.16, 1.24, 1.32, 1.40, 1.48];
+// Calibrated relative check cost curve on PCIe-streamed MoE (empirical mixD18 verify pass: [28.0..52.1] ms across t=1..8).
+const SURV_SHAPE: [f64; DP_MAX_T + 1] = [0.0, 0.92, 1.00, 1.13, 1.24, 1.38, 1.49, 1.60, 1.72];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SurvivalMode {

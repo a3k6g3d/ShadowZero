@@ -16,6 +16,20 @@ pub const BLOCK: usize = 8;
 pub const LAYERS: usize = 5;
 pub const TAPS: [usize; LAYERS] = [5, 15, 25, 35, 45];
 pub const NFEAT: usize = TAPS.len() * HIDDEN;
+
+/// Active feature-capture layer indices (`SHADOWZERO_DF_TAPS=l0,l1,l2,l3,l4`, default `[5, 15, 25, 35, 45]`).
+pub fn taps() -> &'static [usize; LAYERS] {
+    static TAPS_CFG: std::sync::OnceLock<[usize; LAYERS]> = std::sync::OnceLock::new();
+    TAPS_CFG.get_or_init(|| {
+        if let Ok(raw) = std::env::var("SHADOWZERO_DF_TAPS") {
+            let parsed: Vec<usize> = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).collect();
+            if parsed.len() == LAYERS {
+                return [parsed[0], parsed[1], parsed[2], parsed[3], parsed[4]];
+            }
+        }
+        TAPS
+    })
+}
 pub const N_HEAD: usize = 32;
 pub const N_HEAD_KV: usize = 8;
 pub const HEAD_DIM: usize = 128;

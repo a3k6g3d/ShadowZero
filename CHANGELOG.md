@@ -2,6 +2,17 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.94] — 2026-11-29
+### Changed
+- **Empirical `SURV_SHAPE` Calibration ([`engine.rs`](crates/shadowzero-serve/src/engine.rs)):**
+  - Updated `SURV_SHAPE` to `[0.0, 0.92, 1.00, 1.13, 1.24, 1.38, 1.49, 1.60, 1.72]` matching the measured `mixD18` verify-pass latency curve (`28.0..52.1 ms` across `t=1..8`).
+  - Kept `SHADOWZERO_DF_SURVIVAL_CAP=5` after strict A-B-B-A (`CAP=7` vs `5` regressed `-0.93%` Greedy `86.23 vs 87.04 tok/s`, `-1.02%` Focused `66.57 vs 67.25 tok/s`).
+- **Configurable DFlash Tap Layers ([`dflash.rs`](crates/shadowzero-cuda/src/dflash.rs), [`session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs)):**
+  - Added `SHADOWZERO_DF_TAPS=l0,l1,l2,l3,l4` override (defaults to `[5, 15, 25, 35, 45]`) for evaluating alternate draft heads.
+- **Expert Table (`gtab`) Staging Plumbing & Runtime Tuning Verification ([`session.rs`](crates/shadowzero-cuda/src/session.rs)):**
+  - Parameterized `routed_grouped`, `gate_up_swiglu`, and `moe_gate_up` on `gtab_ptr`; retained VRAM `upload_to(self.bb.gtab.ptr, ...)` in `moe_batch` after strict A-B-B-A showed host-mapped `stage_slice` regressed throughput (`-2.40%` Greedy `86.89 vs 89.03 tok/s`, `-3.01%` Focused `66.24 vs 68.30 tok/s`).
+  - Verified clean VRAM-`gtab` A-B-B-A across dual-GPU layer splits (`--split 16`: `85.62` Greedy / `69.19` Focused with `12,517` resident expert slots; `--split 15`: `88.70` Greedy / `67.97` Focused vs `87.61`/`69.18` against `--split 14`'s `86.08`/`67.87`), `DSpark` offline eval (`-27.4%` Greedy / `-26.3%` Focused@0.6 vs `DFlash2`, not ported), `routing-mixd18-200k` rejection, and opt-in runtime probes (`SHADOWZERO_HOP_RING=1`, `SHADOWZERO_HOP_BF16=1`, `SHADOWZERO_HEAD_KBLK=64`); kept shipped defaults unchanged (`auto_split_first=16`).
+
 ## [0.1.93] — 2026-11-29
 ### Added / Measured
 - **Top-K Teacher Logit Capture (`SHADOWZERO_DF_DUMP_TOPK=1`) in [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**

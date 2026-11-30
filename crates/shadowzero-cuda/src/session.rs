@@ -4541,7 +4541,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         if (self.cache.slots > 0) != (peer.cache.slots > 0) {
             return Err("both stages need a VRAM expert cache, or neither (the batched path needs one)".into());
         }
-        if peer.dflash.is_some() && self.tap_feat.is_none() && crate::dflash::TAPS.iter().any(|&t| t < self.layers.1) {
+        if peer.dflash.is_some() && self.tap_feat.is_none() && crate::dflash::taps().iter().any(|&t| t < self.layers.1) {
             return Err("the second stage has the drafter, so the first needs `Tiers::df_taps` to hand it the features of the taps below its end".into());
         }
         if peer.dflash.is_none() {
@@ -6380,7 +6380,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     self.routed_buckets(lay, 0, m, infos, true);
                 }
             }
-            None => self.routed_grouped(&plan, 0, 0, m, infos),
+            None => self.routed_grouped(&plan, 0, 0, m, infos, self.bb.gtab.ptr),
         }
         self.lt_point("staged: resident experts done");
         if self.sub_first || !sub_fast {
@@ -6389,7 +6389,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         self.lt_point("staged: GPU stalled on the copy");
         match &blay {
             Some((lay, any_res)) => self.routed_buckets(lay, 1, m, infos, *any_res),
-            None => self.routed_grouped(&plan, 1, 0, m, infos),
+            None => self.routed_grouped(&plan, 1, 0, m, infos, self.bb.gtab.ptr),
         }
         self.lt_point("staged: copied experts done");
         let t_launch = t_start.elapsed();
@@ -9563,7 +9563,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let chunk_n = self.resident_chunk_n(m, infos);
         self.shared_expert_batch(l, m);
         let plan = self.dev_plan_resident(l, m, chunk_n);
-        self.routed_grouped(&plan, 0, 0, m, infos);
+        self.routed_grouped(&plan, 0, 0, m, infos, self.bb.gtab.ptr);
         let bb = &self.bb;
         self.k2("moe_combine_qwen_rows", (h as u32).div_ceil(256), m as u32, 256, &[
             Arg::Ptr(row(&bb.y, h, 0)), Arg::Ptr(row(&bb.eo, k * h, 0)), Arg::Ptr(bb.gtab.ptr + plan.weights),
@@ -10113,24 +10113,24 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 };
                 let copied = |e: usize| copying.iter().any(|c| c.0 == e);
                 let chunk_n = if end - start >= 64 && self.mma_experts_ok(infos) { mma_group() } else if end - start >= 64 && self.exl3_mma_experts(infos) { 64 } else { 8 };
-                let p = if host_fast {
+                let (p, gtab_ptr) = if host_fast {
                     let p = grouped_plan_into(&tops, start, end, &set, ne, k, self.rows * k, addr, copied, part, chunk_n, &mut sc);
                     assert!(sc.plan_bytes.len() <= self.bb.gtab.bytes, "grouped experts: {} bytes of tables", sc.plan_bytes.len());
                     self.upload_to(self.bb.gtab.ptr, &sc.plan_bytes);
-                    p
+                    (p, self.bb.gtab.ptr)
                 } else {
                     let p = grouped_plan(&tops, start, end, &set, k, self.rows * k, addr, copied, part, chunk_n);
                     assert!(p.bytes.len() <= self.bb.gtab.bytes, "grouped experts: {} bytes of tables", p.bytes.len());
                     self.upload_to(self.bb.gtab.ptr, &p.bytes);
-                    p
+                    (p, self.bb.gtab.ptr)
                 };
                 if start == 0 {
                     self.plan_lat.0 += 1;
                     self.plan_lat.1 += t_woke.elapsed().as_secs_f64();
                 }
                 vt_lap(&mut vt, 7);
-                self.routed_grouped(&p, 0, start, end, infos);
-                plan = Some(p);
+                self.routed_grouped(&p, 0, start, end, infos, gtab_ptr);
+                plan = Some((p, gtab_ptr));
             }
             vt_lap(&mut vt, 8);
             if !fetch_first {
@@ -10152,7 +10152,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 cpu_pending = false;
             }
             vt_lap(&mut vt, 9);
-            if let Some(p) = plan.as_ref() {
+            if let Some((p, gtab_ptr)) = plan.as_ref() {
                 if !copying.is_empty() {
                     if !copy_ev_ready || had_pending {
                         self.copy_event.record(Some(&self.copy_stream)).unwrap();
@@ -10160,12 +10160,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     }
                     self.ctx.stream_wait_event(None, &self.copy_event).unwrap();
                 }
-                self.routed_grouped(p, 1, start, end, infos);
+                self.routed_grouped(p, 1, start, end, infos, *gtab_ptr);
                 let bb = &self.bb;
                 self.k2("moe_combine_qwen_rows", (h as u32).div_ceil(256), (end - start) as u32, 256, &[
                     Arg::Ptr(row(&bb.y, h, start)), Arg::Ptr(row(&bb.eo, k * h, start)),
-                    Arg::Ptr(bb.gtab.ptr + p.weights + (start * k * 4) as u64), Arg::Ptr(row(&bb.so, h, start)),
-                    Arg::Ptr(row(&bb.sgl, 1, start)), Arg::Ptr(bb.gtab.ptr + p.counts + (start * 4) as u64),
+                    Arg::Ptr(*gtab_ptr + p.weights + (start * k * 4) as u64), Arg::Ptr(row(&bb.so, h, start)),
+                    Arg::Ptr(row(&bb.sgl, 1, start)), Arg::Ptr(*gtab_ptr + p.counts + (start * 4) as u64),
                     Arg::U32(h as u32), Arg::U32(k as u32)]);
             } else {
                 if !copying.is_empty() {
@@ -10217,7 +10217,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// Phase `ph` (0: the resident experts, 1: the copied ones) of `grouped_plan`'s routed experts for tokens
     /// start..end: gate+up grouped, swiglu over the tokens' rows, down grouped, into bb.eo row (token, rank).
-    fn routed_grouped(&self, p: &GroupedPlan, ph: usize, start: usize, end: usize, infos: &[TensorInfo]) {
+    fn routed_grouped(&self, p: &GroupedPlan, ph: usize, start: usize, end: usize, infos: &[TensorInfo], gtab_ptr: u64) {
         let c = &self.m.cfg;
         let (h, ff, k) = (c.hidden, c.expert_ff, c.n_expert_used);
         let bb = &self.bb;
@@ -10238,7 +10238,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     let slice = (rot.bytes / per_group).clamp(1, 256);
                     for g0 in (0..count).step_by(slice) {
                         let ng = (count - g0).min(slice);
-                        let (wtab, gtab) = (bb.gtab.ptr + wt + (g0 * 8) as u64, bb.gtab.ptr + gt + (g0 * 4 * (1 + 2 * 64)) as u64);
+                        let (wtab, gtab) = (gtab_ptr + wt + (g0 * 8) as u64, gtab_ptr + gt + (g0 * 4 * (1 + 2 * 64)) as u64);
                         // SAFETY: `ng` table entries from g0 (matrix addresses at wtab, 129-u32 records at gtab) as the launches below; the scratch holds `slice` groups of 64 rotated rows of
                         // `cols` f16; the rows the records name are inside the batch's buffers at the strides given.
                         unsafe {
@@ -10264,7 +10264,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 // SAFETY: as the launches below, with `exl3.cu`'s grouped kernel (the same tables and 17-u32 records).
                 unsafe {
                     p3.launch(&kernel, (rows.div_ceil(128), count as u32, 1), (block, 1, 1), 0, self.ls(),
-                              &[Arg::Ptr(bb.gtab.ptr + wt), Arg::Ptr(bb.gtab.ptr + gt), Arg::Ptr(x), Arg::U32(xs as u32),
+                              &[Arg::Ptr(gtab_ptr + wt), Arg::Ptr(gtab_ptr + gt), Arg::Ptr(x), Arg::U32(xs as u32),
                                 Arg::Ptr(y), Arg::U32(ys as u32), Arg::U32(rows), Arg::U32(cols)])
                 }
                 .unwrap_or_else(|err| panic!("{}: {err}", t.name));
@@ -10282,15 +10282,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             };
             unsafe {
                 self.mvp.launch(&kernel, grid, (block, 1, 1), 0, self.ls(),
-                                &[Arg::Ptr(bb.gtab.ptr + wt), Arg::Ptr(bb.gtab.ptr + gt), Arg::Ptr(x), Arg::U32(xs as u32),
+                                &[Arg::Ptr(gtab_ptr + wt), Arg::Ptr(gtab_ptr + gt), Arg::Ptr(x), Arg::U32(xs as u32),
                                   Arg::Ptr(y), Arg::U32(ys as u32), Arg::U32(rows), Arg::U32(cols)])
             }
             .unwrap_or_else(|err| panic!("{}: {err}", t.name));
         };
-        if self.gate_up_swiglu(p, &infos[0], &infos[1], w, g, n) {
+        if self.gate_up_swiglu(p, &infos[0], &infos[1], w, g, n, gtab_ptr) {
             // gate, up and SwiGLU in one kernel: bb.act is written, bb.eg / bb.eu are not
         } else {
-            if !self.moe_gate_up(p, &infos[0], &infos[1], w, g, n) {
+            if !self.moe_gate_up(p, &infos[0], &infos[1], w, g, n, gtab_ptr) {
                 grouped(&infos[0], w, g, 2 * n, bb.u.ptr, h, bb.eg.ptr, ff);
             }
             let rows = (start * k * ff * 4) as u64;
@@ -10303,7 +10303,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// The gate and up projections of a phase's n groups and SwiGLU in one kernel (`mma_grouped_gu_*`, `matvec.cu`; opt-in with `SHADOWZERO_GU_SWIGLU=1`: slower, docs/STATUS.md 2026-11-06 (47)): the same arithmetic as the
     /// two products and `swiglu`, so bit-identical; false when the layer's matrices are not the tensor-core kinds with a shared type and shape.
-    fn gate_up_swiglu(&self, p: &GroupedPlan, gate: &TensorInfo, up: &TensorInfo, w: u64, g: u64, n: usize) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn gate_up_swiglu(&self, p: &GroupedPlan, gate: &TensorInfo, up: &TensorInfo, w: u64, g: u64, n: usize, gtab_ptr: u64) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("SHADOWZERO_GU_SWIGLU").is_ok_and(|v| v == "1")) || p.chunk_n < 32 || gate.ty != up.ty || gate.dims != up.dims {
             return false;
@@ -10320,7 +10321,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // inside bb.u (h floats a row) and bb.act (expert_ff floats a row).
         unsafe {
             self.mvp.launch(&kernel, (rows.div_ceil(64), n as u32, 1), (128, 1, 1), 0, self.ls(),
-                            &[Arg::Ptr(bb.gtab.ptr + w), Arg::Ptr(bb.gtab.ptr + g), Arg::Ptr(bb.u.ptr), Arg::U32(h as u32),
+                            &[Arg::Ptr(gtab_ptr + w), Arg::Ptr(gtab_ptr + g), Arg::Ptr(bb.u.ptr), Arg::U32(h as u32),
                               Arg::Ptr(bb.act.ptr), Arg::U32(ff as u32), Arg::U32(rows), Arg::U32(cols)])
         }
         .unwrap_or_else(|err| panic!("{}: {err}", gate.name));
@@ -10335,7 +10336,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// The gate and up projections of a phase's groups (2 * n of them: gate then up, at `w` / `g` in the plan tables) on llama.cpp's int8 tensor-core kernels (`mmq.rs`
     /// `moe`; IQ2_S, IQ3_XXS, IQ3_S; opt-in with `SHADOWZERO_MMQ_MOE=1`): false when they cannot take them and the caller runs `mma_grouped_*`.  The quantized activations and the gather
     /// list go in the layer's aliased attention / DeltaNet region, which is dead while the experts run.
-    fn moe_gate_up(&self, p: &GroupedPlan, gate: &TensorInfo, up: &TensorInfo, w: u64, g: u64, n: usize) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gate_up(&self, p: &GroupedPlan, gate: &TensorInfo, up: &TensorInfo, w: u64, g: u64, n: usize, gtab_ptr: u64) -> bool {
         let (Some(mq), Some(region)) = (self.mmq.as_ref(), self.bb._region.as_ref()) else { return false };
         let Some(gty) = mq.moe_type(&gate.ty.name()) else { return false };
         let (k, rows) = (gate.dims[0] as usize, gate.dims[1] as usize);
@@ -10350,7 +10352,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // SAFETY: `n` groups' addresses at gtab + w (three parts of them: gate, up, down) and their records at gtab + g, each a rows x k matrix of this type in the cache or the
         // stage halves; the records' rows are inside bb.u (k floats a row) and bb.eg (expert_ff floats a row); the region is dead during the experts (`alias_rows`).
         unsafe {
-            mq.moe(gty, bb.gtab.ptr + w, bb.gtab.ptr + g, 2 * n, n, p.chunk_n, bb.u.ptr, k, k, rows, bb.eg.ptr, self.m.cfg.expert_ff, region.ptr, stream)
+            mq.moe(gty, gtab_ptr + w, gtab_ptr + g, 2 * n, n, p.chunk_n, bb.u.ptr, k, k, rows, bb.eg.ptr, self.m.cfg.expert_ff, region.ptr, stream)
         }
         .unwrap_or_else(|err| panic!("{}: {err}", gate.name));
         true

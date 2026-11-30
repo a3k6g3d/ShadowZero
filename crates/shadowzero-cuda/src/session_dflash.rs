@@ -119,7 +119,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// The taps below layer `hi`: they are the first slots of a feature row.
     pub(super) fn taps_below(hi: usize) -> usize {
-        TAPS.iter().filter(|&&t| t < hi).count()
+        taps().iter().filter(|&&t| t < hi).count()
     }
 
     /// Packed row width (floats) for `tap_feat`: only the taps below this stage's upper boundary.
@@ -162,7 +162,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// The layer-`l` output residual of the m rows at `r` (streams h apart in each row), if `l` is one of the taps: its
     /// mean over the streams into the feature rows.
     pub(super) fn df_capture(&self, l: usize, r: u64, m: usize) {
-        let Some(slot) = TAPS.iter().position(|&t| t == l) else { return };
+        let Some(slot) = taps().iter().position(|&t| t == l) else { return };
         let c = &self.m.cfg;
         let stride = if self.dflash.is_some() { NFEAT } else { self.tap_feat_width() };
         // a pipelined group writes its rows of the feature buffer, not the first ones
