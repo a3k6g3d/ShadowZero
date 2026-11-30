@@ -277,7 +277,7 @@ pub fn cors<B>(origin: Option<&str>, resp: &mut hyper::Response<B>) {
     );
     h.insert(
         "access-control-allow-headers",
-        hyper::header::HeaderValue::from_static("Authorization, Content-Type"),
+        hyper::header::HeaderValue::from_static("Authorization, Content-Type, x-api-key"),
     );
     h.insert(
         "access-control-max-age",
@@ -285,23 +285,31 @@ pub fn cors<B>(origin: Option<&str>, resp: &mut hyper::Response<B>) {
     );
 }
 
-/// The bearer token: `Authorization: Bearer x` first, `?token=x` second (EventSource
-/// cannot set headers, so /v1/events carries it in the query).
+/// The bearer token: `Authorization: Bearer x` first, `x-api-key` second (Anthropic SDKs /
+/// Claude Code), `?token=x` third (EventSource cannot set headers).
 pub fn presented<B>(req: &hyper::Request<B>) -> String {
-    let from_header = req
+    let from_bearer = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|v| v.to_string());
-    match from_header {
-        Some(t) => t,
-        None => req
-            .uri()
-            .query()
-            .map(|q| crate::query_param(Some(q), "token"))
-            .unwrap_or_default(),
+    if let Some(t) = from_bearer {
+        return t;
     }
+    if let Some(t) = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return t.to_string();
+    }
+    req.uri()
+        .query()
+        .map(|q| crate::query_param(Some(q), "token"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -411,6 +419,12 @@ mod tests {
             hyper::header::HeaderValue::from_static("Bearer deadbeef"),
         );
         assert_eq!(presented(&req), "deadbeef");
+        let mut req = Request::new(());
+        req.headers_mut().insert(
+            "x-api-key",
+            hyper::header::HeaderValue::from_static("anth-key-123"),
+        );
+        assert_eq!(presented(&req), "anth-key-123");
         let req: Request<()> = Request::builder().uri("/v1/events?token=cafe").body(()).unwrap();
         assert_eq!(presented(&req), "cafe");
         let req: Request<()> = Request::builder().uri("/v1/events").body(()).unwrap();

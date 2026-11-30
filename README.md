@@ -114,7 +114,7 @@ Running fast tokens isn't enough for real work — the agent harness needs to ke
   - Plain-markdown **Notes Vault** (`note_write`, `note_read`, `note_search`) synced atomically on disk with Obsidian `[[wikilinks]]` and instant hybrid BM25 + semantic indexing ([vault.rs](crates/shadowzero-serve/src/vault.rs), [semsearch.rs](crates/shadowzero-serve/src/semsearch.rs)).
   - **12,000-char Pinned Notes** with safe in-place `replace`/`remove` edits and `restore`, **per-project memory** (`project_memory`), disk-backed long output logs (`recall`), and experimental model-driven **`collapse`** compaction.
 - **Desktop App (`shadowzero-ui.exe`), 3D CAD Viewer & Android Remote ([`clients/android`](clients/android/)):**
-  - Tauri 2 desktop launcher (plus headless tray mode `--headless`), `rAF`-coalesced timeline UI, Chats/Projects organization, live multi-GPU telemetry dashboard (`#dash`), and an inline **WebGL2 3D viewer** for `.stl`, `.obj`, and `.step` assemblies (with smooth creasing, section cuts, and 3200px PNG export).
+  - Tauri 2 desktop launcher (plus headless tray mode `--headless`), `rAF`-coalesced timeline UI, Chats/Projects organization, live multi-GPU telemetry dashboard (`#dash`), Windows VRAM & RAM process inspector (`/v1/gpu-apps`), and an inline **WebGL2 3D viewer** for `.stl`, `.obj`, and `.step` assemblies (with smooth creasing, section cuts, and 3200px PNG export).
   - **Paired Android Remote (`0.2.3+`):** Tailscale/LAN remote client with PIN + SHA-256 bearer auth, live streaming thinking/replies, software-rendered `.stl`/`.obj` thumbnails, synced WebGL2 3D viewer, vault/memory screens, and cancellable event watchers.
   - **Local Media MCP & Opt-In PC Control:** Park/resume dual-GPU LLM VRAM cleanly (`POST /v1/engine/park` & `/resume`) to run local HD image/video/4K upscale pipelines, plus loopback-only GUI control with `Ctrl+Alt+Esc` kill-switch.
 
@@ -129,7 +129,7 @@ shadowzero serve path/to/model --gpus 0        # single GPU, fastest defaults (a
 shadowzero serve path/to/model --gpus 0,1      # dual GPU, auto-splits layers across both cards
 ```
 
-That opens the web chat UI at `http://127.0.0.1:8081/` (live Dashboard at `/#dash`) and an OpenAI-compatible API at `/v1/chat/completions`.
+That opens the web chat UI at `http://127.0.0.1:8081/` (live Dashboard at `/#dash`) and serves OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
 
 What every flag and environment switch does is in [docs/USAGE.md](docs/USAGE.md). ShadowZero keeps at least 4 GiB of system RAM free by default when sizing the pinned host expert tier, so on smaller machines pass `--ram-tier-gib` explicitly.
 

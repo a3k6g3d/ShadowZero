@@ -2,6 +2,15 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.96] — 2026-11-30
+### Added
+- **Anthropic Messages API (`POST /v1/messages`, [`anthropic.rs`](crates/shadowzero-serve/src/anthropic.rs), [`auth.rs`](crates/shadowzero-serve/src/auth.rs)):**
+  - Full non-streaming and SSE streaming support (`message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop`) with `system` blocks, `tool_use` / `tool_result`, `thinking` budget-to-effort mapping (`thinking_delta`), base64 `image` blocks, and `x-api-key` header auth for Claude Code and Anthropic SDKs.
+- **OpenAI Responses API (`POST /v1/responses`, [`responses.rs`](crates/shadowzero-serve/src/responses.rs)):**
+  - Full non-streaming and SSE streaming support (`response.created`, `response.in_progress`, `output_item`, `reasoning_summary_text`, `output_text`, `function_call_arguments`, `response.completed`) with `instructions`, string and item-array `input`, `function_call` / `function_call_output`, `input_image`, and 64-entry FIFO `previous_response_id` state chaining (`store: true`).
+- **Windows GPU VRAM & RAM App Inspector (`GET /v1/gpu-apps`, `POST /v1/gpu-apps/close`, [`gpu_apps.rs`](crates/shadowzero-serve/src/gpu_apps.rs)):**
+  - Loopback-only inspector combining NVML GPU memory/processes with Windows PDH `\GPU Process Memory(*)` Dedicated/Local counters and Toolhelp32/PSAPI working set RAM, grouping processes by app with `self` / `ancestor` / OS `system` close guards and safe graceful (`WM_CLOSE`) or forced closing.
+
 ## [0.1.95] — 2026-11-30
 ### Added / Measured
 - **Online `(logit(p), margin)` Logistic Stopping (`SHADOWZERO_DF_SURVIVAL=logistic|conf`) in [`forward.cu`](kernels/forward.cu), [`dflash.rs`](crates/shadowzero-cuda/src/dflash.rs), [`session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**

@@ -4,11 +4,13 @@
 //!
 //! Sampling: see sampler.rs.
 
+pub mod anthropic;
 pub mod auth;
 pub mod convdisk;
 pub mod cpuinfo;
 pub mod engine;
 pub mod events;
+pub mod gpu_apps;
 pub mod mcp;
 pub mod memory;
 pub mod netinfo;
@@ -17,6 +19,7 @@ pub mod orchestrator;
 pub mod p2probe;
 pub mod pc_control;
 pub mod remote;
+pub mod responses;
 pub mod sessions;
 pub mod slotsess;
 pub mod sampler;
@@ -37,9 +40,9 @@ use shadowzero_model::chat::{parse_tool_calls, Effort, Message, Options, Role, T
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-type Body = BoxBody<Bytes, Infallible>;
+pub(crate) type Body = BoxBody<Bytes, Infallible>;
 
-struct App {
+pub(crate) struct App {
     engine: Mutex<std::sync::mpsc::Sender<engine::Cmd>>,
     status: Arc<Mutex<Status>>,
     started: std::time::Instant,
@@ -56,6 +59,8 @@ struct App {
     /// The phone as a remote for the PC's chat window: the open windows, the requests waiting
     /// for their answer, the chats running in them (remote.rs).
     remote: remote::Remote,
+    /// Bounded FIFO history store for OpenAI `/v1/responses` `previous_response_id` chaining.
+    responses_store: Mutex<std::collections::VecDeque<(String, Vec<Message>)>>,
 }
 
 pub struct ServeConfig {
@@ -111,6 +116,7 @@ pub fn run(cfg: ServeConfig) -> Result<(), String> {
         pairing: Arc::new(auth::Pairing::load()),
         bind: cfg.addr,
         remote: remote::Remote::default(),
+        responses_store: Mutex::new(std::collections::VecDeque::new()),
     });
     pc_control::bind_events(app.events.clone());
     // put back in the chat list every chat file it lost (sessions.rs repair, STATUS 199)
@@ -175,11 +181,11 @@ fn full(status: StatusCode, ctype: &str, body: impl Into<Bytes>) -> Response<Bod
         .unwrap()
 }
 
-fn json_resp(status: StatusCode, v: &Value) -> Response<Body> {
+pub(crate) fn json_resp(status: StatusCode, v: &Value) -> Response<Body> {
     full(status, "application/json", v.to_string())
 }
 
-fn error(status: StatusCode, msg: &str) -> Response<Body> {
+pub(crate) fn error(status: StatusCode, msg: &str) -> Response<Body> {
     json_resp(
         status,
         &json!({"error": {"message": msg, "type": "invalid_request_error", "code": status.as_u16()}}),
@@ -306,6 +312,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
                     "sampling": "temperature, top_k, top_p, min_p, repeat_penalty / repetition_penalty, presence_penalty, frequency_penalty, seed; greedy when none is sent or temperature is 0",
                     "sampling_defaults": {"temperature": sampler::MODEL_TEMP, "top_k": sampler::MODEL_TOP_K, "top_p": sampler::MODEL_TOP_P},
                     "tools": true, "streaming": true, "default_generation_settings": {"n_ctx": s.n_ctx},
+                    "endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/models", "/v1/gpu-apps", "/v1/gpu-apps/close"],
                 }),
             )
         }
@@ -428,7 +435,50 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
             json_resp(StatusCode::OK, &app.remote.state(s.as_deref()))
         }
         (&Method::POST, _) if path.starts_with("/v1/remote/") => remote_api(req, &path, app.clone(), local).await,
+        (&Method::GET, "/v1/gpu-apps") => {
+            if !local {
+                error(StatusCode::FORBIDDEN, "GPU and RAM app inspection is loopback-only")
+            } else {
+                let kind = query_param(req.uri().query(), "kind");
+                match tokio::task::spawn_blocking(move || gpu_apps::list_apps_json(&kind)).await {
+                    Ok(v) => json_resp(StatusCode::OK, &v),
+                    Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                }
+            }
+        }
+        (&Method::POST, "/v1/gpu-apps/close") => {
+            if !local {
+                error(StatusCode::FORBIDDEN, "closing local apps is loopback-only")
+            } else {
+                let bytes = match req.into_body().collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) => return Ok(error(StatusCode::BAD_REQUEST, &e.to_string())),
+                };
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    return Ok(error(StatusCode::BAD_REQUEST, "\"id\" is required"));
+                }
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let kind = body
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vram")
+                    .to_string();
+                match tokio::task::spawn_blocking(move || gpu_apps::close_app_json(&id, force, &kind)).await {
+                    Ok(v) => json_resp(StatusCode::OK, &v),
+                    Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                }
+            }
+        }
         (&Method::POST, "/v1/chat/completions") => chat(req, app).await,
+        (&Method::POST, "/v1/messages") => anthropic::handle_messages(req, app).await,
+        (&Method::POST, "/v1/responses") => responses::handle_responses(req, app).await,
         // for shadowzero-bench, which ends each run's server this way; only ever bound to what --host says
         (&Method::POST, "/shutdown") => {
             tokio::spawn(async {
@@ -568,7 +618,7 @@ fn neutralize_with(s: &str, specials: Option<&std::collections::HashSet<String>>
     out
 }
 
-fn disarm_xml_tags(s: &str, tags: &[&str]) -> String {
+pub(crate) fn disarm_xml_tags(s: &str, tags: &[&str]) -> String {
     if !s.contains('<') {
         return s.to_string();
     }
@@ -586,7 +636,7 @@ fn disarm_xml_tags(s: &str, tags: &[&str]) -> String {
 /// disarms inner Qwen XML control tokens (`</tool_response>`, `<tool_call>`, `</think>`, ...)
 /// inside tool outputs / user messages so source code containing those literals cannot prematurely
 /// close a `<tool_response>` block during tokenization.
-fn disarm_control_tags(role: Role, text: String) -> String {
+pub(crate) fn disarm_control_tags(role: Role, text: String) -> String {
     match role {
         Role::Tool => {
             let mut body = text.as_str();
@@ -671,13 +721,13 @@ pub fn parse_images(body: &Value) -> Result<Vec<Vec<u8>>, String> {
                 .and_then(|r| r.split_once(";base64,"))
                 .map(|(_, d)| d)
                 .ok_or("pictures must be data:image/...;base64, URLs")?;
-            out.push(base64_decode(b64)?);
+            out.push(decode_b64(b64)?);
         }
     }
     Ok(out)
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes() {
@@ -703,7 +753,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 /// Formats a `serde_json::Value` like Jinja's `tojson(ensure_ascii=False)` (`", "` and `": "`), ordering common
 /// schema keys first so `BTreeMap` does not scramble tool definitions.
-fn tojson_serde(v: &Value) -> String {
+pub(crate) fn tojson_serde(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
@@ -892,7 +942,7 @@ fn stream_with_tools(rx: tokio::sync::mpsc::UnboundedReceiver<Event>, id: String
         .unwrap()
 }
 
-fn arg_to_json(tools: Option<&Vec<Value>>, fn_name: &str, key: &str, val: &str) -> Value {
+pub(crate) fn arg_to_json(tools: Option<&Vec<Value>>, fn_name: &str, key: &str, val: &str) -> Value {
     let prop_type = tools.and_then(|ts| {
         ts.iter().find_map(|t| {
             let f = t.get("function").unwrap_or(t);
@@ -926,7 +976,7 @@ fn arg_to_json(tools: Option<&Vec<Value>>, fn_name: &str, key: &str, val: &str) 
 /// Parses a top-level JSON object string into `(key, Value)` pairs in exact source key order (whereas `serde_json::Map`
 /// uses `BTreeMap` and alphabetizes keys, which would reorder `<parameter=...>` tags on the next turn and break prefix
 /// cache reuse).
-fn parse_json_object_ordered(s: &str) -> Result<Vec<(String, Value)>, String> {
+pub(crate) fn parse_json_object_ordered(s: &str) -> Result<Vec<(String, Value)>, String> {
     let v: Value = serde_json::from_str(s)
         .map_err(|e| format!("tool_call arguments is not valid JSON: {e}"))?;
     if !v.is_object() {
@@ -1112,7 +1162,7 @@ fn parse_sampling(body: &Value) -> sampler::Sampling {
     }
 }
 
-fn usage(st: &engine::Stats) -> (Value, Value) {
+pub(crate) fn usage(st: &engine::Stats) -> (Value, Value) {
     (
         json!({"prompt_tokens": st.prompt_tokens, "completion_tokens": st.completion_tokens,
             "total_tokens": st.prompt_tokens + st.completion_tokens,
