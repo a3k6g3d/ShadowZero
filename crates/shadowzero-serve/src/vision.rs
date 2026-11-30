@@ -18,6 +18,18 @@ const MMPROJ_CANDIDATES: &[&str] = &[
     "models/Qwen3.8-Flash-Next.mmproj-f16.gguf",
     r"J:\Strata-work\models\sc117\Qwen3.8-Flash-Next.mmproj-f16.gguf",
 ];
+/// ShadowZero's own metadata-only Qwen3.8 GGUF (every key of the model's GGUF, no tensors, ~11 MB): what the helper reads the
+/// architecture and the picture grid's M-RoPE layout from when the served model is an EXL3 directory (STATUS 243).
+const VOCAB_CANDIDATES: &[&str] = &["models/Qwen3.8-Flash-Next.vocab.gguf"];
+
+/// Whether a GGUF's header says it is a Qwen model (`qwen4exp`, `qwen35next`, ...).  Without one the helper loads, but gives
+/// every picture a 1-row grid and refuses it ("the image grid is not rectangular"), STATUS 243.
+fn is_qwen_gguf(p: &Path) -> bool {
+    shadowzero_model::gguf::Gguf::open(p)
+        .ok()
+        .and_then(|g| g.get("general.architecture").and_then(|v| v.as_str()).map(|a| a.contains("qwen")))
+        .unwrap_or(false)
+}
 
 /// `var` if set, else the first candidate that exists (relative ones in the working directory, then beside the ShadowZero checkout).
 fn locate(var: &str, candidates: &[&str]) -> String {
@@ -134,33 +146,46 @@ pub fn resolve_vision_model(model: &Path) -> Result<PathBuf, String> {
         .to_string_lossy()
         .to_ascii_lowercase();
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
-    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
-    if model.is_dir() {
-        roots.push((model.to_path_buf(), 2));
-    }
-    if let Some(parent) = model.parent() {
-        roots.push((parent.to_path_buf(), 3));
-    }
-    roots.push((PathBuf::from("models"), 2));
-    roots.push((root.join("models"), 2));
-    roots.push((PathBuf::from(r"J:\Models"), 3));
-    roots.push((PathBuf::from(r"J:\Strata-work\models"), 3));
-
-    for (dir, depth) in roots {
+    // the first Qwen GGUF under `dir`, best-ranked first (a file that is not a Qwen GGUF, e.g. an embedding model, is never chosen)
+    let search = |dir: &Path, depth: usize| -> Option<PathBuf> {
         if !dir.is_dir() {
-            continue;
+            return None;
         }
         let mut found = Vec::new();
-        collect_ggufs(&dir, depth, &mut found);
-        if !found.is_empty() {
-            found.sort_by_key(|p| rank_text_gguf(p, &model_name_low));
-            let chosen = found.into_iter().next().unwrap();
-            return Ok(std::path::absolute(&chosen).unwrap_or(chosen));
+        collect_ggufs(dir, depth, &mut found);
+        found.sort_by_key(|p| rank_text_gguf(p, &model_name_low));
+        found.into_iter().find(|p| is_qwen_gguf(p)).map(|p| std::path::absolute(&p).unwrap_or(p))
+    };
+    // beside the model first, then ShadowZero's own metadata file, then the other model folders
+    if model.is_dir() {
+        if let Some(p) = search(model, 2) {
+            return Ok(p);
+        }
+    }
+    if let Some(p) = model.parent().and_then(|parent| search(parent, 3)) {
+        return Ok(p);
+    }
+    if let Some(p) = VOCAB_CANDIDATES
+        .iter()
+        .flat_map(|c| [PathBuf::from(c), root.join(c)])
+        .find(|p| p.is_file() && is_qwen_gguf(p))
+    {
+        return Ok(std::path::absolute(&p).unwrap_or(p));
+    }
+    for (dir, depth) in [
+        (PathBuf::from("models"), 2),
+        (root.join("models"), 2),
+        (PathBuf::from(r"J:\Models"), 3),
+        (PathBuf::from(r"J:\Strata-work\models"), 3),
+    ] {
+        if let Some(p) = search(&dir, depth) {
+            return Ok(p);
         }
     }
     Err(format!(
-        "cannot encode pictures for safetensors/EXL3 model {} without a companion Qwen3.8 .gguf for vision metadata (set SHADOWZERO_VISION_MODEL=path\\to\\model.gguf)",
-        model.display()
+        "cannot encode pictures for safetensors/EXL3 model {} without a Qwen3.8 .gguf for vision metadata: put {} in place (STATUS 243) or set SHADOWZERO_VISION_MODEL=path\\to\\model.gguf",
+        model.display(),
+        VOCAB_CANDIDATES[0]
     ))
 }
 
@@ -289,14 +314,52 @@ mod tests {
         let mmproj = base.join("Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF").join("mmproj-Swift-Qwen3.8.gguf");
         let shard2 = gguf_dir.join("Swift-Qwen3.8-00002-of-00002.gguf");
         let shard1 = gguf_dir.join("Swift-Qwen3.8-00001-of-00002.gguf");
-        std::fs::write(&mmproj, b"gguf").unwrap();
-        std::fs::write(&shard2, b"gguf").unwrap();
-        std::fs::write(&shard1, b"gguf").unwrap();
+        tiny_gguf(&mmproj, "clip");
+        tiny_gguf(&shard2, "qwen4exp");
+        tiny_gguf(&shard1, "qwen4exp");
+        // an embedding model whose file name says nothing: the header's architecture keeps it out (STATUS 243)
+        let minilm = base.join("embed-minilm").join("all-MiniLM-L6-v2-Q8_0.gguf");
+        std::fs::create_dir_all(minilm.parent().unwrap()).unwrap();
+        tiny_gguf(&minilm, "bert");
 
         assert_eq!(resolve_vision_model(&shard1).unwrap(), shard1);
         let resolved = resolve_vision_model(&exl3_dir).unwrap();
         assert_eq!(resolved.file_name().unwrap(), "Swift-Qwen3.8-00001-of-00002.gguf");
 
+        // with no Qwen GGUF beside the model, the embedding model is still never chosen
+        std::fs::remove_file(&shard1).unwrap();
+        std::fs::remove_file(&shard2).unwrap();
+        if let Ok(p) = resolve_vision_model(&exl3_dir) {
+            assert_ne!(p.file_name().unwrap(), "all-MiniLM-L6-v2-Q8_0.gguf");
+            assert!(is_qwen_gguf(&p), "{} is not a Qwen GGUF", p.display());
+        }
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// This machine's served EXL3 model resolves to a Qwen GGUF (STATUS 243: it had fallen to the MiniLM embedding model).
+    #[test]
+    #[ignore]
+    fn the_served_exl3_model_finds_qwen_metadata() {
+        let model = Path::new(r"J:\Models\Lygodactylus-Qwen3.8-Flash-Next-Uncensored-exl3-mixD18");
+        let p = resolve_vision_model(model).unwrap();
+        println!("vision metadata: {}", p.display());
+        assert!(is_qwen_gguf(&p));
+    }
+
+    /// A GGUF header with only `general.architecture` and no tensors.
+    fn tiny_gguf(path: &Path, arch: &str) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend(1u64.to_le_bytes()); // kv
+        let key = "general.architecture";
+        b.extend((key.len() as u64).to_le_bytes());
+        b.extend(key.as_bytes());
+        b.extend(8u32.to_le_bytes()); // string
+        b.extend((arch.len() as u64).to_le_bytes());
+        b.extend(arch.as_bytes());
+        std::fs::write(path, b).unwrap();
     }
 }

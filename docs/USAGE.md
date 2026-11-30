@@ -57,7 +57,7 @@ changes an answer; only the tail skip does.
 
 Pictures: the chat page's 📎 button (or drop / paste) attaches a picture or a text/code file; the API takes `image_url` parts (`data:image/...;base64,`). The picture
 encoder is `bin/strata-vision.exe` with `models/Qwen3.8-Flash-Next.mmproj-f16.gguf` (`SHADOWZERO_VISION_EXE` / `SHADOWZERO_MMPROJ` to point elsewhere); it needs ~1.8 GiB of
-free RAM above the floor while it runs (docs/STATUS.md, 2026-11-01).
+free RAM above the floor while it runs (docs/STATUS.md, 2026-11-01). It also reads the model's architecture and picture-grid layout from a Qwen3.8 GGUF: the served GGUF itself, else a Qwen GGUF beside an EXL3 directory, else `models/Qwen3.8-Flash-Next.vocab.gguf` (metadata only, ~11 MB, git-ignored; STATUS 243 says how it was made), or `SHADOWZERO_VISION_MODEL`. Without one, every picture fails with "the image grid is not rectangular".
 
 Open `http://127.0.0.1:8081/` for the chat UI and its Dashboard tab (`/#dash`; `/monitor` goes there) for the telemetry (CPU, GPU load, temperature,
 RAM, expert-cache hit rates, memory tiers).
