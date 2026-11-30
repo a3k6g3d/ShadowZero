@@ -2920,9 +2920,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     // the files the chat's write and edit calls changed (calls whose result is no error), newest last change first.  Only messages not
     // looked at yet are read; a chat that was replaced or cut short is read again from the start
-    let fileScan = { n: 0, last: null, files: new Map() };
+    let fileScan = { n: 0, last: null, chat: null, files: new Map() };
     function changedFiles(hist) {
-      if (hist.length < fileScan.n || (fileScan.n && hist[fileScan.n - 1] !== fileScan.last)) fileScan = { n: 0, last: null, files: new Map() };
+      // the same chat grown (also when it was read again from the server) goes on where it was
+      if (fileScan.chat !== currentChatId || hist.length < fileScan.n || (fileScan.n && !sameTurn(hist[fileScan.n - 1], fileScan.last))) fileScan = { n: 0, last: null, chat: currentChatId, files: new Map() };
       for (let i = fileScan.n; i < hist.length; i++) {
         const m = hist[i];
         if (m.role === 'assistant') {
@@ -3209,9 +3210,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     // ---- the open question stays reachable (STATUS 254): pinned above the input box whenever the chat's own card is scrolled out of view, until
     // you send something, hide it, or another chat is shown
-    let pinnedAsk = null;
+    let pinnedAsk = null, pinnedCard = null;   // the chat's own card, kept so a scroll does not search a long chat for it
     function pinQuestion(f) {
       pinnedAsk = f && f.question ? f : null;
+      pinnedCard = null;
       const card = document.getElementById('pinned-ask-card');
       if (card) card.innerHTML = pinnedAsk ? finishCardHtml({ done: [], pending: [], question: pinnedAsk.question, options: pinnedAsk.options }) : '';
       drawPinned();
@@ -3233,8 +3235,11 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       const box = document.getElementById('pinned-ask');
       if (!box) return;
       if (!pinnedAsk) { box.hidden = true; return; }
-      const cards = messagesEl.querySelectorAll('.finish-card.open');
-      const card = cards[cards.length - 1];
+      if (!pinnedCard || !pinnedCard.isConnected) {
+        const cards = messagesEl.querySelectorAll('.finish-card.open');
+        pinnedCard = cards[cards.length - 1] || null;
+      }
+      const card = pinnedCard;
       let inView = false;
       if (card && card.offsetParent) {
         const view = messagesEl.getBoundingClientRect(), r = card.getBoundingClientRect();
