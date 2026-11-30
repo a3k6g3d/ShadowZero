@@ -447,6 +447,32 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .sug input { margin-top: 0.2rem; }
 
     /* Browser pane */
+    /* the side panel of a wide window (STATUS 255): the plan (pinned notes), the files this chat changed, the context; never beside the browser preview */
+    #run-pane, #run-pane-btn { display: none; }
+    @media (min-width: 1350px) {
+      #run-pane-btn { display: inline-flex; }
+      body.browser-open #run-pane-btn { display: none; }
+      body.view-chat.run-pane-on:not(.browser-open) #run-pane { display: flex; }
+    }
+    #run-pane { flex-direction: column; gap: 0.7rem; width: 300px; flex: none; min-height: 0; overflow-y: auto; padding: 0.9rem 0.8rem; border-left: 1px solid var(--border); background: var(--bg); box-sizing: border-box; font-size: 0.83rem; }
+    .rp-card { background: var(--surface); border: 1px solid var(--border); border-radius: 0.65rem; padding: 0.6rem 0.75rem; min-width: 0; flex: none; }
+    .rp-head { display: flex; align-items: center; gap: 0.35rem; font-weight: 600; margin-bottom: 0.35rem; }
+    .rp-head > span:first-child { margin-right: auto; }
+    .rp-btn { background: none; border: 1px solid transparent; border-radius: 0.35rem; color: var(--text-muted); font: inherit; font-weight: 400; font-size: 0.76rem; padding: 0.08rem 0.4rem; cursor: pointer; }
+    .rp-btn:hover { color: var(--text); border-color: var(--border); }
+    .rp-muted { color: var(--text-muted); font-weight: 400; font-size: 0.78rem; }
+    .rp-plan { max-height: 42vh; overflow-y: auto; overflow-wrap: anywhere; line-height: 1.5; }
+    .rp-plan :is(h1, h2, h3, h4) { font-size: 0.86rem; margin: 0.4rem 0 0.2rem; }
+    .rp-plan :is(ul, ol) { padding-left: 1.1rem; margin: 0.2rem 0; }
+    .rp-plan p { margin: 0.25rem 0; }
+    #rp-files { list-style: none; margin: 0; padding: 0; max-height: 28vh; overflow-y: auto; }
+    #rp-files li { display: flex; gap: 0.5rem; padding: 0.1rem 0; }
+    #rp-files .rp-file { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.79rem; }
+    #rp-files .rp-muted { margin-left: auto; flex: none; }
+    .rp-bar { height: 6px; border-radius: 3px; background: var(--surface-hover); overflow: hidden; margin: 0.15rem 0 0.35rem; }
+    #rp-ctx-fill { height: 100%; width: 0; background: var(--accent); }
+    #rp-ctx-fill.warn { background: var(--warning); }
+    #rp-ctx-fill.high { background: var(--danger); }
     #browser-pane { display: none; flex-direction: column; width: 46%; min-width: 320px; flex: none; border-left: 1px solid var(--border); background: var(--surface); min-height: 0; }
     body.view-chat.browser-open #browser-pane { display: flex; }
     .bp-head { display: flex; align-items: center; gap: 0.5rem; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border-subtle); font-size: 0.82rem; }
@@ -1769,6 +1795,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
               <span aria-hidden="true">🧊</span>
               <span>3D Viewer</span>
             </button>
+            <button type="button" class="menu-pill-btn" id="run-pane-btn" aria-pressed="false" onclick="setRunPaneOn(!runPaneOn)" title="Show or hide the side panel: plan, changed files and context">
+              <span aria-hidden="true">◧</span>
+              <span>Side panel</span>
+            </button>
             <!-- Regenerate -->
             <button type="button" class="menu-pill-btn" id="regen-btn" onclick="regenerateLast()" title="Throw the last reply away and ask again (with sampling on, the answer will differ). Not offered after a reply that used tools: they would run again.">
               <span>↻</span>
@@ -1789,6 +1819,22 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         </div>
       </div>
     </div>
+
+    <aside id="run-pane" aria-label="Plan, changed files and context of this chat">
+      <section class="rp-card">
+        <div class="rp-head"><span>Plan</span><button type="button" class="rp-btn" onclick="editPlanNotes()" title="Edit the pinned notes">Edit</button><button type="button" class="rp-btn" onclick="setRunPaneOn(false)" title="Close the side panel" aria-label="Close the side panel">✕</button></div>
+        <div id="rp-plan" class="rp-plan"></div>
+      </section>
+      <section class="rp-card">
+        <div class="rp-head"><span>Changed files</span><span id="rp-file-count" class="rp-muted"></span></div>
+        <ul id="rp-files"></ul>
+      </section>
+      <section class="rp-card">
+        <div class="rp-head"><span>Context</span><span id="rp-ctx-pct" class="rp-muted"></span></div>
+        <div class="rp-bar" aria-hidden="true"><div id="rp-ctx-fill"></div></div>
+        <div id="rp-ctx-note" class="rp-muted"></div>
+      </section>
+    </aside>
 
     <aside id="browser-pane">
       <div class="bp-head">
@@ -2789,7 +2835,83 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         (failedParts.length ? `; part(s) ${failedParts.join(', ')} could not be read` : '') + '.';
       return { name: 'extract', output: found.length ? headLine + '\n\n' + body : headLine + ' Nothing in it bears on: ' + q, is_error: false };
     }
+    // ---- the side panel (STATUS 255)
+    let runPaneOn = localStorage.getItem('shadow_run_pane') !== 'false';
+    function setRunPaneOn(on) {
+      runPaneOn = !!on;
+      localStorage.setItem('shadow_run_pane', runPaneOn);
+      showRunPane();
+    }
+    function showRunPane() {
+      document.body.classList.toggle('run-pane-on', runPaneOn);
+      const btn = document.getElementById('run-pane-btn');
+      if (btn) btn.setAttribute('aria-pressed', runPaneOn ? 'true' : 'false');
+      if (typeof drawPinned === 'function') drawPinned();
+    }
+    function drawPanePlan() {
+      const box = document.getElementById('rp-plan');
+      if (!box) return;
+      if (box.dataset.text === scratchpad) return;
+      box.dataset.text = scratchpad;
+      // a checklist's marks as boxes
+      const md = scratchpad.replace(/^(\s*(?:[-*]|\d+[.)])\s+)\[([ xX])\]/gm, (_, lead, mark) => lead + (mark === ' ' ? '☐' : '☑'));
+      box.innerHTML = scratchpad.trim() ? renderMarkdown(md) : '<span class="rp-muted">No pinned notes yet. ShadowZero keeps its plan here with its notes tool; Edit writes your own.</span>';
+    }
+    function editPlanNotes() {
+      if (!document.getElementById('notes-box').classList.contains('open')) toggleNotes();
+      document.getElementById('notes-text').focus();
+    }
+    // the files the chat's write and edit calls changed (calls whose result is no error), newest last change first.  Only messages not
+    // looked at yet are read; a chat that was replaced or cut short is read again from the start
+    let fileScan = { n: 0, last: null, files: new Map() };
+    function changedFiles(hist) {
+      if (hist.length < fileScan.n || (fileScan.n && hist[fileScan.n - 1] !== fileScan.last)) fileScan = { n: 0, last: null, files: new Map() };
+      for (let i = fileScan.n; i < hist.length; i++) {
+        const m = hist[i];
+        if (m.role === 'assistant') {
+          const calls = parseToolCallsFromText(messageText(m));
+          const results = [];
+          for (let t = i + 1; results.length < calls.length && t < hist.length && hist[t].role === 'tool'; t++) results.push(messageText(hist[t]));
+          if (results.length < calls.length && i + 1 + results.length >= hist.length) break;   // results still to come: look again later
+          calls.forEach((c, k) => {
+            const path = String((c.arguments || {}).path || (c.arguments || {}).file || '');
+            if (!path || !['edit', 'write'].includes(toolKind(c.name)) || results[k] === undefined) return;
+            if (/^(error|Skipped:|Cancelled)|user denied this tool/i.test(unwrapToolResponse(results[k]).replace(/^\(output #\d+\)\s*/, ''))) return;
+            const key = path.replace(/\//g, '\\').toLowerCase();
+            const times = (fileScan.files.get(key)?.times || 0) + 1;
+            fileScan.files.delete(key);
+            fileScan.files.set(key, { path, times });
+          });
+        }
+        fileScan.n = i + 1;
+        fileScan.last = m;
+      }
+      return Array.from(fileScan.files.values()).reverse();
+    }
+    const PANE_FILES = 40;
+    function drawPaneFiles() {
+      const list = document.getElementById('rp-files');
+      if (!list) return;
+      const files = changedFiles(history);
+      const html = files.slice(0, PANE_FILES).map(f => `<li title="${escapeHtml(f.path)}"><span class="rp-file">${escapeHtml(baseName(f.path))}</span>${f.times > 1 ? `<span class="rp-muted">${f.times} edits</span>` : ''}</li>`).join('')
+        + (files.length > PANE_FILES ? `<li class="rp-muted">and ${files.length - PANE_FILES} more</li>` : '')
+        || '<li class="rp-muted">None in this chat yet.</li>';
+      if (list.dataset.html !== html) { list.dataset.html = html; list.innerHTML = html; }
+      document.getElementById('rp-file-count').textContent = files.length ? String(files.length) : '';
+    }
+    function drawPaneContext(info) {
+      const fill = document.getElementById('rp-ctx-fill');
+      if (!fill) return;
+      fill.style.width = (info.used > 0 ? info.pct : 0) + '%';
+      fill.className = info.level === 'ok' ? '' : info.level;
+      document.getElementById('rp-ctx-pct').textContent = info.used > 0 ? `${info.pct}%` : '';
+      document.getElementById('rp-ctx-note').textContent = (info.used > 0 ? info.label.replace(/^Ctx: \d+% \(|\)$/g, '') + ' tokens. ' : 'Measured with the next reply. ') +
+        (!autoRollover ? 'The automatic new page is off.' : selfCtxActive() ? 'A new page at about 97% of the prompt budget.'
+          : pageBreakOn ? 'A new page of this chat at 90%.' : 'A new chat with your notes at 90%.');
+    }
+    function drawRunPane() { drawPanePlan(); drawPaneFiles(); }
     function renderNotes() {
+      drawPanePlan();
       const t = document.getElementById('notes-text');
       if (document.activeElement !== t) t.value = scratchpad;
       const hint = document.getElementById('notes-hint');
@@ -4760,6 +4882,7 @@ void main() {
       renderTray();
       updateCtxPill(null);
       unpinQuestion();
+      drawRunPane();
       messagesEl.innerHTML = welcomeHTML;
       timingInfo.textContent = '';
       switchView('chat');
@@ -4809,6 +4932,7 @@ void main() {
       btn.title = info.title;
       btn.classList.toggle('warn', info.level === 'warn');
       btn.classList.toggle('high', info.level === 'high');
+      drawPaneContext(info);
     }
 
     function openRolloverSettings() {
@@ -5591,6 +5715,7 @@ void main() {
             // save each step as it lands, so the phone (or another tab) showing this chat sees the
             // tool results now instead of when the whole task ends (the "session" event, liveSync)
             await saveCurrent();
+            drawRunPane();
             if (interruptedBatch) { timingInfo.textContent = interruptPending ? 'Interrupted to send your message' : 'Generation stopped by user'; break; }
             // the status was given: the task ends here (no further model step)
             if (finished) break;
@@ -5749,6 +5874,7 @@ void main() {
         scrollToBottom(false);
       }
       if (!stale) { foldTurns(resume ? 0 : dt, true); scrollToBottom(false); }
+      drawRunPane();
       if (!stale) saveCurrent();
       remoteRun(runChat, false);
       sendBtn.textContent = 'Send';
@@ -6608,6 +6734,7 @@ void main() {
       offerContinueIfStopped();
       messagesEl.scrollTop = messagesEl.scrollHeight;
       pinFromHistory();
+      drawRunPane();
       timingInfo.textContent = '';
       if (!(opts && opts.keepView)) switchView('chat');
       renderChatList();
@@ -6736,6 +6863,7 @@ void main() {
       }
       foldTurns();
       pinFromHistory();
+      drawRunPane();
       if (near) messagesEl.scrollTop = messagesEl.scrollHeight;
     }
     // ---- the phone as a remote (remote.rs): the server passes the phone's messages to the newest
@@ -7776,6 +7904,8 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
     }
 
     document.body.classList.toggle('view-chat', currentView === 'chat');
+    showRunPane();
+    drawRunPane();
     // (the old #monitor link: the Process Monitor became part of the Dashboard)
     if (['#dash', '#settings', '#monitor'].includes(window.location.hash)) switchView(window.location.hash === '#settings' ? 'settings' : 'dash');
 
