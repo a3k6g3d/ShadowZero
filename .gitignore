@@ -39,3 +39,4 @@ models/mtp-basalt-ft1/*.bin
 # install scratch and one-off logs
 /tools/jdk_install*.log
 /screenshot-tool-render.png
+/clients/android/dist/

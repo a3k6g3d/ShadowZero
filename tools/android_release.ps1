@@ -32,7 +32,10 @@ try {
 
 $out = "$app\app\build\outputs\apk\release"
 $version = (Get-Content "$out\output-metadata.json" -Raw | ConvertFrom-Json).elements[0].versionName
-$signed = "$out\ShadowZero-$version.apk"
+# the signed copy goes outside the build folder: the next build empties that one
+$dist = "$app\dist"
+New-Item -ItemType Directory -Force $dist | Out-Null
+$signed = "$dist\ShadowZero-Remote-$version.apk"
 Write-Host "Signing with $KeyStore (the password is not shown as you type):"
 & $apksigner sign --ks $KeyStore --ks-key-alias $Alias --v4-signing-enabled false --out $signed "$out\app-release-unsigned.apk"
 if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
