@@ -1598,10 +1598,27 @@ const SURV_STALE_ROUNDS: u64 = 250;
 // Calibrated relative check cost curve on PCIe-streamed MoE (empirical mixD18 verify pass: [28.0..52.1] ms across t=1..8).
 const SURV_SHAPE: [f64; DP_MAX_T + 1] = [0.0, 0.92, 1.00, 1.13, 1.24, 1.38, 1.49, 1.60, 1.72];
 
+// Online logistic ConfidenceStopper constants (top1 logit(p) + top1-top2 margin + Lagrangian lambda).
+const LOG_INIT_BIAS: f64 = -0.20;
+const LOG_INIT_MARGIN: f64 = 0.25;
+const LOG_INIT_LOGIT_P: f64 = 0.20;
+const LOG_INIT_H0: f64 = 4.0;
+const LOG_INIT_H1: f64 = 16.0;
+const LOG_INIT_H2: f64 = 16.0;
+const LOG_CURV_DECAY: f64 = 0.985;
+const LOG_WEIGHT_DECAY: f64 = 0.005;
+const LOG_POS_PRIOR_BASE: f64 = 0.78;
+const LOG_POS_PRIOR_STEP: f64 = 0.99;
+const LOG_POS_PRIOR_N: f64 = 2.0;
+const LOG_POS_DECAY: f64 = 0.93;
+const LOG_TOT_DECAY: f64 = 0.96;
+const LOG_LAM_DECAY: f64 = 0.90;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SurvivalMode {
     Off,
     Cost,
+    Logistic,
     Threshold(f64),
 }
 
@@ -1623,6 +1640,8 @@ impl SurvivalMode {
             || t.eq_ignore_ascii_case("true")
         {
             Self::Cost
+        } else if t.eq_ignore_ascii_case("logistic") || t.eq_ignore_ascii_case("conf") {
+            Self::Logistic
         } else if let Ok(tau) = t.parse::<f64>() {
             if tau > 0.0 && tau < 1.0 {
                 Self::Threshold(tau)
@@ -1639,9 +1658,8 @@ impl SurvivalMode {
     }
 }
 
-/// DSpine-inspired per-(position, probability-bin) conditional acceptance calibrator (`arXiv:2609.36173` / `sps.py` adapted for single-slot DFlash 2).
-/// Maintains empirical acceptance priors per draft slot and quantized selector probability bin, computes monotonic cumulative survival probabilities,
-/// and chooses the dynamic chain length `k` via cost-adjusted expected throughput (`SurvivalMode::Cost`) or a cumulative survival cutoff (`Threshold(tau)`).
+/// DSpine-inspired per-(position, probability-bin) conditional acceptance calibrator (`arXiv:2609.36173` / `sps.py` adapted for single-slot DFlash 2),
+/// plus an online `(logit(p), top1-top2 margin)` diagonal-Hessian logistic + Lagrangian `lambda` mode (`SurvivalMode::Logistic`).
 #[derive(Clone)]
 struct SurvivalCalibrator {
     ok: [[f64; SURV_BINS]; SURV_POS],
@@ -1651,6 +1669,17 @@ struct SurvivalCalibrator {
     cost_last: [u64; DP_MAX_T + 1],
     rounds: u64,
     k_hist: [u64; DP_MAX_T],
+    w_bias: f64,
+    w_margin: f64,
+    w_logit_p: f64,
+    h0: f64,
+    h1: f64,
+    h2: f64,
+    pos_hits: [f64; SURV_POS],
+    pos_trials: [f64; SURV_POS],
+    tot_hits: f64,
+    tot_trials: f64,
+    lambda: f64,
 }
 
 static SURV_CAL_GREEDY: std::sync::OnceLock<std::sync::Mutex<SurvivalCalibrator>> = std::sync::OnceLock::new();
@@ -1666,6 +1695,17 @@ impl SurvivalCalibrator {
             cost_last: [0; DP_MAX_T + 1],
             rounds: 0,
             k_hist: [0; DP_MAX_T],
+            w_bias: LOG_INIT_BIAS,
+            w_margin: LOG_INIT_MARGIN,
+            w_logit_p: LOG_INIT_LOGIT_P,
+            h0: LOG_INIT_H0,
+            h1: LOG_INIT_H1,
+            h2: LOG_INIT_H2,
+            pos_hits: [0.0; SURV_POS],
+            pos_trials: [0.0; SURV_POS],
+            tot_hits: 0.0,
+            tot_trials: 0.0,
+            lambda: 0.0,
         }
     }
 
@@ -1695,6 +1735,26 @@ impl SurvivalCalibrator {
         let b = Self::bin(p_raw);
         let prior = (p_raw as f64).clamp(0.05, 0.99);
         ((self.ok[pos][b] + SURV_PRIOR_N * prior) / (self.cnt[pos][b] + SURV_PRIOR_N)).clamp(0.01, 0.999)
+    }
+
+    #[inline]
+    fn pos_prior_prob(&self, pos: usize) -> f64 {
+        let pos = pos.min(SURV_POS - 1);
+        let p_base = (LOG_POS_PRIOR_N * LOG_POS_PRIOR_BASE + self.tot_hits) / (LOG_POS_PRIOR_N + self.tot_trials);
+        let prior_k = (p_base * LOG_POS_PRIOR_STEP.powi(pos as i32)).clamp(0.05, 0.99);
+        ((LOG_POS_PRIOR_N * prior_k + self.pos_hits[pos]) / (LOG_POS_PRIOR_N + self.pos_trials[pos])).clamp(0.01, 0.999)
+    }
+
+    #[inline]
+    fn logistic_cond_prob(&self, pos: usize, p_raw: f32, margin_raw: f32) -> f64 {
+        if p_raw <= 0.0 {
+            return self.pos_prior_prob(pos);
+        }
+        let p = (p_raw as f64).clamp(1e-5, 1.0 - 1e-5);
+        let lp = (p / (1.0 - p)).ln().clamp(-6.0, 10.0);
+        let mg = (margin_raw as f64).clamp(0.0, 12.0);
+        let z = (self.w_bias + self.w_margin * mg + self.w_logit_p * lp).clamp(-20.0, 20.0);
+        (1.0 / (1.0 + (-z).exp())).clamp(0.01, 0.999)
     }
 
     fn freshness(&self, t: usize) -> f64 {
@@ -1768,7 +1828,7 @@ impl SurvivalCalibrator {
         out
     }
 
-    fn pick_len(&self, mode: SurvivalMode, probs: &[f32]) -> (usize, f64) {
+    fn pick_len(&self, mode: SurvivalMode, probs: &[f32], margins: &[f32]) -> (usize, f64) {
         if probs.is_empty() {
             return (0, 1.0);
         }
@@ -1776,7 +1836,11 @@ impl SurvivalCalibrator {
         let mut surv = [0.0f64; SURV_POS];
         let mut prev = 1.0f64;
         for i in 0..m {
-            let s = (prev * self.cond_prob(i, probs[i])).min(prev);
+            let p_i = match mode {
+                SurvivalMode::Logistic => self.logistic_cond_prob(i, probs[i], margins.get(i).copied().unwrap_or(0.0)),
+                _ => self.cond_prob(i, probs[i]),
+            };
+            let s = (prev * p_i).min(prev);
             surv[i] = s;
             prev = s;
         }
@@ -1796,6 +1860,38 @@ impl SurvivalCalibrator {
                 }
                 (best_k, surv[best_k - 1])
             }
+            SurvivalMode::Logistic => {
+                let costs = self.monotone_costs();
+                let lam = if self.lambda > 0.0 {
+                    self.lambda
+                } else {
+                    let mut best = 1.0 / costs[1].max(1e-6);
+                    let mut ep = 1.0;
+                    let mut pp = 1.0;
+                    for k in 1..=m {
+                        pp *= self.pos_prior_prob(k - 1);
+                        ep += pp;
+                        let c = costs[(1 + k).min(DP_MAX_T)];
+                        if c > 1e-6 {
+                            best = best.max(ep / c);
+                        }
+                    }
+                    best
+                };
+                let c0 = costs[1];
+                let mut e = 1.0;
+                let mut best_k = 1usize;
+                let mut best_val = f64::NEG_INFINITY;
+                for k in 1..=m {
+                    e += surv[k - 1];
+                    let val = e - lam * (costs[(1 + k).min(DP_MAX_T)] - c0);
+                    if val > best_val {
+                        best_val = val;
+                        best_k = k;
+                    }
+                }
+                (best_k, surv[best_k - 1])
+            }
             SurvivalMode::Threshold(tau) => {
                 let mut k = 1usize;
                 while k < m && surv[k] >= tau {
@@ -1807,7 +1903,7 @@ impl SurvivalCalibrator {
         }
     }
 
-    fn observe(&mut self, probs: &[f32], accepted: usize, t_neural: usize, round_ms: f64, record_cost: bool) {
+    fn observe(&mut self, probs: &[f32], margins: &[f32], accepted: usize, t_neural: usize, round_ms: f64, record_cost: bool) {
         self.rounds += 1;
         if !probs.is_empty() {
             self.k_hist[probs.len().min(DP_MAX_T - 1)] += 1;
@@ -1822,13 +1918,39 @@ impl SurvivalCalibrator {
                 break;
             }
         }
+        let obs = (accepted + 1).min(probs.len()).min(SURV_POS);
+        for (k, &p_raw) in probs.iter().enumerate().take(obs) {
+            let y = if k < accepted { 1.0 } else { 0.0 };
+            self.pos_hits[k] = LOG_POS_DECAY * self.pos_hits[k] + y;
+            self.pos_trials[k] = LOG_POS_DECAY * self.pos_trials[k] + 1.0;
+            self.tot_hits = LOG_TOT_DECAY * self.tot_hits + y;
+            self.tot_trials = LOG_TOT_DECAY * self.tot_trials + 1.0;
+            if p_raw <= 0.0 {
+                continue;
+            }
+            let p = (p_raw as f64).clamp(1e-5, 1.0 - 1e-5);
+            let lp = (p / (1.0 - p)).ln().clamp(-6.0, 10.0);
+            let mg = (margins.get(k).copied().unwrap_or(0.0) as f64).clamp(0.0, 12.0);
+            let z = (self.w_bias + self.w_margin * mg + self.w_logit_p * lp).clamp(-20.0, 20.0);
+            let pk = 1.0 / (1.0 + (-z).exp());
+            let err = y - pk;
+            let var = (pk * (1.0 - pk)).max(0.05);
+            self.h0 = LOG_CURV_DECAY * self.h0 + var;
+            self.h1 = LOG_CURV_DECAY * self.h1 + var * mg * mg;
+            self.h2 = LOG_CURV_DECAY * self.h2 + var * lp * lp;
+            self.w_bias = (self.w_bias + err / (self.h0 + 2.0)).clamp(-4.0, 4.0);
+            self.w_margin = (self.w_margin + (err * mg - LOG_WEIGHT_DECAY * self.w_margin) / (self.h1 + 4.0)).clamp(0.0, 4.0);
+            self.w_logit_p = (self.w_logit_p + (err * lp - LOG_WEIGHT_DECAY * self.w_logit_p) / (self.h2 + 4.0)).clamp(0.0, 4.0);
+        }
         if record_cost && round_ms > 0.0 && self.rounds > 1 {
             let t = t_neural.clamp(1, DP_MAX_T);
+            let mut eff_ms: Option<f64> = None;
             if self.cost_n[t] >= 2.0 {
                 let sample = round_ms.clamp(self.cost[t] * 0.5, self.cost[t] * 1.8);
                 self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * sample;
                 self.cost_n[t] += 1.0;
                 self.cost_last[t] = self.rounds;
+                eff_ms = Some(sample);
             } else {
                 let has_anchor = (1..=DP_MAX_T).any(|u| u != t && self.cost_n[u] >= 2.0);
                 let extreme_vs_anchor = has_anchor && {
@@ -1840,19 +1962,33 @@ impl SurvivalCalibrator {
                         if round_ms < self.cost[t] * 0.6 {
                             // First sample was a cold warmup spike (>1.67x slower than this warm sample); replace it without promoting to settled.
                             self.cost[t] = round_ms;
+                            eff_ms = Some(round_ms);
                         } else if round_ms > self.cost[t] * 1.8 {
                             // Second sample was an isolated stall; clamp gently and keep bucket unsettled.
                             let clamped = self.cost[t] * 1.8;
                             self.cost[t] = (1.0 - SURV_COST_ALPHA) * self.cost[t] + SURV_COST_ALPHA * clamped;
+                            eff_ms = Some(clamped);
                         } else {
                             self.cost[t] = 0.5 * self.cost[t] + 0.5 * round_ms;
                             self.cost_n[t] += 1.0;
+                            eff_ms = Some(round_ms);
                         }
                     } else {
                         self.cost[t] = round_ms;
                         self.cost_n[t] = 1.0;
+                        eff_ms = Some(round_ms);
                     }
                     self.cost_last[t] = self.rounds;
+                }
+            }
+            if let Some(ems) = eff_ms {
+                if ems > 0.0 {
+                    let rate = (accepted + 1) as f64 / ems;
+                    self.lambda = if self.lambda > 0.0 {
+                        LOG_LAM_DECAY * self.lambda + (1.0 - LOG_LAM_DECAY) * rate
+                    } else {
+                        rate
+                    };
                 }
             }
         }
@@ -2966,12 +3102,13 @@ fn answer<'c>(
             } else {
                 false
             };
-            let (draft, round_kind, neural_probs, neural_dist) = if use_lookup {
+            let (draft, round_kind, neural_probs, neural_margins, neural_dist) = if use_lookup {
                 spec_n.3 += 1;
                 let t = 1 + repeat.len();
-                (repeat, RoundKind::Lookup { t, match_len }, None, None)
+                (repeat, RoundKind::Lookup { t, match_len }, None, None, None)
             } else if has_df {
                 let mut d_probs: Option<Vec<f32>> = None;
+                let mut d_margins: Option<Vec<f32>> = None;
                 let mut d_dist: Option<NeuralDist> = None;
                 let mut end_surv: Option<f64> = None;
                 let draft_cap = if surv_mode != SurvivalMode::Off { surv_cap.min(rem) } else { k_neural };
@@ -2990,7 +3127,7 @@ fn answer<'c>(
                     );
                     if !sd.tokens.is_empty() {
                         let k_pick = if surv_mode != SurvivalMode::Off {
-                            let (kp, s_end) = surv_cal.pick_len(surv_mode, &sd.max_probs);
+                            let (kp, s_end) = surv_cal.pick_len(surv_mode, &sd.max_probs, &sd.margins);
                             end_surv = Some(s_end);
                             kp
                         } else {
@@ -3005,20 +3142,24 @@ fn answer<'c>(
                         };
                         sd.tokens.truncate(k_pick);
                         sd.max_probs.truncate(k_pick);
+                        sd.margins.truncate(k_pick);
                         sd.cands.truncate(k_pick);
                         sd.q.truncate(k_pick);
                         d_probs = Some(sd.max_probs);
+                        d_margins = Some(sd.margins);
                         d_dist = Some((sd.cands, sd.q));
                     }
                     sd.tokens
                 } else if surv_mode != SurvivalMode::Off {
-                    let (mut dt, mut dp) = sess.dflash_draft_scored(next, draft_cap);
+                    let (mut dt, mut dp, mut dm) = sess.dflash_draft_scored(next, draft_cap);
                     if !dt.is_empty() {
-                        let (k_pick, s_end) = surv_cal.pick_len(surv_mode, &dp);
+                        let (k_pick, s_end) = surv_cal.pick_len(surv_mode, &dp, &dm);
                         dt.truncate(k_pick);
                         dp.truncate(k_pick);
+                        dm.truncate(k_pick);
                         end_surv = Some(s_end);
                         d_probs = Some(dp);
+                        d_margins = Some(dm);
                     }
                     dt
                 } else {
@@ -3053,7 +3194,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk, d_probs, d_dist)
+                (d, rk, d_probs, d_margins, d_dist)
             } else if has_mtp {
                 let mut d = sess.mtp_draft(next, k_neural, spec_min_p);
                 let t_mtp = 1 + d.len();
@@ -3083,7 +3224,7 @@ fn answer<'c>(
                         }
                     }
                 }
-                (d, rk, None, None)
+                (d, rk, None, None, None)
             } else if let Some(sd) = suffix_drafter.as_ref() {
                 let (d, m_len) = sd.propose_with_min(k_lookup_max, 3);
                 let mut d = d;
@@ -3091,11 +3232,11 @@ fn answer<'c>(
                     d = lookup(&hist, k_neural);
                 }
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: m_len.max(2) }, None, None)
+                (d, RoundKind::Lookup { t, match_len: m_len.max(2) }, None, None, None)
             } else {
                 let d = lookup(&hist, k_neural);
                 let t = 1 + d.len();
-                (d, RoundKind::Lookup { t, match_len: 3 }, None, None)
+                (d, RoundKind::Lookup { t, match_len: 3 }, None, None, None)
             };
             let draft_s = t_d.elapsed().as_secs_f64();
             spec_t[0] += draft_s;
@@ -3211,7 +3352,8 @@ fn answer<'c>(
                 let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
                 let accepted = keep - 1;
                 if let Some(ref np) = neural_probs {
-                    surv_cal.observe(np, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
+                    let nm = neural_margins.as_deref().unwrap_or(&[]);
+                    surv_cal.observe(np, nm, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
                 }
                 match round_kind {
                     RoundKind::Lookup { t, match_len } => {
@@ -3231,7 +3373,8 @@ fn answer<'c>(
             } else if let Some(ref np) = neural_probs {
                 let round_ms = (draft_s + verify_s + rollback_s) * 1e3;
                 let accepted = keep - 1;
-                surv_cal.observe(np, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
+                let nm = neural_margins.as_deref().unwrap_or(&[]);
+                surv_cal.observe(np, nm, accepted.min(np.len()), 1 + np.len(), round_ms, matches!(round_kind, RoundKind::Neural { .. }));
             }
             if let Some(dir) = df_dump_topk_dir() {
                 if !outs_top.is_empty() {
@@ -3287,9 +3430,14 @@ fn answer<'c>(
         let req_hist: Vec<u64> = surv_cal.k_hist.iter().zip(surv_hist0.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
         let mono = surv_cal.monotone_costs();
         let costs: Vec<String> = (1..=1 + surv_cap).map(|t| format!("t{t}:{:.1}", mono[t])).collect();
+        let log_extra = if surv_mode == SurvivalMode::Logistic {
+            format!(" log=(b={:.2} m={:.2} lp={:.2} lam={:.4})", surv_cal.w_bias, surv_cal.w_margin, surv_cal.w_logit_p, surv_cal.lambda)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "shadowzero serve: survival: mode={:?} cap={} req_k_hist={:?} total_k_hist={:?} cost_ms=[{}]",
-            surv_mode, surv_cap, req_hist, surv_cal.k_hist, costs.join(" ")
+            "shadowzero serve: survival: mode={:?} cap={} req_k_hist={:?} total_k_hist={:?} cost_ms=[{}]{}",
+            surv_mode, surv_cap, req_hist, surv_cal.k_hist, costs.join(" "), log_extra
         );
         surv_cal.save_global(surv_sampled);
     }
@@ -3792,15 +3940,17 @@ OUTPUT{k} {}
     fn survival_calibrator_adapts_by_pos_and_cost_and_cuts_before_threshold() {
         let mut cal = SurvivalCalibrator::new();
         let low_probs = [0.55f32; 5];
+        let low_margins = [0.3f32; 5];
         let high_probs = [0.97f32, 0.96, 0.95, 0.94, 0.92];
+        let high_margins = [4.0f32; 5];
 
         // Seed realistic PCIe verify timings so Cost mode weighs marginal gain vs marginal verify ms
         for _ in 0..6 {
-            cal.observe(&high_probs[..3], 3, 4, 34.0, true);
+            cal.observe(&high_probs[..3], &high_margins[..3], 3, 4, 34.0, true);
         }
         // Repeatedly reject position 1 in the 0.50..0.60 bin without updating unreached positions 2..4
         for _ in 0..16 {
-            cal.observe(&low_probs, 1, 6, 39.0, true);
+            cal.observe(&low_probs, &low_margins, 1, 6, 39.0, true);
         }
         assert!(cal.cond_prob(1, 0.55) < 0.25, "repeatedly rejected bin should drop well below raw 0.55");
         assert!(
@@ -3808,20 +3958,22 @@ OUTPUT{k} {}
             "unreached positions past accepted=1 must keep prior 0.55"
         );
 
-        let (k_low, _) = cal.pick_len(SurvivalMode::Cost, &low_probs);
-        let (k_high, _) = cal.pick_len(SurvivalMode::Cost, &high_probs);
+        let (k_low, _) = cal.pick_len(SurvivalMode::Cost, &low_probs, &low_margins);
+        let (k_high, _) = cal.pick_len(SurvivalMode::Cost, &high_probs, &high_margins);
         assert!(k_low < k_high && k_low <= 2, "low confidence should pick short k ({k_low}), high confidence should extend ({k_high})");
         assert_eq!(k_high, 5, "high confidence chain should extend to cap k=5");
 
         // Threshold(0.35): s[0]=0.95, s[1]=0.855, s[2]=0.855*0.40=0.342 < 0.35 -> cuts before pos 2
         let fresh = SurvivalCalibrator::new();
-        let (k_thr, s_end) = fresh.pick_len(SurvivalMode::Threshold(0.35), &[0.95, 0.90, 0.40, 0.90]);
+        let (k_thr, s_end) = fresh.pick_len(SurvivalMode::Threshold(0.35), &[0.95, 0.90, 0.40, 0.90], &high_margins[..4]);
         assert_eq!(k_thr, 2, "cumulative threshold must stop before pos 2 drops survival below 0.35");
         assert!(s_end >= 0.35);
 
         assert_eq!(SurvivalMode::parse(None), SurvivalMode::Cost);
         assert_eq!(SurvivalMode::parse(Some("0")), SurvivalMode::Off);
         assert_eq!(SurvivalMode::parse(Some("off")), SurvivalMode::Off);
+        assert_eq!(SurvivalMode::parse(Some("logistic")), SurvivalMode::Logistic);
+        assert_eq!(SurvivalMode::parse(Some("conf")), SurvivalMode::Logistic);
         assert_eq!(SurvivalMode::parse(Some("0.35")), SurvivalMode::Threshold(0.35));
 
         // Logit-spaced bins separate high-tail probabilities 0.92 and 0.995
@@ -3851,9 +4003,9 @@ OUTPUT{k} {}
         // Outlier clamp: a 400 ms spike on a settled 34 ms bucket cannot jump past 38 ms
         let mut clamped = SurvivalCalibrator::new();
         for _ in 0..4 {
-            clamped.observe(&high_probs[..3], 3, 4, 34.0, true);
+            clamped.observe(&high_probs[..3], &high_margins[..3], 3, 4, 34.0, true);
         }
-        clamped.observe(&high_probs[..3], 3, 4, 400.0, true);
+        clamped.observe(&high_probs[..3], &high_margins[..3], 3, 4, 400.0, true);
         assert!(clamped.cost[4] < 38.0, "outlier spike should be clamped, got {}", clamped.cost[4]);
 
         // Stale aging: old 70 ms entries aged 2,000 rounds do not pin live t6=46 ms / t2=32 ms at 67 ms
@@ -3874,51 +4026,85 @@ OUTPUT{k} {}
     #[test]
     fn survival_calibrator_guards_cold_warmup_outliers() {
         let high_probs = [0.97f32, 0.96, 0.95, 0.94, 0.92];
+        let high_margins = [4.0f32; 5];
 
         // 1. Round 1 cold warmup pass must not record cost; two subsequent warm passes settle cleanly.
         let mut r1 = SurvivalCalibrator::new();
-        r1.observe(&high_probs, 5, 6, 177.0, true);
+        r1.observe(&high_probs, &high_margins, 5, 6, 177.0, true);
         assert_eq!(r1.cost_n[6], 0.0, "round 1 must skip cost recording");
-        r1.observe(&high_probs, 5, 6, 46.0, true);
-        r1.observe(&high_probs, 5, 6, 48.0, true);
+        assert_eq!(r1.lambda, 0.0, "round 1 must skip lambda update");
+        r1.observe(&high_probs, &high_margins, 5, 6, 46.0, true);
+        r1.observe(&high_probs, &high_margins, 5, 6, 48.0, true);
         assert_eq!(r1.cost_n[6], 2.0);
         assert!((r1.cost[6] - 47.0).abs() < 1e-6, "expected settled 47.0 ms, got {}", r1.cost[6]);
 
         // 2. Cold first sample after round 1 (no settled anchor) gets replaced by warm samples and does not lock out k=5.
         let mut cold_first = SurvivalCalibrator::new();
         cold_first.rounds = 1;
-        cold_first.observe(&high_probs, 5, 6, 177.0, true);
+        cold_first.observe(&high_probs, &high_margins, 5, 6, 177.0, true);
         assert_eq!(cold_first.cost_n[6], 1.0);
-        cold_first.observe(&high_probs, 5, 6, 46.0, true);
+        cold_first.observe(&high_probs, &high_margins, 5, 6, 46.0, true);
         assert_eq!(cold_first.cost_n[6], 1.0, "cold spike replacement must not promote bucket to settled");
         assert!((cold_first.cost[6] - 46.0).abs() < 1e-6);
-        cold_first.observe(&high_probs, 5, 6, 48.0, true);
+        cold_first.observe(&high_probs, &high_margins, 5, 6, 48.0, true);
         assert_eq!(cold_first.cost_n[6], 2.0);
         assert!(cold_first.cost[6] < 50.0, "expected < 50 ms after recovery, got {}", cold_first.cost[6]);
-        let (k, _) = cold_first.pick_len(SurvivalMode::Cost, &high_probs);
+        let (k, _) = cold_first.pick_len(SurvivalMode::Cost, &high_probs, &high_margins);
         assert_eq!(k, 5, "warmed calibrator should allow k=5");
 
-        // 3. Anchored unsettled outlier: settled t=4,5 block 177 ms outlier on unsettled t=6.
+        // 3. Anchored unsettled outlier: settled t=4,5 block 177 ms outlier on unsettled t=6 and leave lambda uncorrupted.
         let mut anchored = SurvivalCalibrator::new();
         anchored.rounds = 10;
         for _ in 0..3 {
-            anchored.observe(&high_probs[..3], 3, 4, 34.0, true);
-            anchored.observe(&high_probs[..4], 4, 5, 41.0, true);
+            anchored.observe(&high_probs[..3], &high_margins[..3], 3, 4, 34.0, true);
+            anchored.observe(&high_probs[..4], &high_margins[..4], 4, 5, 41.0, true);
         }
-        anchored.observe(&high_probs, 5, 6, 177.0, true);
+        let lam_before = anchored.lambda;
+        anchored.observe(&high_probs, &high_margins, 5, 6, 177.0, true);
         assert_eq!(anchored.cost_n[6], 0.0, "extreme outlier relative to settled anchor must be ignored");
+        assert!((anchored.lambda - lam_before).abs() < 1e-12, "extreme outlier must not change lambda");
         let mono = anchored.monotone_costs();
         assert!(mono[6] < 55.0, "anchored monotone cost for t=6 must stay < 55 ms, got {:?}", mono);
-        let (k_anch, _) = anchored.pick_len(SurvivalMode::Cost, &high_probs);
+        let (k_anch, _) = anchored.pick_len(SurvivalMode::Cost, &high_probs, &high_margins);
         assert_eq!(k_anch, 5, "anchored calibrator must keep k=5");
 
         // 4. Second-sample stall: warm first sample followed by 177 ms stall stays < 55 ms and unsettled.
         let mut stall = SurvivalCalibrator::new();
         stall.rounds = 1;
-        stall.observe(&high_probs, 5, 6, 46.0, true);
-        stall.observe(&high_probs, 5, 6, 177.0, true);
+        stall.observe(&high_probs, &high_margins, 5, 6, 46.0, true);
+        stall.observe(&high_probs, &high_margins, 5, 6, 177.0, true);
         assert_eq!(stall.cost_n[6], 1.0, "isolated second-sample stall must keep bucket unsettled");
         assert!(stall.cost[6] < 55.0, "second-sample stall must be clamped below 55 ms, got {}", stall.cost[6]);
+    }
+
+    #[test]
+    fn survival_calibrator_logistic_uses_margin_and_lagrangian_lambda() {
+        let mut cal = SurvivalCalibrator::new();
+        let hi_probs = [0.97f32, 0.96, 0.95, 0.94, 0.92];
+        let hi_margins = [4.5f32, 4.0, 3.8, 3.5, 3.2];
+        let lo_probs = [0.65f32; 5];
+        let lo_margins = [0.2f32; 5];
+
+        // Warm up with realistic mixD18 round timings (~32..44 ms).
+        for _ in 0..8 {
+            cal.observe(&hi_probs, &hi_margins, 5, 6, 44.0, true);
+            cal.observe(&lo_probs[..2], &lo_margins[..2], 0, 3, 31.0, true);
+        }
+        assert!(cal.lambda > 0.05 && cal.lambda < 0.25, "expected realistic tok/ms lambda, got {}", cal.lambda);
+
+        // Higher logit margin at fixed probability strictly raises logistic acceptance prediction.
+        let p_narrow = cal.logistic_cond_prob(1, 0.75, 0.2);
+        let p_wide = cal.logistic_cond_prob(1, 0.75, 4.0);
+        assert!(p_wide > p_narrow, "wider logit margin must predict higher survival: wide={p_wide} narrow={p_narrow}");
+
+        // Equal top-1 prob (0.75) with wide vs narrow margin yields longer vs shorter k under Lagrangian cost.
+        let same_probs = [0.75f32; 5];
+        let narrow_margins = [0.15f32; 5];
+        let wide_margins = [5.0f32; 5];
+        let (k_narrow, s_narrow) = cal.pick_len(SurvivalMode::Logistic, &same_probs, &narrow_margins);
+        let (k_wide, s_wide) = cal.pick_len(SurvivalMode::Logistic, &same_probs, &wide_margins);
+        assert!(k_wide > k_narrow, "wide margin should extend k further than narrow margin: k_wide={k_wide} k_narrow={k_narrow}");
+        assert!(s_narrow > 0.0 && s_wide > 0.0);
     }
 
     #[test]

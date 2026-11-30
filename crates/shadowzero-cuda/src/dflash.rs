@@ -63,6 +63,7 @@ pub struct DfTensor {
 pub struct SampledDraft {
     pub tokens: Vec<u32>,
     pub max_probs: Vec<f32>,
+    pub margins: Vec<f32>,
     pub cands: Vec<[u32; TOP_K]>,
     pub q: Vec<[f32; TOP_K]>,
 }
@@ -104,11 +105,11 @@ pub struct DfObserveCache {
 }
 
 /// Contiguous byte layout inside `DflashBufs::draft_pack`:
-/// `[out: 2 * BLOCK] [cand: BLOCK * TOP_K] [walk_q: BLOCK * TOP_K]` (in 4-byte words).
+/// `[out: 3 * BLOCK] [cand: BLOCK * TOP_K] [walk_q: BLOCK * TOP_K]` (in 4-byte words).
 pub const PACK_OUT_OFF: usize = 0;
-pub const PACK_CAND_OFF: usize = 2 * BLOCK * 4;
-pub const PACK_WALK_Q_OFF: usize = (2 * BLOCK + BLOCK * TOP_K) * 4;
-pub const PACK_TOTAL_BYTES: usize = (2 * BLOCK + 2 * BLOCK * TOP_K) * 4;
+pub const PACK_CAND_OFF: usize = 3 * BLOCK * 4;
+pub const PACK_WALK_Q_OFF: usize = (3 * BLOCK + BLOCK * TOP_K) * 4;
+pub const PACK_TOTAL_BYTES: usize = (3 * BLOCK + 2 * BLOCK * TOP_K) * 4;
 
 /// The drafter's activations (BLOCK rows each unless said).
 pub struct DflashBufs<'c> {

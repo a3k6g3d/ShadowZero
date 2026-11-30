@@ -336,7 +336,7 @@ impl<'a, 'c, 'm> SessApi<'a, 'c, 'm> {
     pub fn dflash_draft(&mut self, next: u32, k: usize, min_p: f32) -> Vec<u32> {
         both!(self, s => s.dflash_draft(next, k, min_p), h => h.lease_b().dflash_draft(next, k, min_p))
     }
-    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>) {
+    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
         both!(self, s => s.dflash_draft_scored(next, k), h => h.lease_b().dflash_draft_scored(next, k))
     }
     pub fn dflash_draft_sampled(&mut self, next: u32, k: usize, opts: shadowzero_cuda::dflash::DraftSampleOpts) -> shadowzero_cuda::dflash::SampledDraft {

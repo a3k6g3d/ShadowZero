@@ -2988,6 +2988,8 @@ extern "C" __global__ void df_top16(const float* logits, unsigned int vocab, uns
 //   unary[e][c] + < pred[p_e] * hp[e], succ[cand[e][c]] >,   p_0 = anchor, p_e = the token chosen for slot e - 1,
 // and takes the best.  One block of 512 threads (a warp a candidate); out[e] = the token chosen, out[slots + e] = the
 // float bits of its probability among the 16 (softmax of the scores).
+// Candidate walk inside the device (no host hop, `df_walk` / `df_walk_p`): follows the greedy path across the
+// slots and writes each slot's token id, its softmax probability, and its top1-top2 logit margin (`3 * slots` u32s).
 static __device__ __forceinline__ void df_walk_impl(const unsigned int* cand, const float* unary, const float* hp, const unsigned short* pred,
                                                     const unsigned short* succ, unsigned int anchor, unsigned int slots, unsigned int rank,
                                                     unsigned int* out) {
@@ -3009,11 +3011,14 @@ static __device__ __forceinline__ void df_walk_impl(const unsigned int* cand, co
         if (threadIdx.x == 0) {
             unsigned int best = 0;
             for (unsigned int c = 1; c < 16; ++c) if (score[c] > score[best]) best = c;
+            float second = -1e30f;
+            for (unsigned int c = 0; c < 16; ++c) if (c != best && score[c] > second) second = score[c];
             ptok = cand[e * 16 + best];
             out[e] = ptok;
             float z = 0.0f;
             for (unsigned int c = 0; c < 16; ++c) z += expf(score[c] - score[best]);
             out[slots + e] = __float_as_uint(1.0f / z);
+            out[2 * slots + e] = __float_as_uint(fmaxf(score[best] - second, 0.0f));
         }
         __syncthreads();
     }
@@ -3126,9 +3131,11 @@ extern "C" __global__ void df_walk_sample_p(const unsigned int* cand, const floa
                     }
                 }
             }
+            float margin = fmaxf((score[ord[0]] - score[ord[1]]) * inv, 0.0f);
             ptok = cand[e * 16 + chosen];
             out[e] = ptok;
             out[slots + e] = __float_as_uint(max_q_raw);
+            out[2 * slots + e] = __float_as_uint(margin);
         }
         __syncthreads();
     }

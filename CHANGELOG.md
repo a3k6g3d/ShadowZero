@@ -2,6 +2,16 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.95] — 2026-11-30
+### Added / Measured
+- **Online `(logit(p), margin)` Logistic Stopping (`SHADOWZERO_DF_SURVIVAL=logistic|conf`) in [`forward.cu`](kernels/forward.cu), [`dflash.rs`](crates/shadowzero-cuda/src/dflash.rs), [`session_dflash.rs`](crates/shadowzero-cuda/src/session_dflash.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Updated `df_walk_impl` and `df_walk_sample_p` to emit each slot's top-1 minus top-2 logit margin alongside its token ID and probability inside a `3 * BLOCK` `draft_pack` layout (`SampledDraft::margins`, `dflash_draft_scored` returning `(tokens, probs, margins)`).
+  - Added `SurvivalMode::Logistic` fitting online diagonal-Hessian logistic weights over `(1, logit(p), margin)` with Hierarchical Empirical Bayes priors (`pos_prior_prob`) and Lagrangian net gain `E[tokens] - lambda * (cost(k) - cost(0))` (inspired by `enwove/flyx` `ConfidenceStopper`).
+  - **Strict A-B-B-A Benchmark (`mixD18`, `--gpus 0,1 --ctx 65536 --ram-tier-gib 36`, 3 Greedy + 4 Focused prompts):**
+    - `Cost` (`SHADOWZERO_DF_SURVIVAL=cost`): Greedy `90.23` / `88.50` (**`89.36 tok/s`**), Focused `68.59` / `66.30` (**`67.44 tok/s`**).
+    - `Logistic` (`SHADOWZERO_DF_SURVIVAL=logistic`): Greedy `87.46` / `87.83` (**`87.65 tok/s`**, **`-1.92%`**), Focused `70.29` / `67.68` (**`68.99 tok/s`**, **`+2.29%`**).
+    - Kept `SurvivalMode::Cost` as default and `SHADOWZERO_DF_SURVIVAL=logistic` as an opt-in mode.
+
 ## [0.1.94] — 2026-11-29
 ### Changed
 - **Empirical `SURV_SHAPE` Calibration ([`engine.rs`](crates/shadowzero-serve/src/engine.rs)):**

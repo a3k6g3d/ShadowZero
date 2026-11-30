@@ -426,7 +426,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     /// everything before it, 16 candidates a slot from the main model's head, and the selector's best path.  Empty
     /// without features for every position so far.
     pub fn dflash_draft(&mut self, next: u32, k: usize, min_p: f32) -> Vec<u32> {
-        let (toks, probs) = self.dflash_draft_scored(next, k);
+        let (toks, probs, _margins) = self.dflash_draft_scored(next, k);
         // the chain stops after a draft the selector is less sure of than min_p (that draft is kept)
         let mut out = Vec::with_capacity(toks.len());
         for (tok, p) in toks.into_iter().zip(probs) {
@@ -438,13 +438,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         out
     }
 
-    /// Up to `k` (at most `BLOCK - 1`) `(tokens, selector_probs)` without `min_p` truncation (for survival-based truncation).
-    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>) {
+    /// Up to `k` (at most `BLOCK - 1`) `(tokens, selector_probs, logit_margins)` without `min_p` truncation (for survival-based truncation).
+    pub fn dflash_draft_scored(&mut self, next: u32, k: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
         if let Some(p) = self.peer.as_mut() {
             return p.dflash_draft_scored(next, k);
         }
         let sd = self.dflash_draft_inner(next, k, None);
-        (sd.tokens, sd.max_probs)
+        (sd.tokens, sd.max_probs, sd.margins)
     }
 
     /// Probabilistic temperature-scaled block draft + per-slot top-16 candidate distribution (for lossless rejection sampling).
@@ -461,7 +461,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         k: usize,
         sample: Option<DraftSampleOpts>,
     ) -> SampledDraft {
-        let empty = || SampledDraft { tokens: vec![], max_probs: vec![], cands: vec![], q: vec![] };
+        let empty = || SampledDraft { tokens: vec![], max_probs: vec![], margins: vec![], cands: vec![], q: vec![] };
         let n = self.tokens.len();
         let Some(df) = self.dflash.as_ref() else { return empty() };
         let k = k.min(BLOCK - 1).min(self.cap.saturating_sub(n + 1));
@@ -553,6 +553,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         let mut toks = Vec::with_capacity(k);
         let mut probs = Vec::with_capacity(k);
+        let mut margins = Vec::with_capacity(k);
         let (mut cands, mut q_rows) = (Vec::new(), Vec::new());
         let word_at = |buf: &[u8], idx: usize| -> u32 {
             let off = idx * 4;
@@ -566,6 +567,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             for e in 0..k {
                 toks.push(word_at(&pack[PACK_OUT_OFF..], e));
                 probs.push(f32::from_bits(word_at(&pack[PACK_OUT_OFF..], slots + e)).clamp(0.0, 1.0));
+                margins.push(f32::from_bits(word_at(&pack[PACK_OUT_OFF..], 2 * slots + e)).max(0.0));
             }
             cands.reserve(k);
             q_rows.reserve(k);
@@ -581,11 +583,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 q_rows.push(qrow);
             }
         } else {
-            let mut out = [0u8; 2 * BLOCK * 4];
-            self.download(out_ptr, &mut out[..2 * slots * 4]);
+            let mut out = [0u8; 3 * BLOCK * 4];
+            self.download(out_ptr, &mut out[..3 * slots * 4]);
             for e in 0..k {
                 toks.push(word_at(&out, e));
                 probs.push(f32::from_bits(word_at(&out, slots + e)).clamp(0.0, 1.0));
+                margins.push(f32::from_bits(word_at(&out, 2 * slots + e)).max(0.0));
             }
         }
         if prof {
@@ -623,6 +626,6 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 eprintln!("dflash: per draft round after {rounds} rounds: {}", line.join("; "));
             }
         }
-        SampledDraft { tokens: toks, max_probs: probs, cands, q: q_rows }
+        SampledDraft { tokens: toks, max_probs: probs, margins, cands, q: q_rows }
     }
 }
