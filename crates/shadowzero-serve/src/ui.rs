@@ -889,6 +889,13 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .msg-act:hover, .msg-act:focus-visible { color: var(--text); border-color: var(--border); background: var(--surface-hover); outline: none; }
     .msg-act.confirm { color: var(--warning); border-color: var(--warning); }
     .msg-act[disabled] { opacity: 0.4; cursor: default; }
+    /* while a run goes: what it is doing now, the step and the time (STATUS 252); the Stop button is the input box's */
+    #activity-bar { display: flex; align-items: center; gap: 0.55rem; max-width: 820px; width: 100%; margin: 0 auto 0.45rem; padding: 0.35rem 0.75rem; box-sizing: border-box; border: 1px solid var(--border); border-radius: 0.6rem; background: var(--surface); font-size: 0.82rem; }
+    #activity-bar[hidden] { display: none; }
+    #activity-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #activity-meta { margin-left: auto; flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .act-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+    @media (prefers-reduced-motion: no-preference) { .act-dot { animation: pulseSoft 1.4s ease-in-out infinite; } }
     /* after a run that was stopped: carry on from where it is */
     /* in the messages' centred column, under the replies' text (it sat at the window's left edge, STATUS 251) */
     .run-actions { display: flex; align-items: center; gap: 0.6rem; width: 100%; max-width: 820px; box-sizing: border-box; margin: 0.1rem auto 0.9rem; padding-left: 36px; font-size: 0.82rem; color: var(--text-muted); }
@@ -1650,6 +1657,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         </div>
         <div id="queue-bar" aria-live="polite"></div>
         <div id="attach-tray"></div>
+        <div id="activity-bar" hidden><span class="act-dot" aria-hidden="true"></span><span id="activity-label" aria-live="polite"></span><span id="activity-meta"></span></div>
         <div class="input-box">
           <input type="file" id="file-input" multiple hidden>
           <button type="button" class="attach-btn" id="attach-btn" title="Attach text or code files (or drop / paste them)" aria-label="Attach files" onclick="document.getElementById('file-input').click()">📎</button>
@@ -1940,6 +1948,51 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       updateScrollBtn();
     }
 
+    // ---- what the run is doing now (STATUS 252): one line above the input box while a run goes
+    let activity = null;   // {label, detail, since, runStart, steps}
+    const ACTIVITY_VERBS = { cmd: 'Running a command', read: 'Reading', edit: 'Editing', write: 'Writing', search: 'Searching', web: 'Searching the web', fetch: 'Fetching', recall: 'Recalling', collapse: 'Collapsing earlier messages', notes: 'Updating the notes', vault: 'Using the notes vault', other: 'Using a tool' };
+    function activityStart() {
+      const now = performance.now();
+      activity = { label: 'Starting', detail: '', since: now, runStart: now, steps: 0 };
+      activityDraw();
+      return activity;
+    }
+    function activitySet(label) {
+      if (!activity || activity.label === label) return;
+      activity.label = label;
+      activity.detail = '';
+      activity.since = performance.now();
+      activityDraw();
+    }
+    // a tool call starts: counted as a step, named by what it acts on
+    function activityTool(tc) {
+      if (!activity) return;
+      activity.steps++;
+      const [verb, target] = toolStep(tc);
+      const kind = toolKind(tc.name), words = ACTIVITY_VERBS[kind] || ACTIVITY_VERBS.other;
+      const what = target || (kind === 'cmd' || kind === 'other' ? verb : '');
+      activity.label = '';
+      activitySet(what ? `${words}: ${what}` : words);
+    }
+    // only the run that started it may take it down (a stopped run can still be unwinding)
+    function activityEnd(run) { if (!run || activity === run) { activity = null; activityDraw(); } }
+    function clockText(ms) {
+      const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, two = n => String(n).padStart(2, '0');
+      return h ? `${h}:${two(m)}:${two(t % 60)}` : `${m}:${two(t % 60)}`;
+    }
+    function activityDraw() {
+      const bar = document.getElementById('activity-bar');
+      if (!bar) return;
+      bar.hidden = !activity;
+      if (!activity) return;
+      const now = performance.now();
+      const label = document.getElementById('activity-label');
+      if (label.textContent !== activity.label) { label.textContent = activity.label; label.title = activity.label; }
+      document.getElementById('activity-meta').textContent = [activity.detail, activity.steps ? `step ${activity.steps}` : '',
+        clockText(now - activity.since), `run ${clockText(now - activity.runStart)}`].filter(Boolean).join(' \u00b7 ');
+    }
+    setInterval(() => { if (activity) activityDraw(); }, 1000);
+
     function stopGeneration(e) {
       if (e) {
         if (typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -1962,6 +2015,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       sendBtn.disabled = false;
       inputEl.focus();
       timingInfo.textContent = stepBusy ? 'Stopping current step...' : 'Generation stopped by user';
+      if (stepBusy) activitySet('Stopping'); else activityEnd();
     }
 
     function toggleThinkBlock(el) {
@@ -4776,6 +4830,7 @@ void main() {
       stopBtn.style.display = 'flex';
       currentAbortController = new AbortController();
       const stepSignal = currentAbortController.signal;
+      const runActivity = activityStart();
       const sentAtts = attachments.slice();
       if (!resume) {
       inputEl.value = '';
@@ -4836,6 +4891,7 @@ void main() {
         while (cut > 0 && history[cut] && history[cut].role === 'tool') cut--;
         if (cut < (ctxSnapshot ? ctxSnapshot.upto : 0) + 2) return performRollover(reason);
         msgContent.innerHTML = '<span class="reading-note">The context is full: starting a new page in this chat (summarizing the chat so far)...</span><span class="cursor-blink"></span>';
+        activitySet('Starting a new page: summarizing the chat');
         const t0 = performance.now();
         let line = await takeSnapshot(currentAbortController ? currentAbortController.signal : undefined, { cut, scale: 0.55 });
         if (chatEpoch !== runEpoch) return;
@@ -4966,6 +5022,7 @@ void main() {
         if (toolsEnabled && availableTools.length === 0) await loadTools();
         if (!nudgeMsgs.length && shouldSnapshot()) {
           msgContent.innerHTML = '<span class="reading-note">Condensing older messages into a state snapshot...</span><span class="cursor-blink"></span>';
+          activitySet('Condensing older messages');
           const sn = await takeSnapshot(currentAbortController ? currentAbortController.signal : undefined);
           if (chatEpoch !== runEpoch) break;
           if (sn) { timingInfo.textContent = sn; bubbleEl.insertBefore(pageDivider(ctxSnapshot.upto), msgContent); saveCurrent(); }
@@ -4991,6 +5048,7 @@ void main() {
           requestBody.tools = requestTools();
         }
 
+        activitySet(loopTurns === 1 ? 'Reading your message' : 'Reading tool output');
         try {
           const response = await fetch('/v1/chat/completions', {
             method: 'POST',
@@ -5053,6 +5111,7 @@ void main() {
                 ? `<div style="margin-top:0.35rem; font-size:0.8rem; color:var(--tool-text); opacity:0.88;">⚡ Preparing tool call${tcName ? ` (<strong>${escapeHtml(tcName)}</strong>)` : ''}...</div>`
                 : '';
               msgContent.innerHTML = (cleanStream ? renderMarkdown(cleanStream) : '') + pendingBadge + '<span class="cursor-blink"></span>';
+              activitySet(pendingBadge ? 'Preparing a tool call' : 'Writing the reply');
               dirtyContent = false;
             }
             if (dirtyScroll) {
@@ -5102,6 +5161,7 @@ void main() {
                         const rn = msgContent.querySelector('.reading-note');
                         if (rn) rn.remove();
                       }
+                      activitySet('Thinking');
                       rawThinking += delta.reasoning_content;
                       dirtyThink = true;
                       dirtyScroll = true;
@@ -5310,6 +5370,7 @@ void main() {
               if (fin) result = { name: 'finish', output: fin.output, is_error: true };
               else {
                 toolCard.classList.add('running');
+                activityTool(tc);
                 result = await executeLocalTool(tc.name, tc.arguments, stepSignal);
               }
               if (chatEpoch !== runEpoch) { interruptedBatch = true; break; }
@@ -5529,6 +5590,7 @@ void main() {
       }
       isGenerating = false;
       stepBusy = false;
+      activityEnd(runActivity);
       currentAbortController = null;
       document.querySelectorAll('.msg-row.working, .tool-call-block.running').forEach(r => r.classList.remove('working', 'running'));
       if (!stale && !failed && !interruptPending && (hitStuck || timingInfo.textContent === 'Generation stopped by user')) {
@@ -5599,13 +5661,18 @@ void main() {
             ? `Reading your message: ${d.process.prefill_done} / ${d.process.prefill_total} tokens...`
             : 'Thinking...';
         }
+        if (activity && /^Reading/.test(activity.label) && d.process.busy && d.process.prefill_total > d.process.prefill_done) {
+          activity.detail = `${d.process.prefill_done} / ${d.process.prefill_total} tokens`;
+          activityDraw();
+        }
         modelState = d.process.state === 'loading' ? 'loading'
           : d.process.state === 'parked' ? 'parked' : 'ready';
         if (modelState === 'ready' && availableTools.length === 0) loadTools();
         if (modelState === 'ready' && !d.process.busy) warmPrompt(d.process.cached_tokens || 0);
         const [label, cls] = modelState === 'loading' ? ['Loading model...', 'loading']
           : modelState === 'parked' ? ['GPUs parked (media)', 'loading']
-          : d.process.busy ? ['Generating', 'busy'] : ['Ready', 'ready'];
+          : d.process.busy ? ['Generating', 'busy']
+          : isGenerating || stepBusy ? ['Working', 'busy'] : ['Ready', 'ready'];   // a tool runs on the page while the engine idles
         statusPill.textContent = label;
         statusPill.className = 'pill ' + cls;
         if (!isGenerating) {
