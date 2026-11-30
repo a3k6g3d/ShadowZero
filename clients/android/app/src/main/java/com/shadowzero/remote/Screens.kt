@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,9 +38,11 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -56,7 +59,7 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
     val thinking by model.thinking.collectAsState()
     val busy by model.busy.collectAsState()
     val err by model.error.collectAsState()
-    val status by model.status.collectAsState()
+    val runLine by model.runLine.collectAsState()
     val pcOpen by model.pcOpen.collectAsState()
     val restore by model.restore.collectAsState()
     val atts by model.attachments.collectAsState()
@@ -125,63 +128,75 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
     // the keyboard opening always reveals the composer (the user just tapped it to send), so it
     // scrolls wherever the reading was; new content only pulls the view down while following
     LaunchedEffect(imeVisible) { if (imeVisible && last >= 0) listState.scrollToItem(last, 1_000_000) }
-    LaunchedEffect(total, stream, thinking, err, status) {
+    // the run line coming or going changes the list's height, so it counts as a change too
+    LaunchedEffect(total, stream, thinking, err, runLine != null) {
         if (stick && last >= 0) listState.scrollToItem(last, 1_000_000)
     }
+    // a closing card's question stays above the input box while the card itself is out of view
+    // (the page's pinQuestion), until a message is sent, it is hidden, or another chat is opened
+    val askAt = remember(rendered) { openQuestionAt(rendered) }
+    val hiddenAsk by model.hiddenAsk.collectAsState()
+    val askMargin = with(LocalDensity.current) { 60.dp.roundToPx() }
+    val askInView by remember(askAt, askMargin) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            // nothing laid out yet: not known to be out of view
+            info.visibleItemsInfo.isEmpty() || info.visibleItemsInfo.any {
+                it.index == askAt && rowShowing(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset, askMargin)
+            }
+        }
+    }
+    val ask = askAt?.let { AskKey(epoch, it, rendered[it] as RenderItem.Finish) }
 
     CompositionLocalProvider(LocalMediaHost provides media) {
     Column(mod) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(rendered.size) { i ->
-                when (val it = rendered[i]) {
-                    is RenderItem.Text -> Bubble(
-                        it.who, it.text,
-                        bg = if (it.who == "You") MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant,
-                        images = it.images
-                    )
-                    is RenderItem.Thinking -> ThinkingCard(it.text, it.forSecs, false)
-                    is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
-                    is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
-                    is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
-                    is RenderItem.PageBreak -> PageDivider(it.at)
-                    // an answer button sends its text, as on the PC page; off while a run is going
-                    is RenderItem.Finish -> FinishCard(it, enabled = !busy) { answer -> model.send(answer) }
-                }
-            }
-            if (live) {
-                item {
-                    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
-                        // the live thinking card folds away on its own once the answer starts
-                        // streaming, the way the page closes its think block (ui.rs:3643)
-                        if (thinking.isNotBlank()) ThinkingCard(thinking, 0.0, stream.isEmpty())
-                        if (prose.isNotBlank()) Bubble("ShadowZero", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
-                        if (calling.isNotEmpty()) ToolCallLine(calling, "the call is still being written")
+        // the pinned question lies over the list instead of taking room from it: showing it cannot
+        // move the card into or out of view
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(rendered.size) { i ->
+                    when (val it = rendered[i]) {
+                        is RenderItem.Text -> Bubble(
+                            it.who, it.text,
+                            bg = if (it.who == "You") MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            images = it.images
+                        )
+                        is RenderItem.Thinking -> ThinkingCard(it.text, it.forSecs, false)
+                        is RenderItem.ToolCall -> ToolCallLine(it.name, it.args)
+                        is RenderItem.ToolResult -> ToolResultCard(it.text, it.error)
+                        is RenderItem.ToolGroup -> ToolGroupCard(it.header, it.steps, it.failed)
+                        is RenderItem.PageBreak -> PageDivider(it.at)
+                        // an answer button sends its text, as on the PC page; off while a run is going
+                        is RenderItem.Finish -> FinishCard(it, enabled = !busy) { answer -> model.send(answer) }
                     }
                 }
+                if (live) {
+                    item {
+                        Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(4.dp)) {
+                            // the live thinking card folds away on its own once the answer starts
+                            // streaming, the way the page closes its think block (ui.rs:3643)
+                            if (thinking.isNotBlank()) ThinkingCard(thinking, 0.0, stream.isEmpty())
+                            if (prose.isNotBlank()) Bubble("ShadowZero", prose, bg = MaterialTheme.colorScheme.secondaryContainer)
+                            if (calling.isNotEmpty()) ToolCallLine(calling, "the call is still being written")
+                        }
+                    }
+                }
+                err?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
             }
-            err?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-        }
-        // while the PC runs this chat and no words are streaming, say what it is doing: sending,
-        // reading the chat (with its progress), thinking, running a tool - the phone used to show
-        // nothing at all for the minute a long chat takes to read
-        if ((busy || status.isNotEmpty()) && !(live && status.isEmpty())) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                Text(status.ifEmpty { "Working..." }, style = MaterialTheme.typography.bodyMedium)
+            if (ask != null && runLine == null && !askInView && ask != hiddenAsk) {
+                PinnedQuestion(ask.card, Modifier.align(Alignment.BottomCenter), onHide = { model.hideAsk(ask) }) { answer -> model.send(answer) }
             }
         }
+        // while the PC runs this chat, say what it is doing: sending, reading the chat (with its
+        // progress), thinking, writing, running a tool, and for how long
+        runLine?.let { RunBar(it) }
         // the phone is a remote for the ShadowZero window on the PC (remote.rs): without that window
         // nothing can run, so say so plainly
         if (pcOpen == false) {
@@ -238,6 +253,43 @@ fun ChatScreen(model: ChatModel, api: Api, mod: Modifier) {
         }
     }
     MediaOverlays(media)
+    }
+}
+
+/** What the PC is doing in this chat, on one line (the page's activity bar): the label, cut short when it must be, then the step and
+ *  the times, counted up every second. */
+@Composable
+fun RunBar(line: RunLine) {
+    var now by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = android.os.SystemClock.elapsedRealtime()
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        Text(line.label, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f))
+        Text(runMeta(line, now), style = MaterialTheme.typography.labelSmall, maxLines = 1,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** The open question of a closing card, kept above the input box: its answer buttons and a way to hide it (nothing is sent). */
+@Composable
+fun PinnedQuestion(card: RenderItem.Finish, modifier: Modifier, onHide: () -> Unit, onAnswer: (String) -> Unit) {
+    Surface(
+        modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).heightIn(max = 240.dp),
+        shape = RoundedCornerShape(12.dp), shadowElevation = 6.dp
+    ) {
+        Box(Modifier.verticalScroll(rememberScrollState())) {
+            FinishCard(card.copy(done = emptyList(), pending = emptyList()), enabled = true, onHide = onHide, onAnswer = onAnswer)
+        }
     }
 }
 
@@ -361,7 +413,7 @@ fun PageDivider(at: Int) {
  *  answer.  Long press copies it. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun FinishCard(f: RenderItem.Finish, enabled: Boolean, onAnswer: (String) -> Unit) {
+fun FinishCard(f: RenderItem.Finish, enabled: Boolean, onHide: (() -> Unit)? = null, onAnswer: (String) -> Unit) {
     val light = MaterialTheme.colorScheme.surface.luminance() > 0.5f
     val good = if (light) androidx.compose.ui.graphics.Color(0xFF047857) else androidx.compose.ui.graphics.Color(0xFF34D399)
     val warn = if (light) androidx.compose.ui.graphics.Color(0xFFB45309) else androidx.compose.ui.graphics.Color(0xFFFBBF24)
@@ -396,7 +448,11 @@ fun FinishCard(f: RenderItem.Finish, enabled: Boolean, onAnswer: (String) -> Uni
             if (f.pending.isEmpty()) Text("Nothing was reported as left.", style = body) else Items(f.pending)
         }
         if (f.question.isNotEmpty()) {
-            Head("Needs your answer", muted)
+            if (onHide == null) Head("Needs your answer", muted)
+            else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Head("Needs your answer", muted) }
+                IconButton(onClick = onHide, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Close, "Hide the question") }
+            }
             Text(f.question, style = body, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 f.options.forEach { o -> OutlinedButton(onClick = { onAnswer(o) }, enabled = enabled) { Text(o) } }
@@ -448,8 +504,9 @@ fun copyHint(text: String, what: String): () -> Unit {
 @Composable
 fun ToolResultCard(text: String, error: Boolean) {
     var open by remember(text) { mutableStateOf(false) }
-    val shown = if (open) text else text.lineSequence().firstOrNull()?.take(90)
-        ?: text.take(90)
+    // a failed step says why while still folded
+    val why = remember(text, error) { if (error) errorLine(text) else "" }
+    val shown = if (open) text else why.ifEmpty { text.lineSequence().firstOrNull()?.take(90) ?: text.take(90) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -470,7 +527,9 @@ fun ToolResultCard(text: String, error: Boolean) {
             shown,
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = if (!open && why.isNotEmpty()) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis
         )
         MediaStrip(remember(text) { mediaPathsIn(text) })
     }
@@ -505,6 +564,11 @@ fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int)
                 color = if (failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+        // folded, each failed step still says why on a line of its own
+        if (!open && failed > 0) remember(steps) { failedLines(steps) }.forEach {
+            Text(it, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         if (open) for (s in steps) Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(2.dp)) {
             Text(
                 (if (s.name.isEmpty()) "tool result" else "Called ${s.name}") +
@@ -515,10 +579,10 @@ fun ToolGroupCard(header: String, steps: List<RenderItem.ToolStep>, failed: Int)
             if (s.args.isNotBlank()) Text(s.args, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             s.result?.let {
                 Text(
-                    it.lineSequence().firstOrNull()?.take(160) ?: it.take(160),
+                    if (s.error) errorLine(it) else it.lineSequence().firstOrNull()?.take(160) ?: it.take(160),
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (s.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

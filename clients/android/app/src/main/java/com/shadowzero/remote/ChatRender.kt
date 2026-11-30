@@ -733,22 +733,7 @@ fun mergeHistories(serverRaw: JsonArray, phone: List<Msg>): Pair<JsonArray, Int>
     } to k
 }
 
-// ---- what the phone shows while a reply is on its way, and files attached to a message
-
-/** The line under the chat while a step waits for its first word, from `/v1/telemetry`'s
- *  `process` (the page writes the same "Reading your message: x / y tokens", ui.rs applyTelemetry):
- *  a long chat is read for a minute or more before anything streams, and without this the phone
- *  looked frozen.  The counts are the engine's, not this request's alone: while another window's
- *  request is being read they are that one's, which is why the queue is named too. */
-fun readingStatus(busy: Boolean, done: Long, total: Long, queued: Int): String {
-    val line = when {
-        busy && total > 0 && done < total ->
-            "Reading your message: %,d / %,d tokens (%d%%)".format(done, total, (done * 100 / total).toInt())
-        busy && total > 0 -> "Thinking..."
-        else -> "Waiting for the PC..."
-    }
-    return if (queued > 0) "$line  ($queued waiting in line)" else line
-}
+// ---- files attached to a message
 
 /** The page's limits for attachments (ui.rs MAX_FILE_BYTES, MAX_ATTACH_CHARS, MAX_PICTURE_PIXELS). */
 const val MAX_FILE_BYTES = 256 * 1024

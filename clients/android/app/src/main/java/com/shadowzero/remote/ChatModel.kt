@@ -9,6 +9,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -35,8 +39,8 @@ data class Msg(
  * Now a message goes to the server (`POST /v1/remote/send`), which hands it to the chat window
  * open on the PC; that window runs it exactly as if it had been typed there and saves every step.
  * The phone shows the chat by following the events (live reply pieces, saved turns, the run's
- * start and end, whether a window is open) and asks the PC's status for the waiting line.  With
- * no window open on the PC the phone says so and keeps what was typed.
+ * start and end, whether a window is open) and asks the PC's status for the line that says what
+ * it is doing.  With no window open on the PC the phone says so and keeps what was typed.
  */
 class ChatModel(private val api: Api, private val app: Application, private val settings: Settings) : ViewModel() {
 
@@ -53,8 +57,8 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     val thinking: StateFlow<String> = _thinking
     private val _thinkingStart = MutableStateFlow(0L)
     val thinkingStart: StateFlow<Long> = _thinkingStart
-    /** The PC is running this chat now (from the `run` events): the Stop button and the waiting
-     *  line show while it is. */
+    /** The PC is running this chat now (from the `run` events): the Stop button and the line that
+     *  says what it is doing show while it is. */
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy
     private val _error = MutableStateFlow<String?>(null)
@@ -66,10 +70,17 @@ class ChatModel(private val api: Api, private val app: Application, private val 
      *  newest message on opening a chat without yanking the view when a turn is saved. */
     private val _epoch = MutableStateFlow(0)
     val epoch: StateFlow<Int> = _epoch
-    /** What the PC is doing when no words are streaming: sending, reading the chat (with its
-     *  progress), thinking, how many requests wait in line. */
-    private val _status = MutableStateFlow("")
-    val status: StateFlow<String> = _status
+    /** What the phone knows of the run besides the words (sending, stopping, where the reply is,
+     *  the engine's reading progress, when the run began). */
+    private val _facts = MutableStateFlow(RunFacts())
+    /** The line above the input box while the PC runs this chat (or a message is on its way to
+     *  it): null otherwise. */
+    private val _run = MutableStateFlow<RunLine?>(null)
+    val runLine: StateFlow<RunLine?> = _run
+    /** The closing card whose pinned question the user hid. */
+    private val _hiddenAsk = MutableStateFlow<AskKey?>(null)
+    val hiddenAsk: StateFlow<AskKey?> = _hiddenAsk
+    fun hideAsk(key: AskKey) { _hiddenAsk.value = key }
     /** Is a ShadowZero window open on the PC (null until known): without one nothing can run. */
     private val _pcOpen = MutableStateFlow<Boolean?>(null)
     val pcOpen: StateFlow<Boolean?> = _pcOpen
@@ -96,6 +107,21 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     private var projectId: String? = null
     private var sending = false
 
+    private fun now() = android.os.SystemClock.elapsedRealtime()
+
+    init {
+        // one place turns what is known into the line above the input box
+        viewModelScope.launch {
+            val saved = _msgs.map { it.lastOrNull()?.role to savedSteps(it) }.distinctUntilChanged()
+            combine(_busy, saved, _stream, _thinking, _facts) { busy, (lastRole, steps), stream, thinking, facts ->
+                if (!busy && !facts.sending) null
+                else Triple(runNow(facts, thinking, stream, lastRole), if (facts.sending) 0 else stepNow(steps, facts, stream), facts.startedAt)
+            }.collect { next ->
+                _run.value = next?.let { (doing, step, start) -> nextRunLine(_run.value, doing, step, start, now()) }
+            }
+        }
+    }
+
     /** Send a message (with the picked files) through the PC window.  An empty message with no
      *  files asks the PC to continue the chat from where it stands. */
     fun send(text: String) {
@@ -119,7 +145,8 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         }
         sending = true
         _error.value = null
-        _status.value = "Sending to the PC..."
+        // a message sent while no run is going begins one
+        _facts.update { it.copy(sending = true, startedAt = if (_busy.value) it.startedAt else now()) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val ack = api.remoteSend(body)
@@ -131,31 +158,40 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 if (ack["queued"]?.jsonPrimitive?.booleanOrNull == true)
                     _error.value = "The PC is still answering; your message is queued and goes next."
                 _busy.value = true
+                _facts.update { it.copy(sending = false) }
                 watchStatus()
             } catch (e: ApiException) {
                 if (e.code == 409 && e.message.contains("closed")) _pcOpen.value = false
                 _error.value = serverMessage(e)
                 _restore.value = text
-                _status.value = ""
+                sendFailed()
             } catch (e: Exception) {
                 _error.value = explain(e)
                 _restore.value = text
-                _status.value = ""
+                sendFailed()
             } finally {
                 sending = false
+                _facts.update { it.copy(sending = false) }
             }
         }
+    }
+
+    private fun sendFailed() {
+        if (!_busy.value) _facts.update { it.copy(startedAt = 0) }
     }
 
     /** Stop the run on the PC (the window's own Stop). */
     fun stop() {
         val sid = sessionId ?: return
+        _facts.update { it.copy(stopping = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 api.remoteStop(sid)
             } catch (e: ApiException) {
+                _facts.update { it.copy(stopping = false) }
                 _error.value = serverMessage(e)
             } catch (e: Exception) {
+                _facts.update { it.copy(stopping = false) }
                 _error.value = explain(e)
             }
         }
@@ -213,7 +249,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     }
 
     private fun clearLive() {
-        _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L; _status.value = ""
+        _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L; _facts.value = RunFacts()
     }
 
     /** A new chat's id, chosen here so the phone knows the chat before the PC first saves it (the
@@ -221,12 +257,12 @@ class ChatModel(private val api: Api, private val app: Application, private val 
     private fun newChatId(): String =
         "c" + java.lang.Long.toHexString(System.currentTimeMillis()) + java.lang.Integer.toHexString((Math.random() * 4096).toInt())
 
-    // ---- following the PC: the waiting line while it runs this chat
+    // ---- following the PC: how far it has read while it runs this chat
 
     private var statusJob: Job? = null
 
-    /** While the PC runs this chat and no words are streaming, ask its status once a second and
-     *  say what it is doing (reading the chat with its progress, thinking, the queue). */
+    /** While the PC runs this chat and no words are streaming, ask its status once a second: how
+     *  far it has read the chat, whether the engine is busy, how many requests wait in line. */
     private fun watchStatus() {
         if (statusJob?.isActive == true) return
         statusJob = viewModelScope.launch(Dispatchers.IO) {
@@ -236,21 +272,20 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                         val p = api.telemetry().jsonObject["process"]?.jsonObject
                         if (p != null) {
                             fun n(k: String) = p[k]?.jsonPrimitive?.longOrNull ?: 0L
-                            val b = p["busy"]?.jsonPrimitive?.booleanOrNull == true
-                            if (_busy.value && _stream.value.isEmpty() && _thinking.value.isEmpty())
-                                _status.value = if (b) readingStatus(true, n("prefill_done"), n("prefill_total"), n("queued").toInt())
-                                                else "The PC is running a tool or saving..."
+                            val engine = EngineNow(
+                                p["busy"]?.jsonPrimitive?.booleanOrNull == true,
+                                n("prefill_done"), n("prefill_total"), n("queued").toInt()
+                            )
+                            _facts.update { it.copy(engine = engine) }
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (_: Exception) {
                     }
-                } else if (_status.value.isNotEmpty()) {
-                    _status.value = ""
                 }
                 delay(1000)
             }
-            _status.value = ""
+            _facts.update { it.copy(engine = null) }
         }
     }
 
@@ -261,7 +296,7 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             _pcOpen.value = st["host"]?.jsonPrimitive?.booleanOrNull == true
             val running = st["running"]?.jsonPrimitive?.booleanOrNull == true
             _busy.value = running
-            if (running) watchStatus() else if (!sending) _status.value = ""
+            if (running) watchStatus() else if (!sending) _facts.value = RunFacts()
         } catch (_: Exception) {
         }
     }
@@ -398,6 +433,8 @@ class ChatModel(private val api: Api, private val app: Application, private val 
         syncGen++
         syncJob?.cancel()
         syncJob = null
+        // what happens while nothing is watched is not known: the run seen so far may have ended and another begun
+        _facts.update { RunFacts(sending = it.sending) }
     }
 
     private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
@@ -421,9 +458,15 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                     viewModelScope.launch(Dispatchers.IO) { refreshState(); reloadOpen() }
                 } else {
                     val running = (ev["running"] as? JsonPrimitive)?.booleanOrNull == true
-                    _busy.value = running
-                    if (running) watchStatus()
-                    else viewModelScope.launch(Dispatchers.IO) { reloadOpen() }
+                    if (running) {
+                        _facts.update { if (it.startedAt == 0L) it.copy(startedAt = now()) else it }
+                        _busy.value = true
+                        watchStatus()
+                    } else {
+                        _busy.value = false
+                        _facts.update { RunFacts(sending = it.sending) }
+                        viewModelScope.launch(Dispatchers.IO) { reloadOpen() }
+                    }
                 }
             }
             "live" -> {
@@ -432,12 +475,13 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                     "start" -> {
                         liveSeq++
                         _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                        _facts.update { it.copy(phase = ReplyPhase.WRITING, engine = null, stopping = false) }
                         _busy.value = true
                         watchStatus()
                     }
-                    "end" -> {} // the saved turn replaces the live row when the PC saves it
+                    // the saved turn replaces the live row when the PC saves it, after it has run the reply's tools
+                    "end" -> _facts.update { it.copy(phase = ReplyPhase.DONE, engine = null) }
                     else -> {
-                        _status.value = ""
                         ev.str("reasoning")?.let {
                             if (_thinkingStart.value == 0L) _thinkingStart.value = android.os.SystemClock.elapsedRealtime()
                             _thinking.value = _thinking.value + it
@@ -464,7 +508,10 @@ class ChatModel(private val api: Api, private val app: Application, private val 
             // a page break on the PC saves a new snapshot: its divider shows here too
             val pages = pagesOf(full, msgs.size)
             if (pages != _pages.value) _pages.value = pages
-            if (seq == liveSeq) { _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L }
+            if (seq == liveSeq) {
+                _stream.value = ""; _thinking.value = ""; _thinkingStart.value = 0L
+                _facts.update { if (it.phase == ReplyPhase.DONE) it.copy(phase = ReplyPhase.BETWEEN) else it }
+            }
         }
     }
 

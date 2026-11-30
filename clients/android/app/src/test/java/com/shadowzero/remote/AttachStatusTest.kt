@@ -5,16 +5,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The waiting line and attachments, checked against what the page does (ui.rs applyTelemetry,
- *  shrinkImage, withAttachments, renderSaved). */
+/** Attachments, checked against what the page does (ui.rs shrinkImage, withAttachments,
+ *  renderSaved). */
 class AttachStatusTest {
-
-    @Test
-    fun theWaitingLineSaysHowFarTheReadingIs() {
-        assertEquals("Reading your message: 68,389 / 83,906 tokens (81%)", readingStatus(true, 68389, 83906, 0))
-        assertEquals("Thinking...  (1 waiting in line)", readingStatus(true, 83906, 83906, 1))
-        assertEquals("Waiting for the PC...", readingStatus(false, 0, 0, 0))
-    }
 
     @Test
     fun picturesAreSizedLikeThePage() {
