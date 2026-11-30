@@ -13,7 +13,7 @@ fn http_get(url: &str) -> Result<String, String> {
     }
     let out = Command::new("curl.exe")
         .args([
-            "-sL",
+            "-sSL", // -S: still print curl's own error (timeout, DNS, TLS...) for the "no answer" message (STATUS 244)
             "--max-time",
             "25",
             "--max-filesize",
@@ -34,10 +34,15 @@ fn http_get(url: &str) -> Result<String, String> {
     let (body, code) = all.rsplit_once('\n').unwrap_or((&all, "000"));
     match code.trim() {
         c if c.starts_with('2') => Ok(body.to_string()),
-        "000" => Err(format!(
-            "no answer from {url} ({})",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
+        "000" => {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let why = if why.is_empty() {
+                format!("curl exit code {}", out.status.code().unwrap_or(-1))
+            } else {
+                why
+            };
+            Err(format!("no answer from {url} ({why})"))
+        }
         c => Err(format!("HTTP {c} from {url}")),
     }
 }
@@ -308,6 +313,14 @@ pub fn web_fetch(url: &str, start: usize, max_chars: usize) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that does not answer says why (STATUS 244: the reason used to be empty, "no answer from URL ()").
+    #[test]
+    fn no_answer_gives_curls_reason() {
+        let e = http_get("http://127.0.0.1:9/").unwrap_err();
+        assert!(e.starts_with("no answer from http://127.0.0.1:9/ ("), "{e}");
+        assert!(!e.ends_with("()"), "{e}");
+    }
 
     #[test]
     fn html_becomes_text() {
