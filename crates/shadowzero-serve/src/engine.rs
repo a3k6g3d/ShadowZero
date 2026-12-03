@@ -2435,6 +2435,22 @@ fn fit_context(
                 }
                 shadowzero_model::chat::Role::Assistant => {
                     for tc in &m.tool_calls {
+    // STATUS 277: carry file state across folds (Pi keeps <read-files>/<modified-files> lists across
+    // compactions; our fold kept only tool NAMES, so after a fold the agent could not say which files
+    // it had read or edited). Paths come from the folded turns' tool-call arguments and outlive the
+    // 12-bullet cap that drops the bullets naming them. Bounded FIFO (12 each), no LLM. Off: SHADOWZERO_FOLD_FILES=0.
+    let fold_files_on = !std::env::var("SHADOWZERO_FOLD_FILES").map(|v| v.trim() == "0").unwrap_or(false);
+    let mut fold_read: Vec<String> = Vec::new();
+    let mut fold_mod: Vec<String> = Vec::new();
+    let mut fold_touch = |list: &mut Vec<String>, p: &str| {
+        if let Some(i) = list.iter().position(|x| x == p) {
+            list.remove(i);
+        }
+        list.push(p.to_string());
+        if list.len() > 12 {
+            list.remove(0);
+        }
+    };
                         tool_names.push(tc.name.clone());
                     }
                     let s = summarize_turn_text(&m.content, 160);
@@ -2469,12 +2485,27 @@ fn fit_context(
                     first_user.content.clone()
                 };
                 first_user.content = format!(
-                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{}\n\n[Current message]\n{raw_user}",
+                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{files_note}{}\n\n[Current message]\n{raw_user}",
                     summary_bullets.join("\n")
                 );
             }
         }
     }
+                        // STATUS 277: harvest the `path` argument of file-touching calls into the
+                        // carried lists (grep/glob take a folder not a file, note_*/memory_* are not
+                        // workspace files, cmd has no path - all left out).
+                        if fold_files_on {
+                            if let Some((_, p)) = tc.arguments.iter().find(|(k, _)| k == "path") {
+                                let p = p.trim();
+                                if !p.is_empty() {
+                                    match tc.name.as_str() {
+                                        "edit_file" | "write_file" | "replace_lines" => fold_touch(&mut fold_mod, p),
+                                        "read_file" => fold_touch(&mut fold_read, p),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
 
     // Stage 2b: still over (one long agent run: a single user message, so nothing to fold, and the tool outputs of the active step are kept by stage 1): shrink those to
     // previews too, oldest first, the newest tool output whole - otherwise the reply is left a handful of tokens ("the conversation has no room left" after 66 tokens)
@@ -2507,6 +2538,17 @@ fn fit_context(
         }
     }
 
+                // STATUS 277: the carried file lists sit above the bullets so they survive even when
+                // the 12-bullet cap drops the turns that named them (the paths themselves are short).
+                let mut files_note = String::new();
+                if fold_files_on && !(fold_read.is_empty() && fold_mod.is_empty()) {
+                    if !fold_read.is_empty() {
+                        files_note.push_str(&format!("Files read: {}\n", fold_read.join(", ")));
+                    }
+                    if !fold_mod.is_empty() {
+                        files_note.push_str(&format!("Files modified: {}\n", fold_mod.join(", ")));
+                    }
+                }
     // Stage 2c: still over, one long agent run, and a client that did not fold it (the chat page does, with message numbers): the oldest STEPS - an assistant message and its
     // tool results - become one line each at the start of the task message, the last 8 messages stay whole (STATUS 79: 85 steps left the reply 560 tokens)
     if encode_len(&msgs, &imgs)? > target_prompt {
@@ -4587,6 +4629,63 @@ OUTPUT{k} {}
         };
         let (k_t, k_b, _) = cal.pick_tree(SurvivalMode::Cost, &unc_probs, &unc_margins, &good_branch, 5, 0.005);
         assert!(k_b >= 1 && 1 + k_t + k_b <= 6, "expected branch tree on uncertain root, got k_t={k_t} k_b={k_b}");
+    #[test]
+    fn fit_context_fold_carries_file_lists_and_off_switch() {
+        let opts = Options::default();
+        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
+        // 8 turn groups: each = user + assistant with a read_file, an edit_file and a cmd call + a tool result
+        for i in 0..8 {
+            msgs.push(Message::new(Role::User, &format!("TASK{i}: do the thing with file {i}")));
+            let mut a = Message::new(Role::Assistant, "working on it");
+            a.tool_calls = vec![
+                shadowzero_model::chat::ToolCall {
+                    name: "read_file".into(),
+                    arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
+                },
+                shadowzero_model::chat::ToolCall {
+                    name: "edit_file".into(),
+                    arguments: vec![
+                        ("path".into(), format!("crates/g{i}.rs")),
+                        ("oldText".into(), "x".into()),
+                    ],
+                },
+                shadowzero_model::chat::ToolCall {
+                    name: "cmd".into(),
+                    arguments: vec![("command".into(), "dir".into())],
+                },
+            ];
+            msgs.push(a);
+            msgs.push(Message::new(Role::Tool, &format!("{}", "y ".repeat(450))));
+        }
+        let cap = 3600;
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+        })
+        .unwrap();
+        assert!(compacted > 0, "the fold must have run");
+        let summary = fit
+            .iter()
+            .find(|m| m.content.starts_with("[Earlier conversation summary"))
+            .expect("rolling summary must be injected");
+        // STATUS 277: the carried lists name every path the folded turns touched
+        assert!(summary.content.contains("Files read: crates/f0.rs"), "{}", summary.content);
+        assert!(summary.content.contains("Files modified: crates/g0.rs"), "{}", summary.content);
+        // the off switch (SHADOWZERO_FOLD_FILES=0) leaves the lists out, everything else unchanged
+        std::env::set_var("SHADOWZERO_FOLD_FILES", "0");
+        let (off, _, _) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+        })
+        .unwrap();
+        std::env::remove_var("SHADOWZERO_FOLD_FILES");
+        let off_summary = off
+            .iter()
+            .find(|m| m.content.starts_with("[Earlier conversation summary"))
+            .expect("rolling summary still injected with the switch off");
+        assert!(!off_summary.content.contains("Files read:"), "{}", off_summary.content);
+        assert!(!off_summary.content.contains("Files modified:"), "{}", off_summary.content);
+        assert!(off_summary.content.contains("Turn 1"), "bullets must stay with the switch off");
+    }
+
 
         // Confident linear chain -> should stay strictly linear (k_b == 0)
         let conf_probs = [0.99f32, 0.98, 0.97, 0.95, 0.92];
