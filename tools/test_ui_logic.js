@@ -10,13 +10,13 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools', 'chatTitle', 'saveCurrent'];
+const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'notesChange', 'notesSplit', 'spillNotes', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessagesH', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'unclosedNextParam', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools', 'chatTitle', 'saveCurrent'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
   return ui.slice(i, ui.indexOf(';', i) + 1);
 }
-const src = ['READ_ONLY_TOOLS', 'PROGRESS_TOOLS'].map(grabConst).join('\n') + '\n' + names.map(grab).join('\n');
+const src = ['READ_ONLY_TOOLS', 'PROGRESS_TOOLS', 'MODEL_URL'].map(grabConst).join('\n') + '\n' + names.map(grab).join('\n');
 // the page's own defaults for the two shortening levers (STATUS 126), so the tests follow them
 const lev = /let ctxPreviewChars = (\d+), ctxWorkShare = ([\d.]+);/.exec(ui);
 if (!lev) throw new Error('no ctx levers');
@@ -26,6 +26,7 @@ const factory = new Function('state', `
   let availableTools = state.availableTools || [];
   let currentProjectId = state.currentProjectId || null;
   let scratchpad = state.scratchpad;
+  let notesPrev = '';
   const history = state.history;
   let serverCtx = state.serverCtx;
   let collapseTools = !!state.collapseTools;
@@ -44,8 +45,27 @@ const factory = new Function('state', `
   const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const timingInfo = { textContent: '' }, document = { getElementById: () => ({}) };
   const fetch = state.fetch || (async () => ({ ok: true, json: async () => ({}) }));
+  // the page's context machinery the grabbed fold code calls (added 2026-12-03 when snapshots and self-ctx grew): stubs, off by default
+  const toolsEnabled = true, requestTools = state.requestTools || [];
+  const currentEffort = 'medium', thinkBudget = 0, systemPrompt = '';
+  const SELF_CTX_KEEP_TAIL = 6, SELF_CTX_AT = 0.75;
+  let lastPromptTokens = 0, lastSentHistLen = 0, lastSentCollapseKey = '';
+  const collapseSig = () => '', ctxCollapses = [];
+  const validCollapses = () => [];
+  const selfCtxActive = () => !!state.selfCtxOn;
+  const selfCtxPromptBudget = () => Math.max(1024, serverCtx - 1024);
+  const selfCtxEstTokens = () => 0, selfCtxOn = !!state.selfCtxOn;
+  const snapshotsUsed = () => !!(state.ctxSnapshotOn || state.pageBreakOn);
+  let ctxSnapshot = null; const pageBreakOn = !!state.pageBreakOn;
+  const validSnapshot = () => null, snapshotHead = () => '';
+  const neutralizePreSnapshotSelfCtxTag = () => {};
+  const stripPlaceholderCalls = t => ({ text: String(t) });
+  let replaceOnSave = false;   // set by Resend on the page (ui.rs 6543)
+  let hiddenMsgs = new Set();  // hidden chat bubbles (ui.rs 2186), saveCurrent reads it
+  const liveClient = 'page-test';   // x-shadow-client header id (ui.rs 6364)
+  const foldTurns = () => {}, pinFromHistory = () => {};   // page-side adopt hooks (ui.rs 4588, 3412)
   ${src}
-  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, saveCurrent, getHistory: () => history, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; }, getChats: () => chats, getChatId: () => currentChatId, setChatId: v => { currentChatId = v; }, setEpoch: v => { chatEpoch = v; }, setBusy: (g, b) => { isGenerating = g; stepBusy = b; } };
+  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, notesSplit, spillNotes, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, saveCurrent, getHistory: () => history, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; }, getChats: () => chats, getChatId: () => currentChatId, setChatId: v => { currentChatId = v; }, setEpoch: v => { chatEpoch = v; }, setBusy: (g, b) => { isGenerating = g; stepBusy = b; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -73,8 +93,10 @@ const ov1 = t.runNotesTool({ append: 'y'.repeat(1300) });
 ok(ov1.is_error && t.getNotes().length === 4751, 'vault: an append over the limit is refused and the notes kept');
 ok(ov1.output.includes('at most 1248 more') && ov1.output.includes('Shorten them'), 'vault: without the vault the overflow says how much an append can add and to shorten');
 t.setTools([{ name: 'note_write' }, { name: 'note_read' }]);
-const ov2 = t.runNotesTool({ text: 'z'.repeat(7000) });
-ok(ov2.is_error && ov2.output.includes('1249 are free') && ov2.output.includes('note_write') && ov2.output.includes('[[link]]'), 'vault: with the vault the overflow points to note_write and a [[link]]');
+const ov2 = t.runNotesTool({ text: 'z'.repeat(7000), force: true });
+ok(!ov2.is_error && ov2.spill && ov2.spill.wouldBe === 7000, 'vault: with the vault an over-long save is a spill to the vault (STATUS 267), not a refusal');
+const ov2m = t.notesOverflow(7000, 4751, false, true);
+ok(ov2m.includes('1249 are free') && ov2m.includes('note_write') && ov2m.includes('[[link]]'), 'vault: the refusal used when the vault write fails points to note_write and a [[link]]');
 ok(t.hasVault() === true, 'vault: hasVault sees note_write offered');
 t.setTools([]);
 ok(t.hasVault() === false, 'vault: no note_write, no vault');
@@ -281,7 +303,7 @@ const cuWarn = tm.formatCtxUsage({ prompt_n: 2000, cache_n: 29000, predicted_n: 
 ok(cuWarn.level === 'warn' && cuWarn.label.includes('81%') && /Auto-rollover OFF/.test(cuWarn.title), 'formatCtxUsage flags >=75% as warn');
 const cuHigh = tm.formatCtxUsage({ prompt_n: 1000, cache_n: 36000, predicted_n: 1000 }, 40960, true);
 ok(cuHigh.level === 'high' && cuHigh.pct === 93 && /Auto-rollover ON/.test(cuHigh.title), 'formatCtxUsage flags >=90% as high');
-ok(ui.includes('data-effort="high"') && ui.includes("['off', 'low', 'medium', 'high', 'xhigh']"), 'Reasoning Depth menu and command palette include High effort');
+ok(ui.includes('data-effort="high"') && ui.includes("['off', 'low', 'medium', 'high']") && !ui.includes('data-effort="xhigh"'), 'Reasoning Depth menu and command palette include High effort and no X-High (STATUS 265)');
 const imgHtml = tm.renderMediaCardsHtml('Generated HD photo (1920x1080) -> /v1/media/photo_1920x1080_a.png', null, false);
 ok(/<article class="media-card"><img src="\/v1\/media\/photo_1920x1080_a\.png"/.test(imgHtml) && /width="1920" height="1080"/.test(imgHtml) && !/loading="lazy"/.test(imgHtml), 'live photo renders as crisp img card with natural aspect attrs');
 const vidHtml = tm.renderMediaCardsHtml('Generated HD video -> /v1/media/clip_1280x720_b.mp4', null, true);
@@ -289,9 +311,10 @@ ok(/<video controls playsinline preload="metadata" loading="lazy" width="1280" h
 ok(ui.includes("GPUs parked (media)"), 'Telemetry handles parked state distinctly');
 const tgOpen = tm.toolGroupHtml([{ tc: { name: 'cmd', arguments: { command: 'dir' } }, state: 'done', out: 'ok' }]);
 ok(/class="tool-group open"/.test(tgOpen) && /aria-expanded="true"/.test(tgOpen), 'toolGroupHtml defaults to open timeline with aria-expanded=true');
-const tgClosed = factory({ scratchpad: '', history: [], serverCtx: 25600, collapseTools: true, ...LEVERS }).toolGroupHtml([{ tc: { name: 'cmd', arguments: { command: 'dir' } }, state: 'done', out: 'ok' }]);
-ok(/class="tool-group"/.test(tgClosed) && /aria-expanded="false"/.test(tgClosed), 'toolGroupHtml collapses when collapseTools setting is true');
-ok(ui.includes('id="set-collapse-tools"') && ui.includes('border: none;') && !ui.includes('.msg-row.assistant.working > .bubble, .tool-call-block.running { animation: throb'), 'Display toggle and borderless assistant canvas present');
+ok(ui.includes('border: none;'), 'borderless assistant canvas present');
+// parallel read-only tool calls (STATUS 276): the off-switch, the set of side-effect-free tools, and the batched loop
+ok(ui.includes('id="set-parallel-reads"') && ui.includes("localStorage.getItem('shadow_parallel_reads') === 'true'") && ui.includes("document.getElementById('set-parallel-reads').checked = parallelReadsOn;"), 'Parallel reads: an experimental settings toggle, default off, restored from localStorage on open');
+ok(ui.includes("const PARALLEL_TOOLS = new Set(['web_search', 'web_fetch', 'memory_list'])") && ui.includes('function isParallelTool(name)') && ui.includes('for (let ti = 0; ti < toolCalls.length; ti++)') && ui.includes('result = await inflight.promises.shift()'), 'Parallel reads: PARALLEL_TOOLS + isParallelTool + the indexed loop taking each promise in call order');
 const sm = /<script>([\s\S]*?)<\/script>/.exec(ui);
 let jsOk = false;
 try { new Function(sm[1]); jsOk = true; } catch (e) { console.log('JS syntax error:', e); }

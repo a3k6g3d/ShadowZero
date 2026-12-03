@@ -1652,6 +1652,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <h3>Windows Tools <span class="tag" id="set-tools-tag">OFF</span></h3>
           <label class="set-toggle" for="set-tools-on"><input type="checkbox" id="set-tools-on" onchange="setToolsFromSettings(this.checked)"> Let ShadowZero use this PC's tools</label>
           <p class="set-help">On: it can read and edit files, run PowerShell commands, search your project and the web, write notes, and drive the browser preview. Off: it answers from what it knows and the files you attach, without touching your PC. Every tool call is shown in the chat before it runs. You can switch this from the Dashboard too. Takes effect from your next message.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-parallel-reads" onchange="setParallelReadsOn(this.checked)"> Run consecutive read-only tool calls at the same time (experimental)</label>
+          <p class="set-help">When one answer asks for several reads in a row (read_file, grep, glob, recall, search, note_read, note_search, web_search, web_fetch, memory_list), they start together instead of one after another, so a step with several reads takes about as long as its slowest call. Results still arrive in the order the calls were made, and everything that writes, runs a command or changes notes still waits its turn. Off by default.</p>
         </div>
         <div class="dcard" id="set-card-pc">
           <h3>PC Control <span class="tag" id="set-pc-tag">OFF</span></h3>
@@ -2720,6 +2722,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         'Copy exact paths, constants, numbers, and line numbers verbatim from the visible messages into summary (never guess values from shortened outputs — call recall first if needed); originals stay archived (`recall message=N`). ' +
         'Any mN numbers inside a finished stretch work: `start` and `end` snap to full steps automatically while keeping m0, your latest user message, and the current tail untouched.',
       input_schema: { type: 'object', properties: {
+    let parallelReadsOn = localStorage.getItem('shadow_parallel_reads') === 'true';
+    function setParallelReadsOn(on) { parallelReadsOn = !!on; localStorage.setItem('shadow_parallel_reads', parallelReadsOn); }
         start: { type: 'integer', description: 'First message number in the span to collapse (mN)' },
         end: { type: 'integer', description: 'Last message number in the span to collapse (mN), inclusive' },
         summary: { type: 'string', description: 'Concise summary preserving everything still needed from those messages (' + SELF_CTX_SUMMARY_MIN + '-' + SELF_CTX_SUMMARY_MAX + ' chars; a long span allows up to a sixth of its characters, at most 8000)' } },
@@ -5668,7 +5672,12 @@ void main() {
             lastCallSig = callSig;
 
             let finished = false, interruptedBatch = false;
-            for (const tc of toolCalls) {
+            // with parallel reads on, consecutive side-effect-free calls run at the same time:
+            // they touch nothing, so order does not matter to the tools - only to the history,
+            // which is still written in call order as each result lands
+            let mut inflight = null;
+            for (let ti = 0; ti < toolCalls.length; ti++) {
+              const tc = toolCalls[ti];
               // finish: the status of the task as a card, no tool run; refused (a tool result the model reads) when it came with other calls or says nothing
               const fin = tc.name === 'finish' && finishActive() ? checkFinish(tc.arguments, toolCalls.length) : null;
               if (fin && fin.ok) {
@@ -5965,8 +5974,28 @@ void main() {
       if (el) el.textContent = val;
     }
     function setHTML(id, val) {
+              // start the batch: every side-effect-free call from here runs at once (at most
+              // 8); the loop still walks the calls in order and waits on each promise in turn,
+              // so the cards, the notes and the history land exactly as they did one by one
+              if (!inflight || inflight.next < ti) inflight = null;
+              if (!inflight && parallelReadsOn && !fin && isParallelTool(tc.name)) {
+                let end = ti;
+                while (end < toolCalls.length && end - ti < 8 && isParallelTool(toolCalls[end].name)
+                       && !(toolCalls[end].name === 'finish' && finishActive() && checkFinish(toolCalls[end].arguments, toolCalls.length).ok)) end++;
+                if (end > ti) {
+                  const promises = [];
+                  for (let bi = ti; bi < end; bi++) {
+                    const bt = toolCalls[bi];
+                    activityTool(bt);
+                    promises.push(executeLocalTool(bt.name, bt.arguments, stepSignal)
+                      .catch(e => ({ output: 'Tool failed: ' + ((e && e.message) || e), is_error: true })));
+                  }
+                  inflight = { next: ti, promises };
+                }
+              }
       const el = document.getElementById(id);
       if (el) el.innerHTML = val;
+              else if (inflight && inflight.next === ti) { inflight.next++; result = await inflight.promises.shift(); }
     }
     function setWidth(id, val) {
       const el = document.getElementById(id);
@@ -7677,6 +7706,7 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       const ask = async messages => {
         const r = await fetch('/v1/chat/completions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      document.getElementById('set-parallel-reads').checked = parallelReadsOn;
           body: JSON.stringify({ messages, stream: false, max_tokens: 3000, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } })
         });
         if (!r.ok) return '';
@@ -8039,6 +8069,12 @@ card.addEventListener('dragstart', e => {
 </body>
 </html>
 "##;
+    // tools with no side effect on this PC or the model's state: two of them may run at the
+    // same time (the page's parallel-reads switch); anything that writes or acts stays serial
+    const PARALLEL_TOOLS = new Set(['web_search', 'web_fetch', 'memory_list']);
+    function isParallelTool(name) {
+      return parallelReadsOn && (READ_ONLY_TOOLS.has(name) || PARALLEL_TOOLS.has(name));
+    }
 
 const MONITOR_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en" class="dark h-full">
