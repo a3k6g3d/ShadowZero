@@ -229,6 +229,11 @@ struct PrefixCache<'c> {
 }
 
 /// Write the pending snapshot (the freshest of `convs` with those tokens) to disk.
+    /// STATUS 279 (SHADOWZERO_FOLD_MERGE, opt-in): the merged rolling summary of the oldest folded
+    /// turns — (hash of the folded groups it covers, how many groups, the merged text). Produced by a
+    /// small nested generation in `answer` when turns are folded, and carried into the next request's
+    /// fold so the summary is MERGED with the new turns (Pi-style) instead of rebuilt from scratch.
+    merge: Option<(u64, usize, String)>,
 fn spill(prefix: &mut PrefixCache<'_>) {
     let Some(t) = prefix.pending.take() else {
         return;
@@ -616,6 +621,7 @@ fn run_cycle(
                 shadowzero_cuda::mmq::reset();
                 shadowzero_cuda::fused::reset();
                 return Ok(Some(reply));
+        merge: None,
             }
             Cmd::Resume(reply) => {
                 let _ = reply.send(Ok(()));
@@ -801,7 +807,7 @@ fn slot_worker<'c, 'm>(
 ) {
     let mut sess = SessApi::Slot(pair.handle(slot));
     let mut last_logits: Vec<f32> = Vec::new();
-    let mut prefix = PrefixCache { snap: None, prev: vec![], convs: vec![], disk: None, pending: None };
+    let mut prefix = PrefixCache { snap: None, prev: vec![], convs: vec![], disk: None, pending: None, merge: None };
     let mut pics = Pics { enc: None, cache: Default::default(), cur: vec![] };
     loop {
         let req = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
@@ -2352,6 +2358,7 @@ fn fit_context(
         .rposition(|m| m.role != shadowzero_model::chat::Role::Tool)
         .unwrap_or(0);
     let mut changed = false;
+#[allow(clippy::too_many_arguments)]
     // the working set: the newest tool outputs stay whole while they fit a budget (30% of the window, in characters), the last step's results always: one edit often needs
     // more than the last read, and stage 2b (below) still shrinks them, oldest first, when the prompt does not fit otherwise
     let ws_budget = cap * 3 * 30 / 100;
@@ -2359,6 +2366,8 @@ fn fit_context(
     let mut ws_used = 0usize;
     for (idx, m) in msgs.iter().enumerate().rev() {
         if m.role != shadowzero_model::chat::Role::Tool {
+    prior: Option<&(u64, usize, String)>,
+    merge_out: &mut Option<(u64, usize, Option<String>, Vec<String>)>,
             continue;
         }
         if idx < last_non_tool && ws_used + m.content.len() > ws_budget {
@@ -2434,7 +2443,6 @@ fn fit_context(
                     }
                 }
                 shadowzero_model::chat::Role::Assistant => {
-                    for tc in &m.tool_calls {
     // STATUS 277: carry file state across folds (Pi keeps <read-files>/<modified-files> lists across
     // compactions; our fold kept only tool NAMES, so after a fold the agent could not say which files
     // it had read or edited). Paths come from the folded turns' tool-call arguments and outlive the
@@ -2442,7 +2450,7 @@ fn fit_context(
     let fold_files_on = !std::env::var("SHADOWZERO_FOLD_FILES").map(|v| v.trim() == "0").unwrap_or(false);
     let mut fold_read: Vec<String> = Vec::new();
     let mut fold_mod: Vec<String> = Vec::new();
-    let mut fold_touch = |list: &mut Vec<String>, p: &str| {
+    let fold_touch = |list: &mut Vec<String>, p: &str| {
         if let Some(i) = list.iter().position(|x| x == p) {
             list.remove(i);
         }
@@ -2451,6 +2459,17 @@ fn fit_context(
             list.remove(0);
         }
     };
+    // STATUS 279: Pi-style merge carry.  Each folded group hashes its RAW messages (the client history,
+    // not the Stage-1-compacted copy: a tool output kept whole last time because it was the newest gets
+    // shortened this time and would change the hash), chained, so the same folded history hashes the
+    // same every request.  When the chain still matches the merged summary carried from the last
+    // request, those turns are not re-summarized; only the newer folds are handed to the merge.
+    let prior = prior.map(|(h, n, t)| (*h, *n, t.clone()));
+    let mut fold_hash: u64 = 0xcbf29ce484222325;
+    let mut fold_groups: usize = 0;
+    let mut hash_at_covered: Option<u64> = None;
+    let mut covered_bullets: Vec<String> = Vec::new();
+                    for tc in &m.tool_calls {
                         tool_names.push(tc.name.clone());
                     }
                     let s = summarize_turn_text(&m.content, 160);
@@ -2460,6 +2479,22 @@ fn fit_context(
                 }
                 _ => {}
             }
+        // STATUS 279: hash the RAW messages of this group before the drain (their indices
+        // still align with `messages` here) so a later request can tell whether the turns a
+        // carried merged summary covers are unchanged.
+        for m in &messages[sys_end..group_end] {
+            fold_hash ^= (m.role as u8) as u64;
+            fold_hash = fold_hash.wrapping_mul(100000000991) ^ fnv(m.content.as_bytes());
+            fold_hash = fold_hash.wrapping_mul(100000000991);
+            for tc in &m.tool_calls {
+                fold_hash = fold_hash.wrapping_mul(100000000991) ^ fnv(tc.name.as_bytes());
+                for (k, v) in &tc.arguments {
+                    fold_hash = fold_hash.wrapping_mul(100000000991) ^ fnv(k.as_bytes());
+                    fold_hash = fold_hash.wrapping_mul(100000000991) ^ fnv(v.as_bytes());
+                }
+            }
+        }
+
         }
         compacted_turns += 1;
         if !u_text.is_empty() || !a_text.is_empty() || !tool_names.is_empty() {
@@ -2468,16 +2503,23 @@ fn fit_context(
             } else {
                 format!(" (tools: {})", tool_names.join(", "))
             };
-            summary_bullets.push(format!("- Turn {compacted_turns}: User: \"{u_text}\" -> Assistant{tools_note}: \"{a_text}\""));
-            // Keep rolling summary strictly bounded (~12 most recent archived turns) so summary is O(1) in size
-            if summary_bullets.len() > 12 {
-                summary_bullets.remove(0);
+            let bullet = format!("- Turn {compacted_turns}: User: \"{u_text}\" -> Assistant{tools_note}: \"{a_text}\"");
+            // STATUS 279: turns already inside a carried merged summary get no bullet of
+            // their own (they live in the merged text instead); the rest roll as before.
+            if prior.is_some() && fold_groups <= prior.as_ref().unwrap().1 {
+                covered_bullets.push(bullet);
+            } else {
+                summary_bullets.push(bullet);
+                // Keep rolling summary strictly bounded (~12 most recent archived turns) so summary is O(1) in size
+                if summary_bullets.len() > 12 {
+                    summary_bullets.remove(0);
+                }
             }
         }
 
         // Inject or update the rolling summary right at `msgs[sys_end]` if it's a User message
         if let Some(first_user) = msgs.get_mut(sys_end) {
-            if first_user.role == shadowzero_model::chat::Role::User && !summary_bullets.is_empty() {
+            if first_user.role == shadowzero_model::chat::Role::User && (carried || !joined.is_empty()) {
                 let raw_user = if let Some(pos) = first_user.content.find("\n\n[Current message]\n")
                 {
                     first_user.content[pos + "\n\n[Current message]\n".len()..].to_string()
@@ -2485,8 +2527,7 @@ fn fit_context(
                     first_user.content.clone()
                 };
                 first_user.content = format!(
-                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{files_note}{}\n\n[Current message]\n{raw_user}",
-                    summary_bullets.join("\n")
+                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{carry_note}{files_note}{joined}\n\n[Current message]\n{raw_user}",
                 );
             }
         }
@@ -2499,6 +2540,14 @@ fn fit_context(
                                 let p = p.trim();
                                 if !p.is_empty() {
                                     match tc.name.as_str() {
+        fold_groups += 1;
+        // STATUS 279: when a previous merged summary covers exactly this many folded
+        // groups, remember the hash of those turns so a later request can verify it.
+        if let Some((_, p_count, _)) = &prior {
+            if *p_count == fold_groups {
+                hash_at_covered = Some(fold_hash);
+            }
+        }
                                         "edit_file" | "write_file" | "replace_lines" => fold_touch(&mut fold_mod, p),
                                         "read_file" => fold_touch(&mut fold_read, p),
                                         _ => {}
@@ -2512,6 +2561,52 @@ fn fit_context(
     if encode_len(&msgs, &imgs)? > target_prompt {
         let tools: Vec<usize> = msgs
             .iter()
+        // STATUS 279: a previous merged summary is carried only when the turns it covered
+        // hash to exactly what was folded up to its mark; otherwise the bullets are
+        // rebuilt from scratch (those turns are still here as covered_bullets).
+        let carried = match &prior {
+            Some((h, n, _)) => hash_at_covered == Some(*h) && fold_groups >= *n,
+            None => false,
+        };
+        let carry_note = match &prior {
+            Some((_, n, t)) if carried => {
+                format!("Carried summary ({} earlier turn(s), merged): {}\n", n, t)
+            }
+            _ => String::new(),
+        };
+        let joined = if carried {
+            summary_bullets.join("\n")
+        } else {
+            let all: Vec<&str> = covered_bullets
+                .iter()
+                .map(|s| s.as_str())
+                .chain(summary_bullets.iter().map(|s| s.as_str()))
+                .collect();
+            let skip = all.len().saturating_sub(12);
+            all.iter().skip(skip).copied().collect::<Vec<_>>().join("\n")
+        };
+        if fold_groups > 0 && !joined.is_empty() {
+            *merge_out = Some((
+                fold_hash,
+                fold_groups,
+                if carried {
+                    prior.as_ref().map(|(_, _, t)| t.clone())
+                } else {
+                    None
+                },
+                if carried {
+                    summary_bullets.clone()
+                } else {
+                    let mut v: Vec<String> = covered_bullets.clone();
+                    v.extend(summary_bullets.iter().cloned());
+                    let skip = v.len().saturating_sub(12);
+                    v.into_iter().skip(skip).collect()
+                },
+            ));
+        }
+        // STATUS 279: hand the merge pass what it needs: the hash of everything folded now,
+        // how many turns it covers, the text to merge with (when carried), and the bullets
+        // beyond that mark (or the rebuilt ones when not).
             .enumerate()
             .filter(|(_, m)| {
                 m.role == shadowzero_model::chat::Role::Tool
@@ -2521,6 +2616,17 @@ fn fit_context(
             .map(|(i, _)| i)
             .collect();
         for &idx in tools.iter().take(tools.len().saturating_sub(1)) {
+                // STATUS 277: the carried file lists sit above the bullets so they survive even when
+                // the 12-bullet cap drops the turns that named them (the paths themselves are short).
+                let mut files_note = String::new();
+                if fold_files_on && !(fold_read.is_empty() && fold_mod.is_empty()) {
+                    if !fold_read.is_empty() {
+                        files_note.push_str(&format!("Files read: {}\n", fold_read.join(", ")));
+                    }
+                    if !fold_mod.is_empty() {
+                        files_note.push_str(&format!("Files modified: {}\n", fold_mod.join(", ")));
+                    }
+                }
             let clean = msgs[idx]
                 .content
                 .trim()
@@ -2538,17 +2644,6 @@ fn fit_context(
         }
     }
 
-                // STATUS 277: the carried file lists sit above the bullets so they survive even when
-                // the 12-bullet cap drops the turns that named them (the paths themselves are short).
-                let mut files_note = String::new();
-                if fold_files_on && !(fold_read.is_empty() && fold_mod.is_empty()) {
-                    if !fold_read.is_empty() {
-                        files_note.push_str(&format!("Files read: {}\n", fold_read.join(", ")));
-                    }
-                    if !fold_mod.is_empty() {
-                        files_note.push_str(&format!("Files modified: {}\n", fold_mod.join(", ")));
-                    }
-                }
     // Stage 2c: still over, one long agent run, and a client that did not fold it (the chat page does, with message numbers): the oldest STEPS - an assistant message and its
     // tool results - become one line each at the start of the task message, the last 8 messages stay whole (STATUS 79: 85 steps left the reply 560 tokens)
     if encode_len(&msgs, &imgs)? > target_prompt {
@@ -2631,7 +2726,93 @@ fn fit_context(
     Ok((msgs, imgs, compacted_turns))
 }
 
-#[allow(clippy::too_many_arguments)] // the engine loop's state, passed rather than bundled
+/// STATUS 279: the instruction for the fold-merge worker below.
+const MERGE_INSTRUCT: &str = "You maintain a running summary of the earlier part of an agent \
+    session for a model that cannot see the original turns. Merge the previous summary (if \
+    given) with the new turns into ONE summary: keep everything still needed (the goal, the \
+    decisions, file paths, numbers, line numbers, open items), drop what is stale or repeated, \
+    at most 12 bullet lines starting with '- ', no preamble.";
+
+/// STATUS 279: Pi-style iterative merge of the rolling fold summary (see
+/// [`fit_context`]'s carry logic). Runs a nested greedy generation on the same
+/// session: reset, prefill the merge prompt in chunks, decode to end-of-turn,
+/// capture the text, reset again. The caller re-runs `fit_context` with the
+/// merged text as the prior and then prefills the real prompt; the cache check
+/// in `answer` compares ids against `sess.tokens()` and resets on mismatch, so
+/// a session left at the merge tail cannot poison the real request.
+fn fold_merge_generate<'c>(
+    sess: &mut SessApi<'_, 'c, '_>,
+    arch: &str,
+    tok: &Tokenizer,
+    prior: Option<&str>,
+    bullets: &[String],
+) -> Result<String, String> {
+    let body = match prior {
+        Some(p) => format!(
+            "Previous summary:\n{}\n\nNew turns to merge in:\n{}",
+            p,
+            bullets.join("\n")
+        ),
+        None => format!("Turns to summarize:\n{}", bullets.join("\n")),
+    };
+    let opts = Options {
+        thinking: Some(false),
+        effort: shadowzero_model::chat::Effort::Low,
+        add_generation_prompt: true,
+        preserve_thinking: None,
+        tools: vec![],
+    };
+    let text = render_for_arch(
+        arch,
+        &[
+            Message::new(shadowzero_model::chat::Role::System, MERGE_INSTRUCT),
+            Message::new(shadowzero_model::chat::Role::User, &body),
+        ],
+        &opts,
+    )?;
+    let ids = tok.encode(&text, true);
+    if ids.is_empty() {
+        return Err("empty merge prompt".into());
+    }
+    sess.reset();
+    let im_end = tok.id("<|im_end|>");
+    let mut i = 0usize;
+    while i + 64 < ids.len() {
+        sess.prefill_batch(&ids[i..i + 64]);
+        i += 64;
+    }
+    let logits = sess.step_batch_last(&ids[i..]);
+    let mut next = argmax(
+        logits
+            .last()
+            .ok_or("fold merge: no logits after the merge prompt")?,
+    );
+    let mut gen: Vec<u32> = Vec::new();
+    for _ in 0..500 {
+        if tok.is_eog(next) || Some(next) == im_end {
+            break;
+        }
+        gen.push(next);
+        let row = sess.step(next);
+        next = argmax(std::slice::from_ref(
+            row.last()
+                .ok_or("fold merge: no logits while decoding")?,
+        ));
+    }
+    sess.reset();
+    let out = tok
+        .decode(&gen)
+        .trim()
+        .trim_end_matches("<|im_end|>")
+        .trim()
+        .to_string();
+    if out.is_empty() {
+        return Err("the merge produced no text".into());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn answer<'c>(
     arch: &str,
     req: &Request,
@@ -2662,18 +2843,33 @@ fn answer<'c>(
         }
     }
     let cap = sess.capacity();
-    let (fit_msgs, fit_imgs, compacted) = fit_context(
+    // STATUS 279: the Pi-style fold merge, opt-in (SHADOWZERO_FOLD_MERGE=1, off by default):
+    // when turns were folded, the new bullets are handed to the model once to merge with the
+    // summary carried from the last request (prefix.merge); the merged text is carried back
+    // and the fit is redone with it, so the folded turns' bullets stop being re-shingled.
+    let merge_on = std::env::var("SHADOWZERO_FOLD_MERGE")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(false);
+    let mut encode_fit = |m: &[Message], im: &[Vec<u8>]| -> Result<usize, String> {
+        let t = render_for_arch(arch, m, &req.opts)?;
+        let raw_ids = tok.encode(&t, true);
+        let (exp_ids, _) = expand_pictures(tok, raw_ids, im, pics, model)?;
+        Ok(exp_ids.len())
+    };
+    let mut merge_out: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+    let mut merge_off_slot: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+    let (mut fit_msgs, mut fit_imgs, compacted) = fit_context(
         arch,
         &req.messages,
         &req.opts,
         &req.images,
         cap,
         req.max_tokens,
-        &mut |m, im| {
-            let t = render_for_arch(arch, m, &req.opts)?;
-            let raw_ids = tok.encode(&t, true);
-            let (exp_ids, _) = expand_pictures(tok, raw_ids, im, pics, model)?;
-            Ok(exp_ids.len())
+        if merge_on { prefix.merge.as_ref() } else { None },
+        if merge_on {
+            &mut merge_out
+        } else {
+            &mut merge_off_slot
         },
     )?;
     if compacted > 0 {
@@ -2720,10 +2916,37 @@ fn answer<'c>(
     {
         have
     } else {
+        &mut encode_fit,
         sess.reset();
         0
     };
     // a new conversation: start from the shared-prefix snapshot if this prompt begins with it
+    if merge_on {
+        if let Some((hash, covered, prior_text, bullets)) = merge_out {
+            if !bullets.is_empty() {
+                match fold_merge_generate(sess, arch, tok, prior_text.as_deref(), &bullets) {
+                    Ok(merged) => {
+                        prefix.merge = Some((hash, covered, merged));
+                        let mut redo: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+                        let (m2, i2, _c2) = fit_context(
+                            arch,
+                            &req.messages,
+                            &req.opts,
+                            &req.images,
+                            cap,
+                            req.max_tokens,
+                            prefix.merge.as_ref(),
+                            &mut redo,
+                            &mut encode_fit,
+                        )?;
+                        fit_msgs = m2;
+                        fit_imgs = i2;
+                    }
+                    Err(e) => eprintln!("shadowzero serve: fold merge skipped ({e}); the mechanical bullets stand"),
+                }
+            }
+        }
+    }
     if let Some(snap) = prefix.snap.as_ref() {
         let n = snap.tokens().len();
         if cached < n && n < ids.len() && ids[..n] == *snap.tokens() {
@@ -4082,7 +4305,7 @@ mod tests {
 
         let cap = 2048;
         let (fit_msgs, fit_imgs, compacted) =
-            fit_context("qwen35", &msgs, &opts, &[], cap, 512, &mut |m, _| {
+            fit_context("qwen35", &msgs, &opts, &[], cap, 512, None, &mut None, &mut |m, _| {
                 let rendered = render_for_arch("qwen35", m, &opts)?;
                 // Approximate token count as 1 token per 3 bytes
                 Ok(rendered.len() / 3)
@@ -4133,7 +4356,7 @@ mod tests {
             ));
         }
         let cap = 9000;
-        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
         })
         .unwrap();
@@ -4176,7 +4399,7 @@ mod tests {
             "the fixture is far over the window: {}",
             count(&msgs)
         );
-        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(count(m))
         })
         .unwrap();
@@ -4265,11 +4488,11 @@ OUT{k} {}
             n_on > cap - 6056 + 100 && n_on < cap - 2056 - 100,
             "the fixture sits between the two reserves: {n_on} tokens"
         );
-        let (_, _, c_on) = fit_context("qwen35", &msgs, &on, &[], cap, 0, &mut |m, _| {
+        let (_, _, c_on) = fit_context("qwen35", &msgs, &on, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(count(m, &on))
         })
         .unwrap();
-        let (_, _, c_off) = fit_context("qwen35", &msgs, &off, &[], cap, 0, &mut |m, _| {
+        let (_, _, c_off) = fit_context("qwen35", &msgs, &off, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(count(m, &off))
         })
         .unwrap();
@@ -4301,7 +4524,7 @@ OUTPUT{k} {}
             ));
         }
         let cap = 4600;
-        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
         })
         .unwrap();
@@ -4591,7 +4814,7 @@ OUTPUT{k} {}
             )));
         }
         let cap = 3600;
-        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
         })
         .unwrap();
@@ -4658,7 +4881,7 @@ OUTPUT{k} {}
             msgs.push(Message::new(Role::Tool, &format!("{}", "y ".repeat(450))));
         }
         let cap = 3600;
-        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
         })
         .unwrap();
@@ -4672,7 +4895,7 @@ OUTPUT{k} {}
         assert!(summary.content.contains("Files modified: crates/g0.rs"), "{}", summary.content);
         // the off switch (SHADOWZERO_FOLD_FILES=0) leaves the lists out, everything else unchanged
         std::env::set_var("SHADOWZERO_FOLD_FILES", "0");
-        let (off, _, _) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
+        let (off, _, _) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
             Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
         })
         .unwrap();
@@ -4686,6 +4909,131 @@ OUTPUT{k} {}
         assert!(off_summary.content.contains("Turn 1"), "bullets must stay with the switch off");
     }
 
+    #[test]
+    fn fit_context_fold_merge_carries_on_hash_match_and_rebuilds_on_mismatch() {
+        let opts = Options::default();
+        let big = |s: &str| {
+            let mut t = s.to_string();
+            while t.len() < 500 {
+                t.push_str(" padding words ");
+            }
+            t
+        };
+        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
+        for i in 0..8 {
+            msgs.push(Message::new(Role::User, &big(&format!("TASK{i}: do the thing with file {i}"))));
+            let mut a = Message::new(Role::Assistant, "working on it");
+            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
+                name: "read_file".into(),
+                arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
+            }];
+            msgs.push(a);
+            msgs.push(Message::new(Role::Tool, &format!("{}", "y ".repeat(450))));
+        }
+        msgs.push(Message::new(Role::User, &big("TASK9: what did we do so far?")));
+        let cap = 3600;
+        let enc =
+            |m: &[Message], im: &[Vec<u8>]| -> Result<usize, String> {
+                let _ = im;
+                Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+            };
+        // Run 1: no prior -> the mechanical fold runs (Stage 1's truncation alone cannot fit:
+        // the user turns are long), and merge_out reports what the model would have to merge.
+        let mut out1: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+        let (fit1, _, compacted1) = fit_context(
+            "qwen35", &msgs, &opts, &[], cap, 0, None, &mut out1,
+            &mut |m, im| enc(m, im),
+        )
+        .unwrap();
+        assert!(compacted1 > 1, "the fold loop must have run: {compacted1}");
+        let out1 = out1.expect("merge_out must report the fold");
+        let (hash1, covered1, prior_text1, bullets1) = out1;
+        assert!(prior_text1.is_none(), "run 1 has no prior to carry");
+        assert!(!bullets1.is_empty());
+        let s1 = fit1
+            .iter()
+            .find(|m| m.content.starts_with("[Earlier conversation summary"))
+            .unwrap();
+        assert!(
+            !s1.content.contains("Carried summary"),
+            "run 1 must not claim a carried summary"
+        );
+
+        // Run 2: the same history plus two more turns, with the run-1 fold as prior -> the
+        // covered turns are carried (no bullets of their own), the newer ones roll as new
+        // bullets for the merge pass.
+        let mut msgs2 = msgs.clone();
+        for i in 10..12 {
+            msgs2.push(Message::new(Role::User, &big(&format!("TASK{i}: more work on file {i}"))));
+            let mut a = Message::new(Role::Assistant, "still working");
+            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
+                name: "read_file".into(),
+                arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
+            }];
+            msgs2.push(a);
+            msgs2.push(Message::new(Role::Tool, &format!("{}", "y ".repeat(450))));
+        }
+        msgs2.push(Message::new(Role::User, &big("TASK12: what did we do so far?")));
+        let prior = (hash1, covered1, "- keep this line".to_string());
+        let mut out2: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+        let (fit2, _, _) = fit_context(
+            "qwen35", &msgs2, &opts, &[], cap, 0, Some(&prior), &mut out2,
+            &mut |m, im| enc(m, im),
+        )
+        .unwrap();
+        let s2 = fit2
+            .iter()
+            .find(|m| m.content.starts_with("[Earlier conversation summary"))
+            .unwrap();
+        assert!(s2.content.contains("Carried summary ("), "{}", s2.content);
+        assert!(s2.content.contains("- keep this line"), "{}", s2.content);
+        let out2 = out2.expect("merge_out must report the carry");
+        assert!(out2.1 > covered1, "the newer folds must add to the coverage");
+        assert_eq!(
+            out2.2.as_deref(),
+            Some("- keep this line"),
+            "the merge prompt must get the prior text"
+        );
+        assert!(!out2.3.is_empty(), "the merge prompt must get the new bullets");
+
+        // Mismatch: a prior whose hash is not the fold's -> a full rebuild, no carried line.
+        let bad = (hash1 ^ 7, covered1, "- keep this line".to_string());
+        let mut out3: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+        let (fit3, _, _) = fit_context(
+            "qwen35", &msgs2, &opts, &[], cap, 0, Some(&bad), &mut out3,
+            &mut |m, im| enc(m, im),
+        )
+        .unwrap();
+        let s3 = fit3
+            .iter()
+            .find(|m| m.content.starts_with("[Earlier conversation summary"))
+            .unwrap();
+        assert!(
+            !s3.content.contains("Carried summary"),
+            "a mismatched prior must not be carried: {}",
+            s3.content
+        );
+        assert!(s3.content.contains("Turn 1"), "the rebuild must re-derive the oldest bullets");
+        assert_eq!(out3.unwrap().2, None, "a mismatched prior is replaced by the rebuilt bullets");
+    }
+    #[test]
+    fn survival_calibrator_pick_tree_triggers_on_uncertain_fork_and_stays_linear_when_confident() {
+        let mut cal = SurvivalCalibrator::new();
+        cal.cost[1..=6].copy_from_slice(&[19.0, 26.0, 29.0, 33.0, 37.0, 41.0]);
+        cal.cost_n[1..=6].fill(10.0);
+
+        // Uncertain slot 0 with a strong alternative branch -> should trigger root-fork tree
+        let unc_probs = [0.55f32, 0.85, 0.80, 0.70, 0.60];
+        let unc_margins = [0.2f32, 2.0, 1.5, 1.0, 0.5];
+        let good_branch = DraftBranch {
+            alt0: 42,
+            p_alt0: 0.42,
+            alt1: 43,
+            p_alt1: 0.85,
+            alt1_q: [0.0; shadowzero_cuda::dflash::TOP_K],
+        };
+        let (k_t, k_b, _) = cal.pick_tree(SurvivalMode::Cost, &unc_probs, &unc_margins, &good_branch, 5, 0.005);
+        assert!(k_b >= 1 && 1 + k_t + k_b <= 6, "expected branch tree on uncertain root, got k_t={k_t} k_b={k_b}");
 
         // Confident linear chain -> should stay strictly linear (k_b == 0)
         let conf_probs = [0.99f32, 0.98, 0.97, 0.95, 0.92];
