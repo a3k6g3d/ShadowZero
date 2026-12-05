@@ -328,8 +328,12 @@ impl PleCache {
         // tickets, fills the cache, and pushes out the chunk the join is about to use (the probe saw a chunk's
         // ticket finish with no wait, yet its rows had to be re-read inline on the main thread, 1.38 s).  A
         // larger cache keeps a whole prompt (and the history re-fed by the next turn) in RAM at ~0.7 kB a row.
+        // STATUS 284 measured the default 262,144: eight identical 9.5k prompts on one server load, steady-state
+        // (reps 4-7) 7,887 ms with the big cache vs 13,649 ms with 65,536 (-42%), and the big cache holds a tight
+        // 7.4-8.5 s every session while the small one swings 8.8-16.4 s depending on whether the OS file cache
+        // happens to hold the 24.4 GB n-gram table.  262,144 rows x 160 f32 = ~168 MB, inside every RAM cap.
         static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let cap = *CAP.get_or_init(|| std::env::var("SHADOWZERO_PLE_CACHE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
+        let cap = *CAP.get_or_init(|| std::env::var("SHADOWZERO_PLE_CACHE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(262144));
         if self.map.contains_key(&row) {
             return;
         }
