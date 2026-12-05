@@ -596,7 +596,31 @@ impl Model {
                     return;
                 }
             }
-            let decoded: Vec<Vec<f32>> = missing.iter().zip(&bufs).map(|(&row, b)| x.ngram.decode(row, b)).collect();
+            // Unpacking a row is independent of every other row and gives bit-identical results however the work is
+            // split, but decoding across cores measured SLOWER here (STATUS 282 A/B, 8 interleaved arms: every long
+            // prompt 11-19% slower parallel than serial - thread spawn per prefetch call plus the per-thread Vec
+            // copies outweigh the spread).  Serial stays the default; `SHADOWZERO_PLE_DECODE_PAR=1` opts into the
+            // parallel decode.  One serial thread still left the join at the PLE layer waiting 0.5-3 s per
+            // sub-chunk on a 9k prompt (the mega-gaps in STATUS 282's profile; the row-list scan is the real cost).
+            let decoded: Vec<Vec<f32>> = if std::env::var("SHADOWZERO_PLE_DECODE_PAR").is_ok_and(|v| v == "1") {
+                let nthreads = std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(8)
+                    .min(missing.len().div_ceil(64)).max(1);
+                let chunk = missing.len().div_ceil(nthreads);
+                let mut out: Vec<Vec<f32>> = Vec::with_capacity(missing.len());
+                std::thread::scope(|s| {
+                    let mut hs: Vec<std::thread::ScopedJoinHandle<'_, Vec<Vec<f32>>>> = Vec::new();
+                    for (rs, bs) in missing.chunks(chunk).zip(bufs.chunks_mut(chunk)) {
+                        let ng = &x.ngram;
+                        hs.push(s.spawn(move || rs.iter().zip(bs).map(|(&row, b)| ng.decode(row, b)).collect::<Vec<_>>()));
+                    }
+                    for h in hs {
+                        out.extend(h.join().unwrap_or_else(|_| Vec::new()));
+                    }
+                });
+                out
+            } else {
+                missing.iter().zip(&bufs).map(|(&row, b)| x.ngram.decode(row, b)).collect()
+            };
             if let Ok(mut c) = self.ple_cache.write() {
                 for (&row, v) in missing.iter().zip(decoded) {
                     c.insert_capped(row, v);
