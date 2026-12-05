@@ -323,16 +323,22 @@ impl PleCache {
     }
 
     fn insert_capped(&mut self, row: i64, val: Vec<f32>) {
-        const CAP: usize = 65536;
+        // The rows one 9.5k prompt touches are about 103k (measured, STATUS 283), so the old 65,536-row FIFO
+        // evicts the rows the async prefetch had just read: the worker runs ahead of the GPU through the queued
+        // tickets, fills the cache, and pushes out the chunk the join is about to use (the probe saw a chunk's
+        // ticket finish with no wait, yet its rows had to be re-read inline on the main thread, 1.38 s).  A
+        // larger cache keeps a whole prompt (and the history re-fed by the next turn) in RAM at ~0.7 kB a row.
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| std::env::var("SHADOWZERO_PLE_CACHE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
         if self.map.contains_key(&row) {
             return;
         }
         let fifo = !std::env::var("SHADOWZERO_PLE_FIFO").is_ok_and(|v| v == "0");
-        if self.map.len() >= CAP {
+        if self.map.len() >= cap {
             if !fifo {
                 return;
             }
-            while self.map.len() >= CAP {
+            while self.map.len() >= cap {
                 if let Some(old) = self.order.pop_front() {
                     self.map.remove(&old);
                 } else {
@@ -546,10 +552,17 @@ impl Model {
         if seq == 0 {
             return;
         }
+        let t = ple_time();
         let w = ple_worker();
         let mut done = w.done_val.lock().unwrap();
         while *done < seq {
             done = w.done_cv.wait(done).unwrap();
+        }
+        drop(done);
+        if let Some(t) = t {
+            PLE_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ple_add(&PLE_WAIT_NS, t);
+            ple_stats_dump(seq, t);
         }
     }
 
@@ -572,6 +585,7 @@ impl Model {
     /// Reads and caches the n-gram rows that are not cached yet, in parallel (a pass's rows are random places in a
     /// 27 GB table, most of them not in the file cache: one read after another costs ~0.1 ms each).
     pub fn ple_prefetch(&self, rows: &[i64]) {
+        let t_scan = ple_time();
         let missing: Vec<i64> = match self.ple_cache.read() {
             Ok(c) => {
                 let mut m: Vec<i64> = rows.iter().copied().filter(|r| !c.map.contains_key(r)).collect();
@@ -581,18 +595,27 @@ impl Model {
             }
             Err(_) => return,
         };
+        if let Some(t) = t_scan {
+            ple_add(&PLE_SCAN_NS, t);
+        }
         if missing.len() < 2 {
             return;
         }
         if let Some(x) = self.exl3.as_ref() {
             let mut bufs: Vec<Vec<u8>> = missing.iter().map(|_| vec![0u8; x.ngram.words_per_row() * 2]).collect();
             {
+                let t_read = ple_time();
                 let mut jobs: Vec<(usize, u64, &mut [u8])> = missing.iter().zip(bufs.iter_mut())
                     .map(|(&row, b)| {
                         let (f, o, _) = x.ngram.row_range(row);
                         (f, o, b.as_mut_slice())
                     }).collect();
-                if self.pool.read_many(&mut jobs).is_err() {
+                let ok = self.pool.read_many(&mut jobs).is_ok();
+                if let Some(t) = t_read {
+                    PLE_READ_ROWS.fetch_add(missing.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    ple_add(&PLE_READ_NS, t);
+                }
+                if !ok {
                     return;
                 }
             }
@@ -602,6 +625,7 @@ impl Model {
             // copies outweigh the spread).  Serial stays the default; `SHADOWZERO_PLE_DECODE_PAR=1` opts into the
             // parallel decode.  One serial thread still left the join at the PLE layer waiting 0.5-3 s per
             // sub-chunk on a 9k prompt (the mega-gaps in STATUS 282's profile; the row-list scan is the real cost).
+            let t_dec = ple_time();
             let decoded: Vec<Vec<f32>> = if std::env::var("SHADOWZERO_PLE_DECODE_PAR").is_ok_and(|v| v == "1") {
                 let nthreads = std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(8)
                     .min(missing.len().div_ceil(64)).max(1);
@@ -621,10 +645,18 @@ impl Model {
             } else {
                 missing.iter().zip(&bufs).map(|(&row, b)| x.ngram.decode(row, b)).collect()
             };
+            if let Some(t) = t_dec {
+                PLE_DEC_ROWS.fetch_add(missing.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                ple_add(&PLE_DEC_NS, t);
+            }
+            let t_ins = ple_time();
             if let Ok(mut c) = self.ple_cache.write() {
                 for (&row, v) in missing.iter().zip(decoded) {
                     c.insert_capped(row, v);
                 }
+            }
+            if let Some(t) = t_ins {
+                ple_add(&PLE_INS_NS, t);
             }
             return;
         }
@@ -635,12 +667,19 @@ impl Model {
         // its reads on Windows, so threads sharing `self.files` only added spawn cost)
         let mut bufs: Vec<Vec<u8>> = missing.iter().map(|_| vec![0u8; rb]).collect();
         {
+            let t_read = ple_time();
             let mut jobs: Vec<(usize, u64, &mut [u8])> = missing.iter().zip(bufs.iter_mut())
                 .map(|(&row, b)| (t.shard, t.offset + row as u64 * rb as u64, b.as_mut_slice())).collect();
-            if self.pool.read_many(&mut jobs).is_err() {
+            let ok = self.pool.read_many(&mut jobs).is_ok();
+            if let Some(tt) = t_read {
+                PLE_READ_ROWS.fetch_add(missing.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                ple_add(&PLE_READ_NS, tt);
+            }
+            if !ok {
                 return;
             }
         }
+        let t_dec = ple_time();
         if let Ok(mut c) = self.ple_cache.write() {
             for (&row, b) in missing.iter().zip(&bufs) {
                 let mut y = vec![0f32; t.dims[0] as usize];
@@ -649,18 +688,26 @@ impl Model {
                 }
             }
         }
+        if let Some(tt) = t_dec {
+            PLE_DEC_ROWS.fetch_add(missing.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ple_add(&PLE_DEC_NS, tt);
+        }
     }
-
     /// Appends every row in `rows` into `out` under one read lock when cached, fetching misses in batch if needed.
     pub fn ple_extend_rows(&self, rows: &[i64], out: &mut Vec<f32>) {
         if rows.is_empty() {
             return;
         }
+        let t_ext = ple_time();
         let mut misses: Vec<i64> = Vec::new();
         if let Ok(c) = self.ple_cache.read() {
             if rows.iter().all(|r| c.map.contains_key(r)) {
                 for r in rows {
                     out.extend_from_slice(&c.map[r]);
+                }
+                if let Some(t) = t_ext {
+                    PLE_EXT_ROWS.fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    ple_add(&PLE_EXT_NS, t);
                 }
                 return;
             }
@@ -671,12 +718,20 @@ impl Model {
             }
         }
         if misses.len() >= 2 {
+            let t_pre = ple_time();
             self.ple_prefetch(&misses);
+            if let Some(t) = t_pre {
+                ple_add(&PLE_EXT_PRE_NS, t);
+            }
         }
         if let Ok(c) = self.ple_cache.read() {
             if rows.iter().all(|r| c.map.contains_key(r)) {
                 for r in rows {
                     out.extend_from_slice(&c.map[r]);
+                }
+                if let Some(t) = t_ext {
+                    PLE_EXT_ROWS.fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    ple_add(&PLE_EXT_NS, t);
                 }
                 return;
             }
@@ -684,12 +739,22 @@ impl Model {
         for &r in rows {
             out.extend(self.ple_row(r));
         }
+        if let Some(t) = t_ext {
+            PLE_EXT_ROWS.fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ple_add(&PLE_EXT_NS, t);
+        }
     }
 
     pub fn ple_row(&self, row: i64) -> Vec<f32> {
+        let t_one = ple_time();
         if let Ok(c) = self.ple_cache.read() {
             if let Some(v) = c.map.get(&row) {
-                return v.clone();
+                let v = v.clone();
+                if let Some(t) = t_one {
+                    PLE_ONE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ple_add(&PLE_ONE_NS, t);
+                }
+                return v;
             }
         }
         if let Some(x) = self.exl3.as_ref() {
@@ -699,6 +764,10 @@ impl Model {
             let y = x.ngram.decode(row, &b);
             if let Ok(mut c) = self.ple_cache.write() {
                 c.insert_capped(row, y.clone());
+            }
+            if let Some(t) = t_one {
+                PLE_ONE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ple_add(&PLE_ONE_NS, t);
             }
             return y;
         }
@@ -712,8 +781,14 @@ impl Model {
         if let Ok(mut c) = self.ple_cache.write() {
             c.insert_capped(row, y.clone());
         }
+        if let Some(t) = t_one {
+            PLE_ONE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ple_add(&PLE_ONE_NS, t);
+        }
         y
     }
+
+
 }
 
 /// The running state of one sequence: every layer's recurrent state or KV cache, and the token history.
@@ -1261,6 +1336,7 @@ pub fn route_biased(logits: &[f32], bias: &dyn Fn(usize) -> f32, k: usize) -> Ve
 /// and each of its heads, the hash of the last n tokens (EOS before the start and across an EOS) modulo the head's
 /// vocabulary, plus the head's offset.
 pub fn ple_rows(c: &Config, tokens: &[u32]) -> Vec<i64> {
+    let t_build = ple_time();
     let n = tokens.len();
     let last_eos = tokens.iter().rposition(|&t| t == c.ple_eos);
     let hist = |s: usize| -> i64 {
@@ -1279,6 +1355,11 @@ pub fn ple_rows(c: &Config, tokens: &[u32]) -> Vec<i64> {
             let i = (order - 2) * c.ple_heads_per_ngram + j;
             rows.push(mixed.rem_euclid(c.ple_vocab[i]) + c.ple_offsets[i]);
         }
+    }
+    if let Some(t) = t_build {
+        PLE_ROWS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PLE_ROWS_SCAN.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        ple_add(&PLE_ROWS_NS, t);
     }
     rows
 }
@@ -1424,6 +1505,59 @@ struct PleWorker {
 }
 static PLE_WORKER: std::sync::OnceLock<PleWorker> = std::sync::OnceLock::new();
 static PLE_LAST_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `SHADOWZERO_PLE_TIME=1` splits the host time of the PLE row path into phases (STATUS 283): cumulative
+/// nanoseconds and counts across the process, dumped by `ple_prefetch_wait_seq` after every join.
+/// The row-list build is timed inside `ple_rows` itself (it runs on the main thread both when a pass
+/// enqueues its rows and when `ple_batch` rebuilds them at the PLE layer); `ple_rows_scan` counts the
+/// prefix elements each call looks at for the EOS cut-off, so a quadratic row build shows up directly.
+static PLE_TIME_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PLE_ROWS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_ROWS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_ROWS_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_SCAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_READ_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_DEC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_DEC_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_INS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_EXT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_EXT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_EXT_PRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_ONE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_ONE_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_JOINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `Some(start)` when the PLE phase counters are on (`SHADOWZERO_PLE_TIME=1`), `None` otherwise: every
+/// instrumented phase takes this and adds its elapsed nanoseconds to the matching static when it is done.
+fn ple_time() -> Option<std::time::Instant> {
+    if *PLE_TIME_ON.get_or_init(|| std::env::var("SHADOWZERO_PLE_TIME").is_ok_and(|v| v == "1")) {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    }
+}
+
+fn ple_add(cell: &std::sync::atomic::AtomicU64, t: std::time::Instant) {
+    cell.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One line of cumulative PLE phase totals, printed at every `ple_prefetch_wait_seq` join under
+/// `SHADOWZERO_PLE_TIME=1` (the numbers are process-wide, so they grow across prompts in a run).
+fn ple_stats_dump(seq: u64, wait: std::time::Instant) {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("SHADOWZERO_PLE_STATS seq {seq}: join wait {:.0} ms | row-list build {:.0} ms {} calls {} prefix elems scanned | \
+               prefetch: cache scan {:.0} ms, file reads {:.0} ms {} rows, decode {:.0} ms {} rows, cache insert {:.0} ms | \
+               gather {:.0} ms {} rows, inline prefetch {:.0} ms, single rows {:.0} ms {} rows",
+              ms(wait.elapsed().as_nanos() as u64),
+              ms(g(&PLE_ROWS_NS)), g(&PLE_ROWS_CALLS), g(&PLE_ROWS_SCAN),
+              ms(g(&PLE_SCAN_NS)), ms(g(&PLE_READ_NS)), g(&PLE_READ_ROWS),
+              ms(g(&PLE_DEC_NS)), g(&PLE_DEC_ROWS), ms(g(&PLE_INS_NS)),
+              ms(g(&PLE_EXT_NS)), g(&PLE_EXT_ROWS), ms(g(&PLE_EXT_PRE_NS)),
+              ms(g(&PLE_ONE_NS)), g(&PLE_ONE_ROWS));
+}
 
 fn ple_worker() -> &'static PleWorker {
     PLE_WORKER.get_or_init(|| {
