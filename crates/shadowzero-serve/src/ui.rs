@@ -911,7 +911,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     .copy-btn:hover { opacity: 1; color: var(--text); }
     .bubble { position: relative; }
-    .bubble > .copy-btn.bubble-copy { opacity: 0; }
+    /* on a reply, on hover: Hide, Delete and Copy at its top right (STATUS 273) */
+    .bubble > .reply-tools { position: absolute; top: 0.3rem; right: 0.3rem; display: flex; gap: 0.15rem; padding: 0.1rem; background: var(--surface); border: 1px solid var(--border); border-radius: 0.5rem; opacity: 0; transition: opacity 0.12s ease; z-index: 2; }
+    .msg-row:hover .bubble > .reply-tools, .bubble > .reply-tools:focus-within { opacity: 1; }
+    /* a hidden message or reply: a line in its place, with Show */
+    .msg-row.msg-hidden { display: none !important; }
+    .hidden-stub { display: flex; align-items: center; gap: 0.5rem; width: 100%; max-width: 820px; box-sizing: border-box; margin: 0 auto 0.6rem; padding-left: 36px; font-size: 0.8rem; color: var(--text-muted); }
+    .hidden-stub.user { justify-content: flex-end; padding-left: 0; padding-right: 36px; }
+    .hidden-stub > span { font-style: italic; }
     /* under your messages: Copy and Resend (on hover, or on the newest one always) */
     .msg-row.user { padding-bottom: 1.45rem; }
     /* as wide as the words need, past a short bubble's left edge: squeezed to the bubble they broke letter by letter (STATUS 251) */
@@ -953,8 +960,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     .run-actions { display: flex; align-items: center; gap: 0.6rem; width: 100%; max-width: 820px; box-sizing: border-box; margin: 0.1rem auto 0.9rem; padding-left: 36px; font-size: 0.82rem; color: var(--text-muted); }
     .run-actions button { background: var(--accent-light); border: 1px solid var(--accent); border-radius: 0.5rem; color: var(--text); font: inherit; font-size: 0.82rem; padding: 0.3rem 0.85rem; cursor: pointer; }
     .run-actions button:hover { background: var(--accent); }
-    .msg-row:hover .bubble > .copy-btn.bubble-copy { opacity: 0.8; }
-    .msg-row .bubble > .copy-btn.bubble-copy:hover { opacity: 1; color: var(--text); }
 
     /* Input Area */
     #input-pane {
@@ -1643,6 +1648,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <p class="set-help">ShadowZero writes a structured summary of the older part of the chat (goal, rules, decisions, what is done, facts, next steps) and from then on reads that, your first message word for word and the recent messages, instead of every older message cut to a line. The chat keeps every message; it can read any of them again. Off: older messages are only shortened, as before.</p>
           <label class="set-toggle"><input type="checkbox" id="set-self-ctx" onchange="setSelfCtxOn(this.checked)"> Let ShadowZero manage its own context (experimental)</label>
           <p class="set-help">Each tool result tells ShadowZero its message number and how full the prompt budget is; silent mid-window shortening is paused so usage reaches 75%, when it can call collapse(start, end, summary) on finished earlier steps (snapped to step bounds automatically). The chat keeps every message. While this is on, the 65% snapshot above is not used and a new page starts at 97% of the prompt budget instead of 90%.</p>
+          <label class="set-toggle"><input type="checkbox" id="set-parallel-reads" onchange="setParallelReadsOn(this.checked)"> Run consecutive read-only tool calls at the same time (experimental)</label>
+          <p class="set-help">When one answer asks for several reads in a row (read_file, grep, glob, recall, search, note_read, note_search, web_search, web_fetch, memory_list), they start together instead of one after another, so a step with several reads takes about as long as its slowest call. Results still arrive in the order the calls were made, and everything that writes, runs a command or changes notes still waits its turn. Off by default.</p>
           <label class="set-toggle"><input type="checkbox" id="set-fold-turns" onchange="setFoldTurnsOn(this.checked)"> Fold a finished turn's steps into one line</label>
           <p class="set-help">The line says how many steps ran, how many files changed and what failed; failed steps, replies and the closing card stay in view, and a click shows every step. Applies to chats opened or finished from now on.</p>
           <label class="set-toggle"><input type="checkbox" id="set-extract-on" onchange="setExtractOn(this.checked)"> Let ShadowZero read big files in parts (the extract tool)</label>
@@ -1652,8 +1659,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
           <h3>Windows Tools <span class="tag" id="set-tools-tag">OFF</span></h3>
           <label class="set-toggle" for="set-tools-on"><input type="checkbox" id="set-tools-on" onchange="setToolsFromSettings(this.checked)"> Let ShadowZero use this PC's tools</label>
           <p class="set-help">On: it can read and edit files, run PowerShell commands, search your project and the web, write notes, and drive the browser preview. Off: it answers from what it knows and the files you attach, without touching your PC. Every tool call is shown in the chat before it runs. You can switch this from the Dashboard too. Takes effect from your next message.</p>
-          <label class="set-toggle"><input type="checkbox" id="set-parallel-reads" onchange="setParallelReadsOn(this.checked)"> Run consecutive read-only tool calls at the same time (experimental)</label>
-          <p class="set-help">When one answer asks for several reads in a row (read_file, grep, glob, recall, search, note_read, note_search, web_search, web_fetch, memory_list), they start together instead of one after another, so a step with several reads takes about as long as its slowest call. Results still arrive in the order the calls were made, and everything that writes, runs a command or changes notes still waits its turn. Off by default.</p>
         </div>
         <div class="dcard" id="set-card-pc">
           <h3>PC Control <span class="tag" id="set-pc-tag">OFF</span></h3>
@@ -2160,30 +2165,140 @@ canvas.spark { width: 100%; height: 64px; display: block; }
       try { document.execCommand('copy'); } catch (_) {}
       ta.remove();
     }
-    function copyBubble(btn) {
-      const text = visibleBubbleText(btn.parentElement);
-      const done = () => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200); };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, () => { fallbackCopyText(text); done(); });
-      } else { fallbackCopyText(text); done(); }
-    }
+    // on a reply, on hover: Hide and Delete (the whole reply) and Copy (this bubble), STATUS 273
     messagesEl.addEventListener('mouseover', (e) => {
       const row = e.target.closest ? e.target.closest('.msg-row') : null;
       if (!row || row.classList.contains('user')) return;
       const bubble = row.querySelector(':scope > .bubble');
-      if (!bubble) return;
-      if (!bubble.querySelector(':scope > .copy-btn')) {
-        const btn = document.createElement('button');
-        btn.className = 'copy-btn bubble-copy';
-        btn.textContent = 'Copy';
-        btn.onclick = () => copyBubble(btn);
-        bubble.appendChild(btn);
-      }
+      if (!bubble || bubble.querySelector(':scope > .reply-tools')) return;
+      const tools = document.createElement('div');
+      tools.className = 'msg-actions reply-tools';
+      tools.innerHTML = '<button type="button" class="msg-act" data-act="hide" title="Fold this whole reply out of sight; ShadowZero still reads it">Hide</button>' +
+        '<button type="button" class="msg-act" data-act="delete" title="Take this whole reply out of the chat and out of what ShadowZero reads">Delete</button>' +
+        '<button type="button" class="msg-act" data-act="copy" title="Copy what this bubble shows">Copy</button>';
+      bubble.appendChild(tools);
     });
 
-    // ---- under your messages: Copy (the words as typed) and Resend (ask it again from there); after a stopped run: Continue
+    // ---- under your messages: Copy (the words as typed), Resend (ask it again from there), Hide and Delete; after a stopped run: Continue
     const USER_ACTIONS = '<div class="msg-actions"><button type="button" class="msg-act" data-act="copy" title="Copy this message">Copy</button>' +
-      '<button type="button" class="msg-act" data-act="resend" title="Send this message again; what came after it is dropped">Resend</button></div>';
+      '<button type="button" class="msg-act" data-act="resend" title="Send this message again; what came after it is dropped">Resend</button>' +
+      '<button type="button" class="msg-act" data-act="hide" title="Fold this message out of sight; ShadowZero still reads it">Hide</button>' +
+      '<button type="button" class="msg-act" data-act="delete" title="Take this message and its reply out of the chat and out of what ShadowZero reads">Delete</button></div>';
+
+    // ---- Hide and Delete (STATUS 273). A unit is a message of yours or a whole reply (every step and tool result up to your next message).
+    // Hide keeps it in what ShadowZero reads and puts a line with Show in its place; the hidden units are saved with the chat as the history
+    // index each starts at. Delete takes it out of the history (a message of yours goes with its reply), and the saved chat is written over.
+    let hiddenMsgs = new Set();
+    function validHidden(list, n) {
+      return new Set((Array.isArray(list) ? list : []).filter(x => Number.isInteger(x) && x >= 0 && x < n));
+    }
+    // the hidden set, snapshot and collapses after history[a..b] is taken out: what was in it goes, what came after moves up
+    function afterDrop(a, b, hidden, snap, cols, n) {
+      const k = b - a + 1;
+      const h = [...hidden].filter(x => x < a || x > b).map(x => x > b ? x - k : x);
+      let s = snap;
+      if (s && s.upto > a) s = null;
+      else if (s) s = { ...s, pages: (s.pages || []).filter(x => x <= a) };
+      const c = (cols || []).filter(x => x.end < a || x.start > b)
+        .map(x => x.start > b ? { ...x, start: x.start - k, end: x.end - k, made: Number.isInteger(x.made) && x.made > b ? x.made - k : x.made } : x);
+      return { hidden: validHidden(h, n), snapshot: s, collapses: validCollapses(c, n) };
+    }
+    // the units drawn on screen, in order: {kind: 'user' | 'reply', start, end, rows}
+    function bubbleUnits() {
+      const units = [];
+      let reply = null;
+      for (const el of Array.from(messagesEl.children)) {
+        if (el.matches('.msg-row.user')) {
+          const h = Number(el.dataset.h);
+          if (reply) reply.end = Number.isInteger(h) ? h - 1 : reply.end;
+          reply = null;
+          if (!Number.isInteger(h)) continue;
+          units.push({ kind: 'user', start: h, end: h, rows: [el] });
+          reply = { kind: 'reply', start: h + 1, end: history.length - 1, rows: [] };
+          units.push(reply);
+        } else if (el.matches('.msg-row.assistant')) {
+          if (!reply) { reply = { kind: 'reply', start: 0, end: history.length - 1, rows: [] }; units.push(reply); }
+          reply.rows.push(el);
+        }
+      }
+      return units.filter(u => u.rows.length && u.start <= u.end);
+    }
+    function applyHidden() {
+      messagesEl.querySelectorAll(':scope > .hidden-stub').forEach(s => s.remove());
+      messagesEl.querySelectorAll(':scope > .msg-row.msg-hidden').forEach(r => r.classList.remove('msg-hidden'));
+      if (!hiddenMsgs.size) return;
+      for (const u of bubbleUnits()) {
+        if (!hiddenMsgs.has(u.start)) continue;
+        u.rows.forEach(r => r.classList.add('msg-hidden'));
+        const stub = document.createElement('div');
+        stub.className = 'hidden-stub' + (u.kind === 'user' ? ' user' : '');
+        stub.dataset.h = String(u.start);
+        stub.title = 'Hidden from view only: ShadowZero still reads it';
+        stub.innerHTML = `<span>${u.kind === 'user' ? 'Your message is hidden' : 'A reply is hidden'}</span><button type="button" class="msg-act" data-act="unhide">Show</button>`;
+        u.rows[0].before(stub);
+      }
+    }
+    function unitOfRow(row) {
+      return bubbleUnits().find(u => u.rows.includes(row)) || null;
+    }
+    function hideUnit(row, show) {
+      if (show) hiddenMsgs.delete(Number(row.dataset.h));
+      else {
+        const u = unitOfRow(row);
+        if (!u) return;
+        hiddenMsgs.add(u.start);
+      }
+      applyHidden();
+      saveCurrent();
+    }
+    // draw the whole chat again from history, keeping where it was scrolled to
+    function redrawChat() {
+      const top = messagesEl.scrollTop;
+      messagesEl.innerHTML = '';
+      document.querySelectorAll('.run-actions').forEach(e => e.remove());
+      history.forEach((m, i) => renderSaved(m, i, history));
+      foldTurns();
+      offerContinueIfStopped();
+      pinFromHistory();
+      drawRunPane();
+      messagesEl.scrollTop = top;
+    }
+    // the first click asks, a second within 4 s deletes
+    // a refusal is said on the button itself (the line under the input box was missed, STATUS 274)
+    function refuseOnButton(btn, text, why) {
+      const title = btn.dataset.title || (btn.dataset.title = btn.title);
+      btn.classList.add('confirm');
+      btn.textContent = text;
+      btn.title = why;
+      timingInfo.textContent = why;
+      setTimeout(() => { if (btn.isConnected) { btn.classList.remove('confirm'); btn.textContent = 'Delete'; btn.title = title; } }, 3000);
+    }
+    function deleteUnit(row, btn) {
+      if (isGenerating || stepBusy) { refuseOnButton(btn, 'Stop the reply first', 'A reply is being written: stop it (or wait for it to end), then delete.'); return; }
+      const units = bubbleUnits();
+      const at = units.findIndex(u => u.rows.includes(row));
+      if (at < 0) return;
+      const u = units[at];
+      const a = u.start;
+      let b = u.end;
+      if (u.kind === 'user' && units[at + 1] && units[at + 1].kind === 'reply' && units[at + 1].start === u.end + 1) b = units[at + 1].end;
+      if (a === 0 && b >= history.length - 1) { refuseOnButton(btn, 'That is the whole chat', 'Deleting this would empty the chat: delete the chat from the list instead.'); return; }
+      if (!btn.classList.contains('confirm')) {
+        btn.classList.add('confirm');
+        btn.textContent = u.kind === 'user' && b > a ? 'Delete it and its reply?' : 'Delete?';
+        setTimeout(() => { if (btn.isConnected) { btn.classList.remove('confirm'); btn.textContent = 'Delete'; } }, 4000);
+        return;
+      }
+      history.splice(a, b - a + 1);
+      const r = afterDrop(a, b, hiddenMsgs, ctxSnapshot, ctxCollapses, history.length);
+      hiddenMsgs = r.hidden;
+      ctxSnapshot = r.snapshot;
+      ctxCollapses = r.collapses;
+      redrawChat();
+      replaceOnSave = true;   // the saved chat loses them too, instead of getting them back by merging
+      saveCurrent();
+      timingInfo.textContent = `Deleted ${b - a + 1} message${b > a ? 's' : ''}.`;
+    }
     // the words of a message of yours as you typed them (attached files' contents and pictures left out)
     function typedText(m) {
       const txt = messageText(m);
@@ -2221,6 +2336,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         else ctxSnapshot.pages = (ctxSnapshot.pages || []).filter(x => x <= i);
       }
       ctxCollapses = validCollapses(ctxCollapses, history.length);
+      hiddenMsgs = validHidden([...hiddenMsgs], history.length);
       let n = row.nextElementSibling;
       while (n) { const next = n.nextElementSibling; n.remove(); n = next; }
       replaceOnSave = true;   // the saved chat loses those messages too, instead of keeping them by merging
@@ -2251,10 +2367,14 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     messagesEl.addEventListener('click', e => {
       const btn = e.target.closest && e.target.closest('.msg-act');
       if (!btn) return;
+      if (btn.dataset.act === 'unhide') { const stub = btn.closest('.hidden-stub'); if (stub) hideUnit(stub, true); return; }
       const row = btn.closest('.msg-row');
-      const m = row && history[Number(row.dataset.h)];
+      if (!row) return;
+      const m = row.classList.contains('user') ? history[Number(row.dataset.h)] : null;
       if (btn.dataset.act === 'copy') copyText(m && m.role === 'user' ? typedText(m) : visibleBubbleText(row.querySelector('.bubble')), btn);
       else if (btn.dataset.act === 'resend') resendFrom(row, btn);
+      else if (btn.dataset.act === 'hide') hideUnit(row, false);
+      else if (btn.dataset.act === 'delete') deleteUnit(row, btn);
     });
 
     // Global keyboard shortcuts: Escape closes dialogs/dropdowns or stops generation; Ctrl+K searches chats; Ctrl+Shift+O starts a new chat; Ctrl+Shift+P opens the command palette
@@ -2574,6 +2694,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
     }
     let selfCtxOn = localStorage.getItem('shadow_self_ctx') === 'true';
     function setSelfCtxOn(on) { selfCtxOn = !!on; localStorage.setItem('shadow_self_ctx', selfCtxOn); }
+    let parallelReadsOn = localStorage.getItem('shadow_parallel_reads') === 'true';
+    function setParallelReadsOn(on) { parallelReadsOn = !!on; localStorage.setItem('shadow_parallel_reads', parallelReadsOn); }
     function selfCtxActive() { return selfCtxOn && toolsEnabled && serverCtx > 0; }
     let ctxCollapses = [];                 // [{start, end, summary, made}], by start, not overlapping; made = history.length when made
     let lastPromptTokens = 0;              // actual prompt_n + cache_n from last server timings (excludes discarded thinking tokens)
@@ -2722,8 +2844,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
         'Copy exact paths, constants, numbers, and line numbers verbatim from the visible messages into summary (never guess values from shortened outputs — call recall first if needed); originals stay archived (`recall message=N`). ' +
         'Any mN numbers inside a finished stretch work: `start` and `end` snap to full steps automatically while keeping m0, your latest user message, and the current tail untouched.',
       input_schema: { type: 'object', properties: {
-    let parallelReadsOn = localStorage.getItem('shadow_parallel_reads') === 'true';
-    function setParallelReadsOn(on) { parallelReadsOn = !!on; localStorage.setItem('shadow_parallel_reads', parallelReadsOn); }
         start: { type: 'integer', description: 'First message number in the span to collapse (mN)' },
         end: { type: 'integer', description: 'Last message number in the span to collapse (mN), inclusive' },
         summary: { type: 'string', description: 'Concise summary preserving everything still needed from those messages (' + SELF_CTX_SUMMARY_MIN + '-' + SELF_CTX_SUMMARY_MAX + ' chars; a long span allows up to a sixth of its characters, at most 8000)' } },
@@ -4334,6 +4454,7 @@ void main() {
       }
       if (rows.length) turns.push(rows);
       (lastOnly ? turns.slice(-1) : turns).forEach(t => summarizeTurn(t, lastOnly ? seconds : 0));
+      applyHidden();
     }
     // "Ran 2 commands, read 3 files"
     function toolGroupText(kinds, failed, running) {
@@ -4942,6 +5063,7 @@ void main() {
       notesPrev = '';
       ctxSnapshot = null;
       ctxCollapses = [];
+      hiddenMsgs = new Set();
       resetPromptGauge();
       renderNotes();
       attachments.length = 0;
@@ -5271,6 +5393,7 @@ void main() {
         scratchpad = carriedNotes;
         ctxSnapshot = null;
         ctxCollapses = [];
+        hiddenMsgs = new Set();
         resetPromptGauge();
         renderNotes();
         attachments.length = 0;
@@ -5675,7 +5798,7 @@ void main() {
             // with parallel reads on, consecutive side-effect-free calls run at the same time:
             // they touch nothing, so order does not matter to the tools - only to the history,
             // which is still written in call order as each result lands
-            let mut inflight = null;
+            let inflight = null;
             for (let ti = 0; ti < toolCalls.length; ti++) {
               const tc = toolCalls[ti];
               // finish: the status of the task as a card, no tool run; refused (a tool result the model reads) when it came with other calls or says nothing
@@ -5711,8 +5834,28 @@ void main() {
                 continue;
               }
 
+              // start the batch: every side-effect-free call from here runs at once (at most
+              // 8); the loop still walks the calls in order and waits on each promise in turn,
+              // so the cards, the notes and the history land exactly as they did one by one
+              if (!inflight || inflight.next < ti) inflight = null;
+              if (!inflight && parallelReadsOn && !fin && isParallelTool(tc.name)) {
+                let end = ti;
+                while (end < toolCalls.length && end - ti < 8 && isParallelTool(toolCalls[end].name)
+                       && !(toolCalls[end].name === 'finish' && finishActive() && checkFinish(toolCalls[end].arguments, toolCalls.length).ok)) end++;
+                if (end > ti) {
+                  const promises = [];
+                  for (let bi = ti; bi < end; bi++) {
+                    const bt = toolCalls[bi];
+                    activityTool(bt);
+                    promises.push(executeLocalTool(bt.name, bt.arguments, stepSignal)
+                      .catch(e => ({ output: 'Tool failed: ' + ((e && e.message) || e), is_error: true })));
+                  }
+                  inflight = { next: ti, promises };
+                }
+              }
               let result;
               if (fin) result = { name: 'finish', output: fin.output, is_error: true };
+              else if (inflight && inflight.next === ti) { inflight.next++; result = await inflight.promises.shift(); }
               else {
                 toolCard.classList.add('running');
                 activityTool(tc);
@@ -5974,28 +6117,8 @@ void main() {
       if (el) el.textContent = val;
     }
     function setHTML(id, val) {
-              // start the batch: every side-effect-free call from here runs at once (at most
-              // 8); the loop still walks the calls in order and waits on each promise in turn,
-              // so the cards, the notes and the history land exactly as they did one by one
-              if (!inflight || inflight.next < ti) inflight = null;
-              if (!inflight && parallelReadsOn && !fin && isParallelTool(tc.name)) {
-                let end = ti;
-                while (end < toolCalls.length && end - ti < 8 && isParallelTool(toolCalls[end].name)
-                       && !(toolCalls[end].name === 'finish' && finishActive() && checkFinish(toolCalls[end].arguments, toolCalls.length).ok)) end++;
-                if (end > ti) {
-                  const promises = [];
-                  for (let bi = ti; bi < end; bi++) {
-                    const bt = toolCalls[bi];
-                    activityTool(bt);
-                    promises.push(executeLocalTool(bt.name, bt.arguments, stepSignal)
-                      .catch(e => ({ output: 'Tool failed: ' + ((e && e.message) || e), is_error: true })));
-                  }
-                  inflight = { next: ti, promises };
-                }
-              }
       const el = document.getElementById(id);
       if (el) el.innerHTML = val;
-              else if (inflight && inflight.next === ti) { inflight.next++; result = await inflight.promises.shift(); }
     }
     function setWidth(id, val) {
       const el = document.getElementById(id);
@@ -6291,6 +6414,7 @@ void main() {
       const snapNotes = scratchpad;
       const snapSnapshot = ctxSnapshot;
       const snapCollapses = ctxCollapses.slice();
+      const snapHidden = [...hiddenMsgs].sort((x, y) => x - y);
       let savedId = snapId;
       // merge-on-save: refetch the server's copy of this chat and append ONLY the page's own new
       // turns INTO it instead of overwriting it with the page's whole history, so this page and
@@ -6339,6 +6463,7 @@ void main() {
         const payload = { history: outHist, notes: snapNotes, id: snapId };
         if (snapSnapshot) payload.snapshot = snapSnapshot;
         if (snapCollapses.length) payload.collapses = snapCollapses;
+        if (snapHidden.length) payload.hidden = snapHidden;
         if (snapProjectId !== null) payload.project_id = snapProjectId;
         const r = await fetch('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shadow-client': liveClient },
           body: JSON.stringify(payload) });
@@ -6814,6 +6939,7 @@ void main() {
       notesPrev = '';
       ctxSnapshot = validSnapshot(c.snapshot, history.length);
       ctxCollapses = validCollapses(c.collapses, history.length);
+      hiddenMsgs = validHidden(c.hidden, history.length);
       resetPromptGauge();
       renderNotes();
       attachments.length = 0;
@@ -6844,6 +6970,7 @@ void main() {
         currentProjectId = null;
         rememberLastContext();
         history.length = 0;
+        hiddenMsgs = new Set();
         sendQueue.length = 0;
         queuePaused = false;
         renderQueue();
@@ -6945,6 +7072,7 @@ void main() {
       notesPrev = '';
       ctxSnapshot = validSnapshot(c.snapshot, history.length);
       ctxCollapses = validCollapses(c.collapses, history.length);
+      hiddenMsgs = validHidden(c.hidden, history.length);
       renderNotes();
       if (grew && n > 0) {
         for (let i = n; i < history.length; i++) renderSaved(history[i], i, history);
@@ -7412,6 +7540,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       if (i < 0) return;
       history.length = i + 1;
       ctxCollapses = validCollapses(ctxCollapses, history.length);
+      hiddenMsgs = validHidden([...hiddenMsgs], history.length);
       const rows = Array.from(messagesEl.querySelectorAll('.msg-row'));
       let lastUser = -1;
       rows.forEach((r, k) => { if (r.classList.contains('user')) lastUser = k; });
@@ -7435,6 +7564,7 @@ html('d-ramfree', gib(ram.system_available_bytes || 0) + '<small>GiB free</small
       document.getElementById('set-page-break').checked = pageBreakOn;
       document.getElementById('set-extract-on').checked = extractOn;
       document.getElementById('set-self-ctx').checked = selfCtxOn;
+      document.getElementById('set-parallel-reads').checked = parallelReadsOn;
       document.getElementById('set-fold-turns').checked = foldTurnsOn;
       loadMemory();
       loadVault();
@@ -7706,7 +7836,6 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
       const ask = async messages => {
         const r = await fetch('/v1/chat/completions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-      document.getElementById('set-parallel-reads').checked = parallelReadsOn;
           body: JSON.stringify({ messages, stream: false, max_tokens: 3000, temperature: 0.3, chat_template_kwargs: { enable_thinking: false } })
         });
         if (!r.ok) return '';
@@ -7921,6 +8050,12 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
     // ---- the read-only treadmill: a model that has read, lost the text to the shortening, and reads again never reaches an edit (one saved run: 132 calls, 75 recalls, 2 notes, 0 edits)
     const READ_ONLY_TOOLS = new Set(['read_file', 'grep', 'glob', 'recall', 'search', 'note_read', 'note_search']);
     const PROGRESS_TOOLS = new Set(['notes', 'note_write', 'edit_file', 'write_file', 'replace_lines']);
+    // tools with no side effect on this PC or the model's state: two of them may run at the
+    // same time (the page's parallel-reads switch); anything that writes or acts stays serial
+    const PARALLEL_TOOLS = new Set(['web_search', 'web_fetch', 'memory_list']);
+    function isParallelTool(name) {
+      return parallelReadsOn && (READ_ONLY_TOOLS.has(name) || PARALLEL_TOOLS.has(name));
+    }
     function readOnlyStreak(name, streak) {
       if (PROGRESS_TOOLS.has(name)) return 0;
       return READ_ONLY_TOOLS.has(name) ? streak + 1 : streak;
@@ -8069,12 +8204,6 @@ card.addEventListener('dragstart', e => {
 </body>
 </html>
 "##;
-    // tools with no side effect on this PC or the model's state: two of them may run at the
-    // same time (the page's parallel-reads switch); anything that writes or acts stays serial
-    const PARALLEL_TOOLS = new Set(['web_search', 'web_fetch', 'memory_list']);
-    function isParallelTool(name) {
-      return parallelReadsOn && (READ_ONLY_TOOLS.has(name) || PARALLEL_TOOLS.has(name));
-    }
 
 const MONITOR_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en" class="dark h-full">

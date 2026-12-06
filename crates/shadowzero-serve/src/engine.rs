@@ -3454,7 +3454,14 @@ fn answer<'c>(
     let loop_guard = spec > 0 && std::env::var("SHADOWZERO_LOOP_GUARD").map_or(true, |v| v != "0");
     let mut made: Vec<u32> = Vec::new();
     let mut gen_checked = 0usize;
+    // the per-reply thinking line (STATUS 286): how many tokens it thought and what closed the think block, to see how often the budget is hit
+    let thinks = em.reasoning;
+    let mut think_n: Option<usize> = None;
+    let mut loop_closed = false;
     while n < max_tokens {
+        if thinks && think_n.is_none() && !em.reasoning {
+            think_n = Some(n);
+        }
         let looping = loop_guard && em.reasoning && !forced && made.len() >= gen_checked + 32 && {
             gen_checked = made.len();
             repeating_tail(&made, 3, 96).is_some()
@@ -3484,6 +3491,7 @@ fn answer<'c>(
             forced = true;
             forced_next = None;
             if looping {
+                loop_closed = true;
                 eprintln!("shadowzero serve: the reply started repeating itself after {n} tokens of thinking: the think block is closed");
             }
             let closer = tok.encode(if looping { "\n\nI am repeating myself, so that is enough thinking: the answer now.\n</think>\n\n" }
@@ -4204,6 +4212,14 @@ fn answer<'c>(
     }
     sess.flush_round(snap.as_ref())?;
     em.flush(&req.tx);
+    if thinks {
+        // closed by: "model" (it closed it itself, or opened a tool call), "budget", "loop" (the loop guard), "end-token" (it ended its turn
+        // inside the block), "open" (the reply ended still thinking: max_tokens or a cancel); the count is to within a speculation pass
+        let how = if loop_closed { "loop" } else if forced { "budget" } else if stray_end { "end-token" } else if think_n.is_some() || !em.reasoning { "model" } else { "open" };
+        let budget = if think_budget == usize::MAX { "none".to_string() } else { think_budget.to_string() };
+        eprintln!("shadowzero serve: thinking: effort {:?}, {} tokens of {} budget, closed by {how}; {n} tokens in all (finish {finish})",
+                  req.opts.effort, think_n.unwrap_or(n), budget);
+    }
     // a turn that ends with no reply text at all (the page shows "ended its turn without writing a reply"): what the model's last tokens were
     // (STATUS 194: found by a stall nobody could explain from the page; `hist` holds the prompt and then every token generated)
     if n > 0 && em.first_content && finish != "cancelled" {
