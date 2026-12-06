@@ -2396,3 +2396,63 @@ updated: vault [[Engram research vs our PLE]].
   tasks deleted. OPEN: re-run tail-warm 4+4 with the port-clash fixed (wait for 8091
   free between sessions); instrument the row-hit rate to confirm the half-coverage
   hypothesis; measure the multi-turn + across-restart benefit, which is the real prize.
+## 2026-12-06 - 294. Tail-12 GiB pre-touch re-run at n=4: 293's -24.9% did NOT reproduce (-3.8%, noise)
+
+**What this tests.** 293 measured the last-12 GiB of the 24.4 GiB ngram file warm at
+-24.9% on only n=2 pairs (TA4 15,699.8 / TB5 11,790.3 / TB6 11,880.2 / TA7 15,829.8 ms),
+with sessions 0-3 lost to a port-8091 clash (os error 10048). This is the same A-B-B-A
+x2 tail-12 GiB pre-touch A/B re-run at n=4 per side, with a FreePort8091 guard that
+kills any stray shadowzero holding 8091 before every server start.
+
+**Setup.** Scheduled task ShadowPleWarmTail294 (deleted after the run), wrapper
+bench/agent-2026-12-03/ple_warmtail294.ps1 started 11:10:47 (start_tail294.ps1),
+target-dev exe 12/05 16:48:16 (the 284+285 build), run_capped.ps1 CapGiB 44 FloorGiB 3,
+serve --port 8091 --ctx 65536. One fresh server load per session, ONE cold 9,538-token
+prompt (STATUS.md[20000:48000], tools/ple_ab285_client.py, temp 0, max_tokens 24).
+B arm pre-touches the last 12 GiB with warm293.py --tail 12 after health, before the
+prompt; A arm does nothing. 8081 parked per session, resumed at the end.
+
+**Results (all 8 sessions valid, hash ce1d5f5e identical everywhere, prompt_n 9538,
+pred_n 24):**
+
+| session | arm | prompt_ms | pred_ms | wall_s |
+| --- | --- | --- | --- | --- |
+| RA0 | A cold | 15,241.4 | 410.7 | 15.67 |
+| RB1 | B warm tail | 15,853.6 | 408.6 | 16.28 |
+| RB2 | B warm tail | 13,716.2 | 422.8 | 14.16 |
+| RA3 | A cold | 15,947.5 | 409.3 | 16.38 |
+| RA4 | A cold | 14,865.2 | 414.5 | 15.30 |
+| RB5 | B warm tail | 12,932.0 | 461.6 | 13.41 |
+| RB6 | B warm tail | 15,880.6 | 411.2 | 16.31 |
+| RA7 | A cold | 14,644.1 | 414.0 | 15.09 |
+
+- A mean **15,174.5 ms** (range 14,644-15,948), B mean **14,595.6 ms** (range
+  12,932-15,881) = **-3.8%**, inside the +-8% wall-clock noise band. INCONCLUSIVE.
+- The B range overlaps the A range completely: B's two fast sessions (12,932, 13,716)
+  sit next to B's two slow ones (15,854, 15,881) which match A exactly.
+- pred_ms: A mean 412.1 vs B mean 426.0 (noise, no effect).
+- The pre-touch itself: 12.00 GiB read in 10.2 / 10.8 / 11.1 / 11.4 s (~1.1 GiB/s);
+  free RAM after it 12.45 / 15.66 / 20.65 / 12.50 GiB - the 12 GiB tail cannot stay
+  resident on this 64 GiB box while a 44 GiB model load is running.
+
+**Conclusion.** 293's tail-12 GiB -24.9% was n=2 and did not reproduce at n=4: the
+"about half the scattered rows live in the file tail" hypothesis is NOT supported by
+this measurement. Sequential tail warm-up is not a usable lever for cold prompts:
+it costs ~11 s once to buy -0.6 s of prompt time on average, a clear net loss for a
+one-shot prompt; it only pays off if the same prompt is repeated many times against
+the same server (which is the 284 steady-repeat case, already fixed by the cache cap).
+What IS confirmed again: cold 9,538-token prompt time on this box is bimodal at the
+session level (12.9-15.9 s) and the mode is set by the OS page-cache state of the
+24.4 GiB ngram file, which no sequential pre-touch reliably controls.
+
+**Not measured.** Whether the page cache survives a server exit (293 open lead);
+which byte offsets the scattered rows actually land on (a PLE_TIME row-offset probe
+would say whether the tail hypothesis is even testable); whether a smaller tail
+(e.g. 4 GiB, fitting in free RAM) helps; 15k-token prompts; multi-turn growth.
+
+**Housekeeping.** 8081 resumed 11:22:17, health 200, ready, busy false, decode
+75.05 tok/s. The port guard worked: 4 stray servers on 8091 were killed between
+sessions (PIDs 21420, 26660, 13848, 24752), zero os-error-10048 losses this run.
+Task ShadowPleWarmTail294 deleted. Files: ple_warmtail294.ps1, start_tail294.ps1,
+warm293.py, ple_ab285_client.py in bench/agent-2026-12-03/; results
+target\bench\pleab285-R{A,B}{0..3}.jsonl, log target\bench\plewarmtail294-run.log.
