@@ -2490,3 +2490,41 @@ target\bench\pleab285-R{A,B}{0..3}.jsonl, log target\bench\plewarmtail294-run.lo
   with the tier on); hit rate inside a prompt (some rows will miss - collisions, cap eviction);
   tier survival across an OS reboot; the 24 GiB page-cache state still swings cold X 15.9-20.9 s.
 - Open: making the tier default-on (it is opt-in now); cap sizing; a GGUF branch (EXL3 only today).
+## 2026-12-06 - 296. PLE decoded-row hot tier flipped DEFAULT-ON (off-switch `SHADOWZERO_PLE_HOT=0`); more reps n=8 confirm the win (-16.1%, 6 of 8 overlap)
+
+**What changed.** `forward.rs` load_inner gate (line ~413) flipped from opt-in
+`SHADOWZERO_PLE_HOT=1` (`is_ok_and(|v| v == "1")`) to default-ON for EXL3 models:
+`.filter(|_| std::env::var("SHADOWZERO_PLE_HOT").map(|v| v != "0").unwrap_or(true))`.
+Off-switch is `SHADOWZERO_PLE_HOT=0`; opening the tier never fails the load.
+`cargo test --release -p shadowzero-model` (target-dev) all pass (40 lib tests incl.
+`plehot::tests::hot_round_trip` 0.18 s); `cargo build --release -p shadowzero` (target-dev)
+clean (35.16 s). No fidelity gate was needed: the tier only changes WHERE a row is read
+from - the decoded row bytes are identical (header fp + row-id must match or it misses),
+and every A/B session produced the identical output hash `ce1d5f5e`.
+
+**Measurement (scheduled task ShadowPleHot295/296 pattern, 8081 parked per session).**
+16 fresh-server cold first-prompt sessions (9,538-tok prompt, max_tokens 24, temp 0,
+`ple_ab285_client.py`, tags N{X,B}{1..16}), X-B-B-X x4, interleaved:
+X = tier OFF (`SHADOWZERO_PLE_HOT=0`), B = tier ON (env unset = new default).
+The hot file was already primed by the 295 bench
+(`ple_hot_97e4c4bc535e8430.bin`, 171,966,464 B = cap x slot exact).
+
+- X OFF prompt_ms 15,154.8 / 15,332.4 / 15,303.1 / 17,742.8 / 15,084.5 / 17,382.5 /
+  15,097.8 / 14,822.3 -> mean **15,740.0** (min 14,822.3, max 17,742.8)
+- B ON  prompt_ms 11,526.6 / 15,659.6 / 15,917.2 / 10,636.5 / 13,880.0 / 12,335.8 /
+  14,695.0 / 11,058.5 -> mean **13,213.6** (min 10,636.5, max 15,917.2) = **-16.1%**
+- 6 of 8 B samples beat every X sample; one overlap (NX16 14,822 vs NB3 15,660 /
+  NB6 15,917). 295's n=4 pair showed -30.4% with no overlap; n=8 is the honest number.
+- pred_ms means X 489.4 vs B 536.2 (+9.4%): decode is consistently a little SLOWER
+  with the tier on (~40 ms over 24 tokens) - the writer thread's background writes
+  compete with decode-time row reads. Not fixed; recorded as-is.
+- Hot file stayed 171,966,464 B the whole run (LastWriteTime 15:38:58, B sessions
+  still writing it) - the 295 seek bug does not recur, no growth.
+- All 16 sessions hash `ce1d5f5e`, prompt_n 9538, pred_n 24.
+
+**Not measured / open.** Whether the tier (file + OS cache) survives a REBOOT; the
+multi-turn gather win (1,200-2,300 ms/turn, STATUS 290) with the tier on; cap sizing
+beyond 262,144 rows; the GGUF branch (tier is EXL3-only); the ~40 ms decode cost of the
+writer thread; the ngram collision audit (20M non-prime slots vs Engram PRIME moduli).
+The bimodal spread is still there (B max 15,917) - the tier reduces but does not remove
+it; the raw-read miss path still pays the 24.4 GiB file's cold random reads.

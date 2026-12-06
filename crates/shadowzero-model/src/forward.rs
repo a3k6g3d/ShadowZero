@@ -408,10 +408,11 @@ impl Model {
         let paths: Vec<_> = g.shards.iter().map(|s| s.path.clone()).collect();
         let workers = std::env::var("SHADOWZERO_READ_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(READ_WORKERS);
         let pool = ReadPool::new(&paths, workers)?;
-        // The decoded-row hot tier (STATUS 295): opt-in `SHADOWZERO_PLE_HOT=1`, EXL3 only.  Opening it never
-        // fails the load: a model without the tier simply reads and decodes rows as before.
+        // The decoded-row hot tier (STATUS 295/296): ON by default for EXL3 models, off-switch
+        // `SHADOWZERO_PLE_HOT=0`.  Opening it never fails the load: a model without the tier simply reads
+        // and decodes rows as before.
         let hot = exl3.as_ref()
-            .filter(|_| std::env::var("SHADOWZERO_PLE_HOT").is_ok_and(|v| v == "1"))
+            .filter(|_| std::env::var("SHADOWZERO_PLE_HOT").map(|v| v != "0").unwrap_or(true))
             .and_then(|x| crate::plehot::Hot::open(&x.dir, x.ngram.shards.len(), x.ngram.rows_per_shard as u64, x.ngram.bits as u64, x.ngram.dim));
         Ok(Model { g, cfg, files, pool, dense, lean, ple_cache: std::sync::RwLock::new(PleCache::new()), exl3, hot })
     }
