@@ -2528,3 +2528,50 @@ beyond 262,144 rows; the GGUF branch (tier is EXL3-only); the ~40 ms decode cost
 writer thread; the ngram collision audit (20M non-prime slots vs Engram PRIME moduli).
 The bimodal spread is still there (B max 15,917) - the tier reduces but does not remove
 it; the raw-read miss path still pays the 24.4 GiB file's cold random reads.
+## 2026-12-06 - 297. PLE n-gram hash collision audit CLOSED: the moduli are ALREADY 16 distinct primes; no lever left to pull
+
+The Engram-research premise ("our 20M slots are non-prime, divisible by 128,
+vs Engram's PRIME moduli -> systematic low-bit collisions") is WRONG for this
+model. The hash parameters are tensors inside ngram_embedding.safetensors
+(read by seek from its header, not __metadata__; bench/agent-2026-12-03/
+read_ple_tensors.py), prefix model.language_model.layers.1.ple.ple_embedding.
+ngram_embedding.*:
+  head_vocab_sizes  = [20000003, 20000023, 20000033, 20000047, 20000059,
+                       20000063, 20000069, 20000077, 20000081, 20000093,
+                       20000107, 20000147, 20000153, 20000159, 20000161,
+                       20000171]  = the first 16 PRIMES >= 20,000,000
+                       (all verified prime, Miller-Rabin)
+  head_offsets      = cumulative sums of those vocabs (total table 320,001,446)
+  layer_multipliers = [23703573157769, 20109073645365, 8052911324071], all ODD
+                      (mult0 also prime)
+make_ngram_vocab_size_divisible_by=128 in config.json is the TABLE ROW
+ALLOCATION (rows_per_shard rounding), not the hash modulus: the modulus is
+`mixed.rem_euclid(ple_vocab[i])` (forward.rs ple_rows, 1395-1422) and
+ple_vocab is exactly the prime list above. The Engram collision lever is
+therefore ALREADY IMPLEMENTED by the model author.
+
+Empirical audit (CPU-only, no GPU park; collision_audit{,2,3}.py) replicating
+ple_rows() exactly over Zipf(alpha=1.05, vocab 151,936) token draws:
+- per-head aliasing of DISTINCT contexts (2M draws -> 1,123,399 distinct
+  2-grams / 1,793,936 distinct 3-grams): ~2.74% (order 2) and ~4.36% (order 3)
+  for every one of the 16 heads - exactly the ideal-uniform birthday bound for
+  that many contexts into 20M slots. Prime and a shared round 20,000,000
+  modulus give the SAME per-head number: primality cannot beat the birthday
+  bound per head.
+- the real win of DISTINCT primes is cross-head independence: full aliasing
+  (two distinct contexts colliding in ALL 8 heads of an order, i.e. the pair
+  becomes indistinguishable across the whole PLE layer) = 0.0000% (0 of
+  204,402 / 283,012 distinct contexts) with the real distinct-prime moduli,
+  vs 0.4941% (order 2) / 0.7152% (order 3) with a shared round modulus -
+  with all heads equal, `mixed % 20M` is the same slot in every head, so one
+  birthday hit aliases the pair 8x.
+- low-bit bias of `mixed` (bits 0..7, 20k order-3 draws): P(1) = 0.495-0.503,
+  unbiased (the XOR-of-odd-products mix is sound).
+
+NOT measured: aliasing on real model output text (Zipf alpha 1.05 is an
+assumption); effect of the few % aliasing on generation quality (would need a
+re-train to change the table anyway). CONCLUSION: no collision lever for us;
+any future PLE re-train should keep distinct prime moduli.
+
+Also in this commit: tools/rebuild_restart.ps1 (mine, untracked until now) -
+rebuild-and-restart helper for a test server, DryRun-tested.
