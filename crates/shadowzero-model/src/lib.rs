@@ -15,6 +15,7 @@ pub mod json;
 pub mod nfc;
 pub mod nfc_table;
 pub mod placement;
+pub mod plehot;
 pub mod quant;
 pub mod quant_tables;
 pub mod readpool;

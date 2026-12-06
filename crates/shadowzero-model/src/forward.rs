@@ -310,6 +310,9 @@ pub struct Model {
     ple_cache: std::sync::RwLock<PleCache>,
     /// An EXL3 checkpoint's extras (`exl3_model.rs`): computed tensors, the per-expert file table, the n-gram table.  None for a GGUF.
     pub exl3: Option<Box<crate::exl3_model::Exl3Extra>>,
+    /// A persistent OS-cached tier of decoded PLE rows (`plehot.rs`, STATUS 295).  None unless
+    /// `SHADOWZERO_PLE_HOT=1` and the file could be opened; EXL3 checkpoints only.
+    hot: Option<std::sync::Arc<crate::plehot::Hot>>,
 }
 
 struct PleCache {
@@ -405,7 +408,12 @@ impl Model {
         let paths: Vec<_> = g.shards.iter().map(|s| s.path.clone()).collect();
         let workers = std::env::var("SHADOWZERO_READ_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(READ_WORKERS);
         let pool = ReadPool::new(&paths, workers)?;
-        Ok(Model { g, cfg, files, pool, dense, lean, ple_cache: std::sync::RwLock::new(PleCache::new()), exl3 })
+        // The decoded-row hot tier (STATUS 295): opt-in `SHADOWZERO_PLE_HOT=1`, EXL3 only.  Opening it never
+        // fails the load: a model without the tier simply reads and decodes rows as before.
+        let hot = exl3.as_ref()
+            .filter(|_| std::env::var("SHADOWZERO_PLE_HOT").is_ok_and(|v| v == "1"))
+            .and_then(|x| crate::plehot::Hot::open(&x.dir, x.ngram.shards.len(), x.ngram.rows_per_shard as u64, x.ngram.bits as u64, x.ngram.dim));
+        Ok(Model { g, cfg, files, pool, dense, lean, ple_cache: std::sync::RwLock::new(PleCache::new()), exl3, hot })
     }
 
     /// The companion `.scale` f32 multiplier of a 2-D tensor (1.0 when the model has no `.scale` tensor).
@@ -605,6 +613,28 @@ impl Model {
         if missing.len() < 2 {
             return;
         }
+        // The decoded-row hot tier first (STATUS 295): rows a previous server run wrote to the hot file read
+        // back whole through the pool, and once the OS has the ~170 MB file cached that costs memory speed -
+        // skipping both the scattered 20 kB raw reads and the unpacking.  The rows it misses stay missing.
+        let missing: Vec<i64> = if let Some(hot) = self.hot.as_ref() {
+            let hits = hot.read_rows(&missing);
+            if !hits.is_empty() {
+                if let Ok(mut c) = self.ple_cache.write() {
+                    for (row, v) in hits.iter() {
+                        c.insert_capped(*row, v.clone());
+                    }
+                }
+                let hit_rows: std::collections::HashSet<i64> = hits.iter().map(|(r, _)| *r).collect();
+                missing.into_iter().filter(|r| !hit_rows.contains(r)).collect()
+            } else {
+                missing
+            }
+        } else {
+            missing
+        };
+        if missing.is_empty() {
+            return;
+        }
         if let Some(x) = self.exl3.as_ref() {
             let mut bufs: Vec<Vec<u8>> = missing.iter().map(|_| vec![0u8; x.ngram.words_per_row() * 2]).collect();
             {
@@ -655,9 +685,14 @@ impl Model {
             }
             let t_ins = ple_time();
             if let Ok(mut c) = self.ple_cache.write() {
-                for (&row, v) in missing.iter().zip(decoded) {
-                    c.insert_capped(row, v);
+                for (&row, v) in missing.iter().zip(&decoded) {
+                    c.insert_capped(row, v.clone());
                 }
+            }
+            // Freshly decoded rows go to the hot tier too (STATUS 295): the next server load reads them back
+            // whole instead of touching the 24.4 GiB table again.  Queued, never written on this thread.
+            if let Some(hot) = self.hot.as_ref() {
+                hot.queue(missing.iter().copied().zip(decoded));
             }
             if let Some(t) = t_ins {
                 ple_add(&PLE_INS_NS, t);
@@ -762,12 +797,29 @@ impl Model {
             }
         }
         if let Some(x) = self.exl3.as_ref() {
+            // The hot tier first (STATUS 295): a decoded row from a previous server run is cheaper than a
+            // scattered 20 kB raw read plus unpacking, and the OS keeps a ~170 MB hot file cached across restarts.
+            if let Some(hot) = self.hot.as_ref() {
+                if let Some((_, v)) = hot.read_rows(std::slice::from_ref(&row)).into_iter().next() {
+                    if let Ok(mut c) = self.ple_cache.write() {
+                        c.insert_capped(row, v.clone());
+                    }
+                    if let Some(t) = t_one {
+                        PLE_ONE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ple_add(&PLE_ONE_NS, t);
+                    }
+                    return v;
+                }
+            }
             let (f, o, len) = x.ngram.row_range(row);
             let mut b = vec![0u8; len];
             read_at(&self.files[f], &mut b, o).unwrap();
             let y = x.ngram.decode(row, &b);
             if let Ok(mut c) = self.ple_cache.write() {
                 c.insert_capped(row, y.clone());
+            }
+            if let Some(hot) = self.hot.as_ref() {
+                hot.queue([(row, y.clone())]);
             }
             if let Some(t) = t_one {
                 PLE_ONE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

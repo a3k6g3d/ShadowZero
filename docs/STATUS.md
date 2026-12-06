@@ -2456,3 +2456,37 @@ sessions (PIDs 21420, 26660, 13848, 24752), zero os-error-10048 losses this run.
 Task ShadowPleWarmTail294 deleted. Files: ple_warmtail294.ps1, start_tail294.ps1,
 warm293.py, ple_ab285_client.py in bench/agent-2026-12-03/; results
 target\bench\pleab285-R{A,B}{0..3}.jsonl, log target\bench\plewarmtail294-run.log.
+
+
+## 2026-12-06 - 295. Decoded-row hot tier (plehot.rs) - cold first prompt 17,677 -> 12,304 ms (-30.4%), no overlap
+
+- Engram lever #1 from [[Engram research vs our PLE]] (STATUS 291): a persistent OS-cached file of
+  DECODED PLE rows instead of warming 24.4 GiB of raw bytes (STATUS 293/294 showed pre-touch is a
+  net loss). New `crates/shadowzero-model/src/plehot.rs`: sparse file `ple_hot_<fp>.bin` (fp =
+  FNV-1a of model dir + ngram geometry) next to the model, cap 262,144 slots x 656 B
+  (16-B header: fingerprint + row id; then the decoded f32 row) = 164 MiB; slot = row % cap;
+  background writer thread (batches sorted, consecutive slots coalesced, flush at 8,192 rows or
+  on disconnect); reads through a ReadPool of 4 handles. Opt-in `SHADOWZERO_PLE_HOT=1`, EXL3
+  only; stored rows are bit-identical to a fresh decode, so `--exact` unaffected.
+- forward.rs integration: `Model.hot` opened in load_inner when the env is set; `ple_prefetch`
+  consults the tier before the raw table (hits go straight into the RAM PleCache, misses take the
+  old path and are queued back to the tier); `ple_row` single-row path likewise hot-first.
+- bench 1 (13:19-13:37) was a LOSS caused by MY bug: the writer seeked `slot*slot` instead of the
+  already-byte `slot_off`, writes landed 340x out of range, every read missed, and the file grew
+  to 57.08 GiB logical: HP0 priming 103,974 ms, B hot-ON mean 69,735 ms vs X hot-OFF 17,288 ms
+  (+302%). Fixed (plehot.rs 117-136), corrupt file deleted, unit test `hot_round_trip` added
+  (8,192-slot round trip + collision row-id miss probe) - PASSES; full `-p shadowzero-model`
+  suite PASS on target-dev.
+- bench 2 (13:54-14:07, scheduled task ShadowPleHot295, target-dev exe 12/06 13:52, fresh server
+  per session, 8081 parked per session, A-B-B-A interleaved x2, one cold 9,538-tok prompt each,
+  hash ce1d5f5e identical in all 9 sessions, prompt_n 9538, pred_n 24):
+  - P0 priming (hot=1, empty tier): prompt 16,722.9 ms, pred 457.3 ms; hot file 171,966,464 B
+    = cap*slot exactly (no bloat).
+  - X hot-OFF prompt_ms 20,926.3 / 16,458.0 / 15,901.7 / 17,423.8 - mean 17,677.5; pred 597/470/484/528.
+  - B hot-ON  prompt_ms 11,293.0 / 14,161.5 / 11,764.2 / 11,997.2 - mean 12,304.0; pred 473/558/482/508.
+  - B vs X: -30.4%; B range 11.3-14.2 s does NOT overlap X range 15.9-20.9 s. Decode unaffected
+    (pred means 519.8 vs 505.3 ms, within noise). Hot file stayed 171,966,464 B through all runs.
+- NOT measured: multi-turn gather kill (the 1.7-2.3 s/turn probe win is inferred, not re-probed
+  with the tier on); hit rate inside a prompt (some rows will miss - collisions, cap eviction);
+  tier survival across an OS reboot; the 24 GiB page-cache state still swings cold X 15.9-20.9 s.
+- Open: making the tier default-on (it is opt-in now); cap sizing; a GGUF branch (EXL3 only today).
