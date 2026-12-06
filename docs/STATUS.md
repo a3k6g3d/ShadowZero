@@ -2207,3 +2207,36 @@ The distribution matters as much as the mean: B is tight 7.3-8.5 s in every sess
 Decision: the default cap is now 262,144 (forward.rs:336, comment 326-334 records these numbers). SHADOWZERO_PLE_CACHE_ROWS still sets any other value; SHADOWZERO_PLE_FIFO=0 (stop-inserting-when-full) is unchanged. 168 MB fits inside every RAM cap we run under (44 GiB cap, ~14-20 GiB free). cargo test --release -p shadowzero-model in target-dev: all pass (39 lib + every integration test, 0 failed) after the change.
 
 NOT MEASURED / OPEN: not measured live on 8081 (the running exe serves the old page; no target\release rebuild while 8081 runs). Not measured: multi-turn chat where the history grows (the cache should help more there, untested), and the cap's effect on a 15k prompt or on a RAM-tight run (free RAM below ~4 GiB). OPEN from 283 still: the missing ticket for the last sub-chunk (4 tickets enqueued vs 5 exec sub-chunks: enqueue uses chunk_sz=min(batch_max,p_rows) at session.rs 8715/8761-8766, exec uses self.rows at 9073) leaves ~1.4 s inline on the main thread on a COLD first pass; the cap fixes repeats, not the first pass.
+
+## 285 (2026-12-05, session.rs): cold first-pass PLE ticket alignment - fix measured, wall inconclusive
+
+The mismatch STATUS 284 left open is fixed: the pair path used to enqueue PLE tickets per its own
+`chunk_sz` chunks (session.rs 8712/8715), while the session that *runs* the PLE layer execs per its
+own `self.rows` split (the test at 9094) and pops one ticket per exec sub-chunk - whenever `chunk_sz`
+differed from those rows the last sub-chunks found the queue drained. The enqueue block (now 8756-8790)
+already gated on the MAIN session running the PLE layer; what was missing was the split: it now builds
+its tickets by walking the pair sub-chunks and re-splitting each per main's own rows exactly as `batch`
+will (`ms_cur > rows && rparts_len > 0 && !pipeline_ok(ms_cur)` -> `prompt_subchunks`), so every exec
+sub-chunk gets its ticket at pass start.
+Off-switch `SHADOWZERO_PLE_ALIGN=0` reproduces the old one-ticket-per-pair-sub enqueue. When the PLE
+layer is the peer's, main's queue stays empty and the peer's own per-call fallback (9089-9102) runs,
+aligned with its own exec split by construction, as before. `cargo build -p shadowzero` target-dev
+clean (28.8 s).
+
+A-B cold reps (scheduled task ShadowPleAb285, 16:54-17:06, one FRESH server load + one cold 9,538-token
+prompt per session, A = ALIGN=0 old, B = aligned, A-B-B-A x2, target-dev exe, --ctx 65536, cap 44 GiB):
+prompt_ms A [13633, 22000, 14099, 13807] mean 15,885, B [28106, 14118, 22583, 20481] mean 21,322 ms -
+bimodal (14 s or 20-28 s) with the mode set by the OS file cache of the 24.4 GB ngram file, exactly the
+noise STATUS 284 recorded for the old cap; the expected effect (~0.2-1.2 s of a 14-28 s run) is under
+that swing, so wall-clock says NOTHING here. Output hash identical all 8 (ce1d5f5e).
+
+The mechanism shows in the two probe sessions (SHADOWZERO_PLE_TIME=1 + PLE_STATS, prompt_ms inflated
+by the probe's syncs): the fifth sub-chunk's join waited 1,265 ms in the old arm (its ticket was only
+enqueued when the fifth `batch` call began, so the join ate the whole ~1.7 s of device reads) against
+1,025 ms aligned (ticket enqueued at pass start, the wait is what the worker still owed at ~180 MB/s
+device ceiling under GPU contention). Sub-chunks 1-4 waited 0 ms in both arms and inline reads were 0
+in both (the per-call fallback already covered the missing ticket at HEAD - the 283 probe's 1,380 ms
+inline read on main predates that fallback). Cumulative file reads by seq5: 7,580 ms old vs 6,525 ms
+aligned, gather 66 vs 58 ms. Not measured: live 8081, multi-turn growth, 15k prompts. The fix removes
+the late-enqueue penalty (~240 ms exposed here, more when the worker is further behind) and closes the
+mismatch by construction; keep it, default on.

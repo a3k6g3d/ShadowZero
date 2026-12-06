@@ -8236,17 +8236,40 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 self.defer_peer = true;
                 self.ple_tickets.clear();
                 let ple_async_prompt = !std::env::var("SHADOWZERO_PLE_PROMPT_ASYNC").is_ok_and(|v| v == "0");
+                // the tickets go to the session that runs the PLE layer, one per sub-chunk *that session* actually runs:
+                // enqueued per the pair path's own `chunk_sz` chunks they misaligned with the exec session's split (made at
+                // 9072-9073 per its own rows) whenever `chunk_sz` differed from those rows, and the exec's last sub-chunks
+                // found the queue drained and read their rows inline on the main thread (STATUS 283's probe: seq5 waited
+                // 0 ms, then read 1,380 ms on main; STATUS 285)
                 if ple_async_prompt && (self.layers.0..self.layers.1).contains(&self.m.cfg.ple_layer) {
                     let c = &self.m.cfg;
                     let p0_base = self.tokens.len();
-                    let mut hist = self.tokens.clone();
-                    hist.extend_from_slice(tokens);
+                    let hist = {
+                        let mut h = self.tokens.clone();
+                        h.extend_from_slice(tokens);
+                        h
+                    };
+                    // every sub-chunk main's own `batch` calls will run, in the order those calls come: each pair mode runs
+                    // all the pair sub-chunks on main (the halves mode's first ones before the pipe, the generic mode's last
+                    // one too), each in its own call, and every call splits again per main's own rows (the test at 9072)
+                    let align = !std::env::var("SHADOWZERO_PLE_ALIGN").is_ok_and(|v| v == "0");
+                    let (rows, rparts_len) = (self.rows, self.rparts.len());
+                    let mut chunks: Vec<(usize, usize)> = Vec::new();
                     for &(s_cur, ms_cur) in &subs {
-                        let rows: Vec<i64> = (0..ms_cur)
-                            .flat_map(|j| shadowzero_model::forward::ple_rows(c, &hist[..p0_base + s_cur + j + 1]))
+                        if align && ms_cur > rows && rparts_len > 0 && !self.pipeline_ok(ms_cur) {
+                            chunks.extend(prompt_subchunks(ms_cur, rows).0.iter().map(|&(s0, l)| (s_cur + s0, l)));
+                        } else {
+                            chunks.push((s_cur, ms_cur));
+                        }
+                    }
+                    for (s0, ms) in chunks {
+                        let rows: Vec<i64> = (0..ms)
+                            .flat_map(|j| shadowzero_model::forward::ple_rows(c, &hist[..p0_base + s0 + j + 1]))
                             .collect();
                         self.ple_tickets.push_back(self.m.ple_prefetch_enqueue(rows));
                     }
+                // when the PLE layer is the peer's, its own `batch` enqueues per its own sub-chunks at the fallback
+                // (9089-9102): the same split its join pops against, aligned by construction - leave its queue empty for that
                 }
                 if use_single_pass {
                     let pad_a = (p_rows - subs[0].1) % p_rows;
