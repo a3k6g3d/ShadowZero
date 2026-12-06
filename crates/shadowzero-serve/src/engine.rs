@@ -1,150 +1,9 @@
-    // STATUS 280: microcompact, borrowed from Claude Code (no LLM): once old tool results pile up
-    // past about an eighth of the window in characters, the older ones are cleared in place to a
-    // one-line pointer and the newest 3 (plus the active step's results) stay whole.  Our Stage 1
-    // below only shrinks them when the prompt does not fit; this runs even when it fits, so the
-    // newest turns stay verbatim and there is room left before the fold (Stage 2) has to start.
-    // A numbered output is read back with recall, an unnumbered one by running the tool again.
-    // Outputs holding images are left alone: the image slots in `imgs` are aligned to message
-    // order.  Off by default: SHADOWZERO_MICROCOMPACT=1 turns it on.
-    let microcompact_on = std::env::var("SHADOWZERO_MICROCOMPACT")
-        .map(|v| v.trim() != "0")
-        .unwrap_or(false);
-    if microcompact_on {
-        let last_non_tool = msgs
-            .iter()
-            .rposition(|m| m.role != shadowzero_model::chat::Role::Tool)
-            .unwrap_or(0);
-        let mut clearable: Vec<(usize, usize)> = Vec::new();
-        for (idx, m) in msgs.iter().enumerate().take(last_non_tool) {
-            if m.role == shadowzero_model::chat::Role::Tool
-                && m.content.chars().count() > 280
-                && !m.content.contains(crate::IMAGE_MARK)
-            {
-                clearable.push((idx, m.content.chars().count()));
-            }
-        }
-        let total: usize = clearable.iter().map(|(_, n)| n).sum();
-        if total > cap / 2 {
-            for &(idx, _) in clearable.iter().take(clearable.len().saturating_sub(3)) {
-                let clean = msgs[idx]
-                    .content
-                    .trim()
-                    .strip_prefix("<tool_response>")
-                    .unwrap_or(&msgs[idx].content)
-                    .strip_suffix("</tool_response>")
-                    .unwrap_or(&msgs[idx].content)
-                    .trim();
-                msgs[idx].content = cleared_tool_output(clean);
-                compacted_turns = compacted_turns.max(1);
-            }
-        }
-    }
-
 //! The engine thread: owns the model, the GPU context and one `GpuSession`, and answers requests one at a time.
 //!
 //! The session is kept between requests.  If a new prompt's tokens begin with exactly the tokens the session has
 //! already read (a conversation that grew by a turn), only the new tokens are read - the DeltaNet states cannot be
 //! rewound, so anything less than an exact prefix resets the session and reads the prompt whole.  Decoding is greedy
 //! unless the request carries sampling parameters (`sampler.rs`: temperature, top-k, top-p, min-p, penalties, seed).
-    #[test]
-    fn fit_context_microcompact_clears_old_tool_outputs_keeps_newest_three_and_is_off_by_default() {
-        let opts = Options::default();
-        let pad = |n: usize| "y ".repeat(n);
-        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
-        // 8 turns each with a numbered tool output of about 312 chars; short user
-        // messages so the whole prompt fits under the reply reserve when nothing
-        // is cleared. Then one active step with a SHORT tool output (it must stay
-        // whole and must not match the "y y y" filter) and the final user message.
-        for i in 0..8 {
-            msgs.push(Message::new(Role::User, &format!("TASK{i}: work on file {i}")));
-            let mut a = Message::new(Role::Assistant, "working on it");
-            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
-                name: "read_file".into(),
-                arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
-            }];
-            msgs.push(a);
-            msgs.push(Message::new(Role::Tool, &format!("(output #{}) {}", 10 + i, pad(150))));
-        }
-        msgs.push(Message::new(Role::User, "GO: the real task"));
-        let mut act = Message::new(Role::Assistant, "the active step");
-        act.tool_calls = vec![shadowzero_model::chat::ToolCall {
-            name: "cmd".into(),
-            arguments: vec![("command".into(), "dir".into())],
-        }];
-        msgs.push(act);
-        msgs.push(Message::new(Role::Tool, "dir: README.md Cargo.toml src"));
-        msgs.push(Message::new(Role::User, &pad(150)));
-        let cap = 3600;
-        let enc = |m: &[Message], _: &[Vec<u8>]| -> Result<usize, String> {
-            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
-        };
-        // Off by default: the prompt fits as it is, nothing is cleared.
-        let (fit_off, _, comp_off) =
-            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
-                .unwrap();
-        assert_eq!(comp_off, 0, "with the switch off nothing is compacted");
-        assert!(
-            !fit_off.iter().any(|m| m.content.contains("cleared to save context")),
-            "the default must not clear anything"
-        );
-        // On: the older outputs become one-line pointers, the newest three stay whole.
-        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
-        let (fit, _, compacted) =
-            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
-                .unwrap();
-        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
-        assert!(compacted >= 1, "microcompaction must report it cleared something");
-        let cleared: Vec<&Message> = fit
-            .iter()
-            .filter(|m| m.content.contains("cleared to save context"))
-            .collect();
-        assert_eq!(cleared.len(), 5, "8 clearable minus the newest 3: {}", cleared.len());
-        for m in &cleared {
-            assert!(m.content.contains("call recall with id"), "{}", m.content);
-            assert!(m.content.starts_with("[earlier tool output #"), "{}", m.content);
-            assert!(!m.content.contains("y y y"), "a cleared output keeps no preview: {}", m.content);
-        }
-        let whole: Vec<&Message> = fit
-            .iter()
-            .filter(|m| m.role == Role::Tool && m.content.contains("y y y"))
-            .collect();
-        assert_eq!(whole.len(), 3, "the newest three tool outputs stay whole");
-        assert!(
-            fit.iter().any(|m| m.content.contains("(output #15)")),
-            "the newest numbered output must stay whole"
-        );
-        assert!(
-            fit.iter().any(|m| m.role == Role::User && m.content == "GO: the real task"),
-            "the task message must stay untouched"
-        );
-        assert!(
-            !fit.iter().any(|m| m.content.contains("[Earlier conversation summary")),
-            "clearing alone must not inject a fold summary"
-        );
-        // Under the threshold (the clearable outputs hold less than half the
-        // window in characters): nothing is cleared even with the switch on.
-        let mut small = vec![Message::new(Role::System, "You are ShadowZero.")];
-        for i in 0..4 {
-            small.push(Message::new(Role::User, &format!("TASK{i}: short")));
-            let mut a = Message::new(Role::Assistant, "done");
-            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
-                name: "read_file".into(),
-                arguments: vec![("path".into(), format!("crates/g{i}.rs"))],
-            }];
-            small.push(a);
-            small.push(Message::new(Role::Tool, &format!("(output #{}) {}", 30 + i, pad(150))));
-        }
-        small.push(Message::new(Role::User, &pad(150)));
-        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
-        let (fit_small, _, comp_small) = fit_context(
-            "qwen35", &small, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im),
-        )
-        .unwrap();
-        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
-        assert_eq!(comp_small, 0, "under the threshold nothing is cleared");
-        assert!(!fit_small.iter().any(|m| m.content.contains("cleared to save context")));
-    }
-
 
 use crate::sampler::DraftPairOutcome;
 use crate::slotsess::{SessApi, SlotPair};
@@ -367,14 +226,14 @@ struct PrefixCache<'c> {
     /// the tokens of the freshest snapshot in `convs` that is not on disk yet: an agent chat takes one a tool call, so a snapshot is written when its conversation is left
     /// (the next request does not start with these tokens) or after 30 s of quiet, not every turn
     pending: Option<Vec<u32>>,
-}
-
-/// Write the pending snapshot (the freshest of `convs` with those tokens) to disk.
     /// STATUS 279 (SHADOWZERO_FOLD_MERGE, opt-in): the merged rolling summary of the oldest folded
     /// turns — (hash of the folded groups it covers, how many groups, the merged text). Produced by a
     /// small nested generation in `answer` when turns are folded, and carried into the next request's
     /// fold so the summary is MERGED with the new turns (Pi-style) instead of rebuilt from scratch.
     merge: Option<(u64, usize, String)>,
+}
+
+/// Write the pending snapshot (the freshest of `convs` with those tokens) to disk.
 fn spill(prefix: &mut PrefixCache<'_>) {
     let Some(t) = prefix.pending.take() else {
         return;
@@ -734,6 +593,7 @@ fn run_cycle(
         // a pair's snapshots are two (not written to a file yet), and a single session's cannot restore a pair
         disk: if cfg.pair.is_some() { None } else { crate::convdisk::ConvDisk::open(&cfg.model) },
         pending: None,
+        merge: None,
     };
     let mut pics = Pics {
         enc: None,
@@ -762,7 +622,6 @@ fn run_cycle(
                 shadowzero_cuda::mmq::reset();
                 shadowzero_cuda::fused::reset();
                 return Ok(Some(reply));
-        merge: None,
             }
             Cmd::Resume(reply) => {
                 let _ = reply.send(Ok(()));
@@ -2477,6 +2336,7 @@ type NeuralDist = (Vec<[u32; shadowzero_cuda::dflash::TOP_K]>, Vec<[f32; shadowz
 /// 2. Compacts older `Role::Tool` outputs into concise 1-line digests.
 /// 3. Folds oldest conversation turns into a bounded `[Earlier conversation summary]` block so context length is unlimited.
 /// 4. Middle-truncates any remaining oversized single message so `ids.len() + max_tokens <= cap` is strictly guaranteed.
+#[allow(clippy::too_many_arguments)]
 fn fit_context(
     arch: &str,
     messages: &[Message],
@@ -2484,6 +2344,8 @@ fn fit_context(
     images: &[Vec<u8>],
     cap: usize,
     req_max_tokens: usize,
+    prior: Option<&(u64, usize, String)>,
+    merge_out: &mut Option<(u64, usize, Option<String>, Vec<String>)>,
     encode_len: FitEncodeFn<'_>,
 ) -> Result<FitContextOut, String> {
     let min_reply = if req_max_tokens > 0 {
@@ -2504,6 +2366,48 @@ fn fit_context(
     let mut imgs = images.to_vec();
     let mut compacted_turns = 0usize;
 
+    // STATUS 280: microcompact, borrowed from Claude Code (no LLM): once old tool results pile up
+    // past about an eighth of the window in characters, the older ones are cleared in place to a
+    // one-line pointer and the newest 3 (plus the active step's results) stay whole.  Our Stage 1
+    // below only shrinks them when the prompt does not fit; this runs even when it fits, so the
+    // newest turns stay verbatim and there is room left before the fold (Stage 2) has to start.
+    // A numbered output is read back with recall, an unnumbered one by running the tool again.
+    // Outputs holding images are left alone: the image slots in `imgs` are aligned to message
+    // order.  Off by default: SHADOWZERO_MICROCOMPACT=1 turns it on.
+    let microcompact_on = std::env::var("SHADOWZERO_MICROCOMPACT")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(false);
+    if microcompact_on {
+        let last_non_tool = msgs
+            .iter()
+            .rposition(|m| m.role != shadowzero_model::chat::Role::Tool)
+            .unwrap_or(0);
+        let mut clearable: Vec<(usize, usize)> = Vec::new();
+        for (idx, m) in msgs.iter().enumerate().take(last_non_tool) {
+            if m.role == shadowzero_model::chat::Role::Tool
+                && m.content.chars().count() > 280
+                && !m.content.contains(crate::IMAGE_MARK)
+            {
+                clearable.push((idx, m.content.chars().count()));
+            }
+        }
+        let total: usize = clearable.iter().map(|(_, n)| n).sum();
+        if total > cap / 2 {
+            for &(idx, _) in clearable.iter().take(clearable.len().saturating_sub(3)) {
+                let clean = msgs[idx]
+                    .content
+                    .trim()
+                    .strip_prefix("<tool_response>")
+                    .unwrap_or(&msgs[idx].content)
+                    .strip_suffix("</tool_response>")
+                    .unwrap_or(&msgs[idx].content)
+                    .trim();
+                msgs[idx].content = cleared_tool_output(clean);
+                compacted_turns = compacted_turns.max(1);
+            }
+        }
+    }
+
     let cur_len = encode_len(&msgs, &imgs)?;
     if cur_len <= target_prompt {
         return Ok((msgs, imgs, compacted_turns));
@@ -2515,7 +2419,6 @@ fn fit_context(
         .rposition(|m| m.role != shadowzero_model::chat::Role::Tool)
         .unwrap_or(0);
     let mut changed = false;
-#[allow(clippy::too_many_arguments)]
     // the working set: the newest tool outputs stay whole while they fit a budget (30% of the window, in characters), the last step's results always: one edit often needs
     // more than the last read, and stage 2b (below) still shrinks them, oldest first, when the prompt does not fit otherwise
     let ws_budget = cap * 3 * 30 / 100;
@@ -2523,8 +2426,6 @@ fn fit_context(
     let mut ws_used = 0usize;
     for (idx, m) in msgs.iter().enumerate().rev() {
         if m.role != shadowzero_model::chat::Role::Tool {
-    prior: Option<&(u64, usize, String)>,
-    merge_out: &mut Option<(u64, usize, Option<String>, Vec<String>)>,
             continue;
         }
         if idx < last_non_tool && ws_used + m.content.len() > ws_budget {
@@ -2562,44 +2463,6 @@ fn fit_context(
         .unwrap_or(msgs.len());
     let is_real_user = |m: &Message| m.role == shadowzero_model::chat::Role::User && !is_collapsed_summary(m);
     let mut summary_bullets: Vec<String> = Vec::new();
-    while msgs.len().saturating_sub(sys_end) > 2 && encode_len(&msgs, &imgs)? > target_prompt {
-        // Find the next User turn after `sys_end` (skipping index `sys_end` itself so we pop one full turn group)
-        let mut group_end = sys_end + 1;
-        while group_end < msgs.len() && !is_real_user(&msgs[group_end]) {
-            group_end += 1;
-        }
-        // Always keep at least the final user query (and any subsequent assistant/tool messages in the active turn)
-        let remaining_users = msgs[group_end..]
-            .iter()
-            .filter(|m| is_real_user(m))
-            .count();
-        if remaining_users == 0 {
-            break;
-        }
-        if msgs[sys_end..group_end].iter().any(is_collapsed_summary) {
-            break;
-        }
-
-        // Count how many IMAGE_MARK slots are in the messages being folded so `imgs` stays aligned
-        let mut dropped_pics = 0usize;
-        for m in &msgs[sys_end..group_end] {
-            dropped_pics += m.content.matches(crate::IMAGE_MARK).count();
-        }
-        if dropped_pics > 0 && dropped_pics <= imgs.len() {
-            imgs.drain(0..dropped_pics);
-        }
-
-        let mut u_text = String::new();
-        let mut a_text = String::new();
-        let mut tool_names: Vec<String> = Vec::new();
-        for m in msgs.drain(sys_end..group_end) {
-            match m.role {
-                shadowzero_model::chat::Role::User => {
-                    if !m.content.starts_with("[Earlier conversation summary") {
-                        u_text = summarize_turn_text(&m.content, 140);
-                    }
-                }
-                shadowzero_model::chat::Role::Assistant => {
     // STATUS 277: carry file state across folds (Pi keeps <read-files>/<modified-files> lists across
     // compactions; our fold kept only tool NAMES, so after a fold the agent could not say which files
     // it had read or edited). Paths come from the folded turns' tool-call arguments and outlive the
@@ -2626,16 +2489,32 @@ fn fit_context(
     let mut fold_groups: usize = 0;
     let mut hash_at_covered: Option<u64> = None;
     let mut covered_bullets: Vec<String> = Vec::new();
-                    for tc in &m.tool_calls {
-                        tool_names.push(tc.name.clone());
-                    }
-                    let s = summarize_turn_text(&m.content, 160);
-                    if !s.is_empty() {
-                        a_text = s;
-                    }
-                }
-                _ => {}
-            }
+    while msgs.len().saturating_sub(sys_end) > 2 && encode_len(&msgs, &imgs)? > target_prompt {
+        let mut group_end = sys_end + 1;
+        while group_end < msgs.len() && !is_real_user(&msgs[group_end]) {
+            group_end += 1;
+        }
+        // Always keep at least the final user query (and any subsequent assistant/tool messages in the active turn)
+        let remaining_users = msgs[group_end..]
+            .iter()
+            .filter(|m| is_real_user(m))
+            .count();
+        if remaining_users == 0 {
+            break;
+        }
+        if msgs[sys_end..group_end].iter().any(is_collapsed_summary) {
+            break;
+        }
+
+        // Count how many IMAGE_MARK slots are in the messages being folded so `imgs` stays aligned
+        let mut dropped_pics = 0usize;
+        for m in &msgs[sys_end..group_end] {
+            dropped_pics += m.content.matches(crate::IMAGE_MARK).count();
+        }
+        if dropped_pics > 0 && dropped_pics <= imgs.len() {
+            imgs.drain(0..dropped_pics);
+        }
+
         // STATUS 279: hash the RAW messages of this group before the drain (their indices
         // still align with `messages` here) so a later request can tell whether the turns a
         // carried merged summary covers are unchanged.
@@ -2652,8 +2531,52 @@ fn fit_context(
             }
         }
 
+        let mut u_text = String::new();
+        let mut a_text = String::new();
+        let mut tool_names: Vec<String> = Vec::new();
+        for m in msgs.drain(sys_end..group_end) {
+            match m.role {
+                shadowzero_model::chat::Role::User => {
+                    if !m.content.starts_with("[Earlier conversation summary") {
+                        u_text = summarize_turn_text(&m.content, 140);
+                    }
+                }
+                shadowzero_model::chat::Role::Assistant => {
+                    for tc in &m.tool_calls {
+                        tool_names.push(tc.name.clone());
+                        // STATUS 277: harvest the `path` argument of file-touching calls into the
+                        // carried lists (grep/glob take a folder not a file, note_*/memory_* are not
+                        // workspace files, cmd has no path - all left out).
+                        if fold_files_on {
+                            if let Some((_, p)) = tc.arguments.iter().find(|(k, _)| k == "path") {
+                                let p = p.trim();
+                                if !p.is_empty() {
+                                    match tc.name.as_str() {
+                                        "edit_file" | "write_file" | "replace_lines" => fold_touch(&mut fold_mod, p),
+                                        "read_file" => fold_touch(&mut fold_read, p),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let s = summarize_turn_text(&m.content, 160);
+                    if !s.is_empty() {
+                        a_text = s;
+                    }
+                }
+                _ => {}
+            }
         }
         compacted_turns += 1;
+        fold_groups += 1;
+        // STATUS 279: when a previous merged summary covers exactly this many folded
+        // groups, remember the hash of those turns so a later request can verify it.
+        if let Some((_, p_count, _)) = &prior {
+            if *p_count == fold_groups {
+                hash_at_covered = Some(fold_hash);
+            }
+        }
         if !u_text.is_empty() || !a_text.is_empty() || !tool_names.is_empty() {
             let tools_note = if tool_names.is_empty() {
                 String::new()
@@ -2674,50 +2597,6 @@ fn fit_context(
             }
         }
 
-        // Inject or update the rolling summary right at `msgs[sys_end]` if it's a User message
-        if let Some(first_user) = msgs.get_mut(sys_end) {
-            if first_user.role == shadowzero_model::chat::Role::User && (carried || !joined.is_empty()) {
-                let raw_user = if let Some(pos) = first_user.content.find("\n\n[Current message]\n")
-                {
-                    first_user.content[pos + "\n\n[Current message]\n".len()..].to_string()
-                } else {
-                    first_user.content.clone()
-                };
-                first_user.content = format!(
-                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{carry_note}{files_note}{joined}\n\n[Current message]\n{raw_user}",
-                );
-            }
-        }
-    }
-                        // STATUS 277: harvest the `path` argument of file-touching calls into the
-                        // carried lists (grep/glob take a folder not a file, note_*/memory_* are not
-                        // workspace files, cmd has no path - all left out).
-                        if fold_files_on {
-                            if let Some((_, p)) = tc.arguments.iter().find(|(k, _)| k == "path") {
-                                let p = p.trim();
-                                if !p.is_empty() {
-                                    match tc.name.as_str() {
-        fold_groups += 1;
-        // STATUS 279: when a previous merged summary covers exactly this many folded
-        // groups, remember the hash of those turns so a later request can verify it.
-        if let Some((_, p_count, _)) = &prior {
-            if *p_count == fold_groups {
-                hash_at_covered = Some(fold_hash);
-            }
-        }
-                                        "edit_file" | "write_file" | "replace_lines" => fold_touch(&mut fold_mod, p),
-                                        "read_file" => fold_touch(&mut fold_read, p),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-
-    // Stage 2b: still over (one long agent run: a single user message, so nothing to fold, and the tool outputs of the active step are kept by stage 1): shrink those to
-    // previews too, oldest first, the newest tool output whole - otherwise the reply is left a handful of tokens ("the conversation has no room left" after 66 tokens)
-    if encode_len(&msgs, &imgs)? > target_prompt {
-        let tools: Vec<usize> = msgs
-            .iter()
         // STATUS 279: a previous merged summary is carried only when the turns it covered
         // hash to exactly what was folded up to its mark; otherwise the bullets are
         // rebuilt from scratch (those turns are still here as covered_bullets).
@@ -2764,15 +2643,15 @@ fn fit_context(
         // STATUS 279: hand the merge pass what it needs: the hash of everything folded now,
         // how many turns it covers, the text to merge with (when carried), and the bullets
         // beyond that mark (or the rebuilt ones when not).
-            .enumerate()
-            .filter(|(_, m)| {
-                m.role == shadowzero_model::chat::Role::Tool
-                    && m.content.len() > 280
-                    && !m.content.starts_with("[earlier tool output")
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for &idx in tools.iter().take(tools.len().saturating_sub(1)) {
+        // Inject or update the rolling summary right at `msgs[sys_end]` if it's a User message
+        if let Some(first_user) = msgs.get_mut(sys_end) {
+            if first_user.role == shadowzero_model::chat::Role::User && (carried || !joined.is_empty()) {
+                let raw_user = if let Some(pos) = first_user.content.find("\n\n[Current message]\n")
+                {
+                    first_user.content[pos + "\n\n[Current message]\n".len()..].to_string()
+                } else {
+                    first_user.content.clone()
+                };
                 // STATUS 277: the carried file lists sit above the bullets so they survive even when
                 // the 12-bullet cap drops the turns that named them (the paths themselves are short).
                 let mut files_note = String::new();
@@ -2784,6 +2663,27 @@ fn fit_context(
                         files_note.push_str(&format!("Files modified: {}\n", fold_mod.join(", ")));
                     }
                 }
+                first_user.content = format!(
+                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{carry_note}{files_note}{joined}\n\n[Current message]\n{raw_user}",
+                );
+            }
+        }
+    }
+
+    // Stage 2b: still over (one long agent run: a single user message, so nothing to fold, and the tool outputs of the active step are kept by stage 1): shrink those to
+    // previews too, oldest first, the newest tool output whole - otherwise the reply is left a handful of tokens ("the conversation has no room left" after 66 tokens)
+    if encode_len(&msgs, &imgs)? > target_prompt {
+        let tools: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.role == shadowzero_model::chat::Role::Tool
+                    && m.content.len() > 280
+                    && !m.content.starts_with("[earlier tool output")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for &idx in tools.iter().take(tools.len().saturating_sub(1)) {
             let clean = msgs[idx]
                 .content
                 .trim()
@@ -3028,9 +2928,36 @@ fn answer<'c>(
         } else {
             &mut merge_off_slot
         },
+        &mut encode_fit,
     )?;
     if compacted > 0 {
         eprintln!("shadowzero serve: rolling context compacted {compacted} earlier turn(s)/output(s) to fit {cap}-token window (0 B extra RAM)");
+    }
+    if merge_on {
+        if let Some((hash, covered, prior_text, bullets)) = merge_out {
+            if !bullets.is_empty() {
+                match fold_merge_generate(sess, arch, tok, prior_text.as_deref(), &bullets) {
+                    Ok(merged) => {
+                        prefix.merge = Some((hash, covered, merged));
+                        let mut redo: Option<(u64, usize, Option<String>, Vec<String>)> = None;
+                        let (m2, i2, _c2) = fit_context(
+                            arch,
+                            &req.messages,
+                            &req.opts,
+                            &req.images,
+                            cap,
+                            req.max_tokens,
+                            prefix.merge.as_ref(),
+                            &mut redo,
+                            &mut encode_fit,
+                        )?;
+                        fit_msgs = m2;
+                        fit_imgs = i2;
+                    }
+                    Err(e) => eprintln!("shadowzero serve: fold merge skipped ({e}); the mechanical bullets stand"),
+                }
+            }
+        }
     }
     let text = render_for_arch(arch, &fit_msgs, &req.opts)?;
     let ids = tok.encode(&text, true);
@@ -3073,37 +3000,10 @@ fn answer<'c>(
     {
         have
     } else {
-        &mut encode_fit,
         sess.reset();
         0
     };
     // a new conversation: start from the shared-prefix snapshot if this prompt begins with it
-    if merge_on {
-        if let Some((hash, covered, prior_text, bullets)) = merge_out {
-            if !bullets.is_empty() {
-                match fold_merge_generate(sess, arch, tok, prior_text.as_deref(), &bullets) {
-                    Ok(merged) => {
-                        prefix.merge = Some((hash, covered, merged));
-                        let mut redo: Option<(u64, usize, Option<String>, Vec<String>)> = None;
-                        let (m2, i2, _c2) = fit_context(
-                            arch,
-                            &req.messages,
-                            &req.opts,
-                            &req.images,
-                            cap,
-                            req.max_tokens,
-                            prefix.merge.as_ref(),
-                            &mut redo,
-                            &mut encode_fit,
-                        )?;
-                        fit_msgs = m2;
-                        fit_imgs = i2;
-                    }
-                    Err(e) => eprintln!("shadowzero serve: fold merge skipped ({e}); the mechanical bullets stand"),
-                }
-            }
-        }
-    }
     if let Some(snap) = prefix.snap.as_ref() {
         let n = snap.tokens().len();
         if cached < n && n < ids.len() && ids[..n] == *snap.tokens() {
@@ -5008,24 +4908,6 @@ OUTPUT{k} {}
     }
 
     #[test]
-    fn survival_calibrator_pick_tree_triggers_on_uncertain_fork_and_stays_linear_when_confident() {
-        let mut cal = SurvivalCalibrator::new();
-        cal.cost[1..=6].copy_from_slice(&[19.0, 26.0, 29.0, 33.0, 37.0, 41.0]);
-        cal.cost_n[1..=6].fill(10.0);
-
-        // Uncertain slot 0 with a strong alternative branch -> should trigger root-fork tree
-        let unc_probs = [0.55f32, 0.85, 0.80, 0.70, 0.60];
-        let unc_margins = [0.2f32, 2.0, 1.5, 1.0, 0.5];
-        let good_branch = DraftBranch {
-            alt0: 42,
-            p_alt0: 0.42,
-            alt1: 43,
-            p_alt1: 0.85,
-            alt1_q: [0.0; shadowzero_cuda::dflash::TOP_K],
-        };
-        let (k_t, k_b, _) = cal.pick_tree(SurvivalMode::Cost, &unc_probs, &unc_margins, &good_branch, 5, 0.005);
-        assert!(k_b >= 1 && 1 + k_t + k_b <= 6, "expected branch tree on uncertain root, got k_t={k_t} k_b={k_b}");
-    #[test]
     fn fit_context_fold_carries_file_lists_and_off_switch() {
         let opts = Options::default();
         let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
@@ -5080,6 +4962,105 @@ OUTPUT{k} {}
         assert!(!off_summary.content.contains("Files read:"), "{}", off_summary.content);
         assert!(!off_summary.content.contains("Files modified:"), "{}", off_summary.content);
         assert!(off_summary.content.contains("Turn 1"), "bullets must stay with the switch off");
+    }
+
+    #[test]
+    fn fit_context_microcompact_clears_old_tool_outputs_keeps_newest_three_and_is_off_by_default() {
+        let opts = Options::default();
+        let pad = |n: usize| "y ".repeat(n);
+        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
+        // 8 turns each with a numbered tool output of about 312 chars; short user
+        // messages so the whole prompt fits under the reply reserve when nothing
+        // is cleared. Then one active step with a SHORT tool output (it must stay
+        // whole and must not match the "y y y" filter) and the final user message.
+        for i in 0..8 {
+            msgs.push(Message::new(Role::User, &format!("TASK{i}: work on file {i}")));
+            let mut a = Message::new(Role::Assistant, "working on it");
+            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
+                name: "read_file".into(),
+                arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
+            }];
+            msgs.push(a);
+            msgs.push(Message::new(Role::Tool, &format!("(output #{}) {}", 10 + i, pad(150))));
+        }
+        msgs.push(Message::new(Role::User, "GO: the real task"));
+        let mut act = Message::new(Role::Assistant, "the active step");
+        act.tool_calls = vec![shadowzero_model::chat::ToolCall {
+            name: "cmd".into(),
+            arguments: vec![("command".into(), "dir".into())],
+        }];
+        msgs.push(act);
+        msgs.push(Message::new(Role::Tool, "dir: README.md Cargo.toml src"));
+        msgs.push(Message::new(Role::User, &pad(150)));
+        let cap = 3600;
+        let enc = |m: &[Message], _: &[Vec<u8>]| -> Result<usize, String> {
+            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+        };
+        // Off by default: the prompt fits as it is, nothing is cleared.
+        let (fit_off, _, comp_off) =
+            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
+                .unwrap();
+        assert_eq!(comp_off, 0, "with the switch off nothing is compacted");
+        assert!(
+            !fit_off.iter().any(|m| m.content.contains("cleared to save context")),
+            "the default must not clear anything"
+        );
+        // On: the older outputs become one-line pointers, the newest three stay whole.
+        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
+        let (fit, _, compacted) =
+            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
+                .unwrap();
+        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
+        assert!(compacted >= 1, "microcompaction must report it cleared something");
+        let cleared: Vec<&Message> = fit
+            .iter()
+            .filter(|m| m.content.contains("cleared to save context"))
+            .collect();
+        assert_eq!(cleared.len(), 5, "8 clearable minus the newest 3: {}", cleared.len());
+        for m in &cleared {
+            assert!(m.content.contains("call recall with id"), "{}", m.content);
+            assert!(m.content.starts_with("[earlier tool output #"), "{}", m.content);
+            assert!(!m.content.contains("y y y"), "a cleared output keeps no preview: {}", m.content);
+        }
+        let whole: Vec<&Message> = fit
+            .iter()
+            .filter(|m| m.role == Role::Tool && m.content.contains("y y y"))
+            .collect();
+        assert_eq!(whole.len(), 3, "the newest three tool outputs stay whole");
+        assert!(
+            fit.iter().any(|m| m.content.contains("(output #15)")),
+            "the newest numbered output must stay whole"
+        );
+        assert!(
+            fit.iter().any(|m| m.role == Role::User && m.content == "GO: the real task"),
+            "the task message must stay untouched"
+        );
+        assert!(
+            !fit.iter().any(|m| m.content.contains("[Earlier conversation summary")),
+            "clearing alone must not inject a fold summary"
+        );
+        // Under the threshold (the clearable outputs hold less than half the
+        // window in characters): nothing is cleared even with the switch on.
+        let mut small = vec![Message::new(Role::System, "You are ShadowZero.")];
+        for i in 0..4 {
+            small.push(Message::new(Role::User, &format!("TASK{i}: short")));
+            let mut a = Message::new(Role::Assistant, "done");
+            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
+                name: "read_file".into(),
+                arguments: vec![("path".into(), format!("crates/g{i}.rs"))],
+            }];
+            small.push(a);
+            small.push(Message::new(Role::Tool, &format!("(output #{}) {}", 30 + i, pad(150))));
+        }
+        small.push(Message::new(Role::User, &pad(150)));
+        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
+        let (fit_small, _, comp_small) = fit_context(
+            "qwen35", &small, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im),
+        )
+        .unwrap();
+        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
+        assert_eq!(comp_small, 0, "under the threshold nothing is cleared");
+        assert!(!fit_small.iter().any(|m| m.content.contains("cleared to save context")));
     }
 
     #[test]
