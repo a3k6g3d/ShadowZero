@@ -2624,3 +2624,26 @@ still not run on this binary. 8081 was never parked for this (it was restarted, 
 thing the rules allow only with the user's explicit approval - given here).
 
 OPEN: cap sizing, GGUF branch, turn3 ON3 speculation divergence (all unchanged from 299).
+## 301 · 2026-12-06 evening · new live binary verified on recall (needle 8/8 on 8081) + acf1116 pushed
+
+WHY: 300 recorded that the rebuilt 8081 binary carries other agents' uncommitted decode-path hunks and
+the cold-prompt output hash changed ce1d5f5e -> db0a6ef6. The one timing prompt proved the tier is
+live but said nothing about quality, so the user approved a recall check through the live server plus
+pushing 300.
+
+MEASURED: python tools\needle_test.py 8081 8 - eight 9,759-token items, needles at 8%-92% depth:
+VELVET-1791, COBALT-4851, SPARROW-6325, ORCHID-1190, ZEBRA-2854, ORCHID-3249, ORCHID-3185,
+VELVET-1041 - found 8/8, no misses. Run THROUGH 8081 (no park: the server answered its own test),
+so the live rebuilt binary with the hot tier default-on keeps recall intact at ~9.8K-token depth.
+Same 8-item suite that passed 8/8 on the 298-era binary on 8091 (both tier arms) and on the pre-tier
+binary historically.
+
+PUSHED: acf1116 (STATUS 300) to https://github.com/a3k6g3d/ShadowZero.git - d7a1063..acf1116;
+origin/main...HEAD 0/0 after. Everything from 295 to 300 is now on GitHub.
+
+NOT MEASURED / PLAINLY SAID: needle covers recall at ~9.8K tokens only - not perplexity, not the
+long_agree agreement suites, not the 58K-token depth of STATUS 203; the hash change itself is still
+unattributed line-by-line (it is the whole set of other agents' hunks, not reviewed hunk by hunk).
+The 8/8 result is one pass, no repeats.
+
+OPEN: cap sizing, GGUF branch, turn3 ON3 speculation divergence (unchanged from 299/300).
