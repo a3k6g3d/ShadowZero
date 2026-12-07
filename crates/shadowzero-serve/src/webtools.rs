@@ -6,11 +6,27 @@ use std::process::Command;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-/// GETs a URL (http or https only) and returns the body; an HTTP error status is an error.
-fn http_get(url: &str) -> Result<String, String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("only http:// and https:// URLs can be fetched".into());
-    }
+/// A public reader proxy that renders a page as markdown; tried when a direct
+/// fetch is refused as a bot (see `is_bot_block`). SHADOWZERO_WEB_READER=0
+/// turns the retry off (STATUS 303).
+const READER_BASE: &str = "https://r.jina.ai/";
+
+/// Statuses that mean "you look like a bot to me", not "gone" or "forbidden
+/// forever": worth one retry through the reader proxy.
+fn is_bot_block(code: &str) -> bool {
+    matches!(code, "401" | "403" | "406" | "429" | "503")
+}
+
+/// True unless SHADOWZERO_WEB_READER is set to exactly "0" (the off switch).
+fn reader_enabled() -> bool {
+    std::env::var("SHADOWZERO_WEB_READER")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// One curl GET: the body, the HTTP code it ended with ("000" when the
+/// connection itself failed), and curl's own reason for that failure.
+fn curl_fetch(url: &str) -> Result<(String, String, String), String> {
     let out = Command::new("curl.exe")
         .args([
             "-sSL", // -S: still print curl's own error (timeout, DNS, TLS...) for the "no answer" message (STATUS 244)
@@ -32,19 +48,65 @@ fn http_get(url: &str) -> Result<String, String> {
         .map_err(|e| format!("could not run curl.exe: {e}"))?;
     let all = String::from_utf8_lossy(&out.stdout).into_owned();
     let (body, code) = all.rsplit_once('\n').unwrap_or((&all, "000"));
-    match code.trim() {
-        c if c.starts_with('2') => Ok(body.to_string()),
-        "000" => {
-            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let why = if why.is_empty() {
-                format!("curl exit code {}", out.status.code().unwrap_or(-1))
-            } else {
-                why
-            };
-            Err(format!("no answer from {url} ({why})"))
-        }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let why = if why.is_empty() {
+        format!("curl exit code {}", out.status.code().unwrap_or(-1))
+    } else {
+        why
+    };
+    Ok((body.to_string(), code.trim().to_string(), why))
+}
+
+/// GETs a URL (http or https only) and returns the body; an HTTP error status is an error.
+fn http_get(url: &str) -> Result<String, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http:// and https:// URLs can be fetched".into());
+    }
+    let (body, code, why) = curl_fetch(url)?;
+    match code.as_str() {
+        c if c.starts_with('2') => Ok(body),
+        "000" => Err(format!("no answer from {url} ({why})")),
         c => Err(format!("HTTP {c} from {url}")),
     }
+}
+
+/// GETs a page for `web_fetch`; when a bot-block status refuses it, retries it
+/// once through the reader proxy. Ok carries the text and a note saying which
+/// route served it (empty when the direct fetch did).
+fn http_get_with_reader(url: &str) -> Result<(String, String), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http:// and https:// URLs can be fetched".into());
+    }
+    let (body, code, why) = curl_fetch(url)?;
+    match code.as_str() {
+        c if c.starts_with('2') => return Ok((body, String::new())),
+        "000" => return Err(format!("no answer from {url} ({why})")),
+        c if !is_bot_block(c) || !reader_enabled() => {
+            return Err(format!("HTTP {c} from {url}"))
+        }
+        _ => {}
+    }
+    let via = format!("{READER_BASE}{}", percent_encode(url));
+    let (proxy_body, proxy_code, proxy_why) = curl_fetch(&via)?;
+    if proxy_code.starts_with('2') {
+        // The proxy answers 200 even when its own fetch of the target failed,
+        // so a refusal repeated in its body is no rescue either.
+        let refused = proxy_body.contains(&format!("Target URL returned error {code}"));
+        if !refused {
+            return Ok((
+                proxy_body,
+                format!("\n[direct fetch got HTTP {code}; served as markdown through the reader proxy {READER_BASE}]"),
+            ));
+        }
+    }
+    let proxy_err = if proxy_code == "000" {
+        format!("no answer from the proxy ({proxy_why})")
+    } else {
+        format!("HTTP {proxy_code} from the proxy")
+    };
+    Err(format!(
+        "HTTP {code} from {url}; the reader-proxy retry got {proxy_err}"
+    ))
 }
 
 /// Removes `<tag ...> ... </tag>` blocks (case-insensitively), e.g. scripts and styles.
@@ -288,7 +350,7 @@ pub fn web_search(query: &str, max_results: usize) -> Result<String, String> {
 }
 
 pub fn web_fetch(url: &str, start: usize, max_chars: usize) -> Result<String, String> {
-    let body = http_get(url.trim())?;
+    let (body, note) = http_get_with_reader(url.trim())?;
     let looks_html =
         body.trim_start().starts_with('<') || body.contains("<html") || body.contains("<body");
     let text = if looks_html {
@@ -306,7 +368,7 @@ pub fn web_fetch(url: &str, start: usize, max_chars: usize) -> Result<String, St
         String::new()
     };
     Ok(format!(
-        "{url}\n{total} characters of text; showing {start} to {end}.{more}\n\n{shown}"
+        "{url}\n{total} characters of text; showing {start} to {end}.{more}{note}\n\n{shown}"
     ))
 }
 
@@ -362,5 +424,47 @@ mod tests {
     fn only_http_is_fetched() {
         assert!(http_get("file:///c:/windows/win.ini").is_err());
         assert!(http_get("-o x http://a").is_err());
+        assert!(http_get_with_reader("file:///c:/windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn bot_block_statuses_are_the_ones_we_retry() {
+        for c in ["401", "403", "406", "429", "503"] {
+            assert!(is_bot_block(c), "{c}");
+        }
+        for c in ["302", "400", "404", "410", "500", "502", "200", "000"] {
+            assert!(!is_bot_block(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_reader_has_an_off_switch() {
+        std::env::set_var("SHADOWZERO_WEB_READER", "1");
+        assert!(reader_enabled());
+        std::env::set_var("SHADOWZERO_WEB_READER", "0");
+        assert!(!reader_enabled());
+        std::env::remove_var("SHADOWZERO_WEB_READER");
+        assert!(reader_enabled());
+    }
+
+    /// A dead host is reported as "no answer" even through the ladder: no
+    /// proxy retry is attempted for a failure that is not a bot refusal.
+    #[test]
+    fn a_dead_host_never_reaches_the_proxy() {
+        let e = http_get_with_reader("http://127.0.0.1:9/").unwrap_err();
+        assert!(e.starts_with("no answer from http://127.0.0.1:9/ ("), "{e}");
+        assert!(!e.contains("proxy"), "{e}");
+    }
+
+    /// The ladder end to end against a real wall (needs the net; ignored by
+    /// default, run with: cargo test --release -p shadowzero-serve -- --ignored reader)
+    #[test]
+    #[ignore]
+    fn a_blocked_page_is_rescued_by_the_reader() {
+        // discogs.com answers 403 to plain curl from this IP (STATUS 303 probe).
+        let (text, note) = http_get_with_reader("https://www.discogs.com/")
+            .expect("the proxy retry should rescue a Cloudflare-blocked page");
+        assert!(note.contains("reader proxy"), "{note}");
+        assert!(text.chars().count() > 200, "{} chars", text.chars().count());
     }
 }
