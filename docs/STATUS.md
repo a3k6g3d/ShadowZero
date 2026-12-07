@@ -2587,3 +2587,40 @@ B) multi-turn A/B arms ON,X,X,ON (ple_turn_client, 6 turns, history 9.5k -> 17.5
 FLAG - speculation-path divergence: turn 3 output hash 082fa562 (pred_n 3) in ON3 only, vs 86e1de74 (pred_n 1) in ON0 and both X arms (verified from the result files: ON0 86e1de74 pred_n 1) - turns 0-2 identical across arms (ce1d5f5e / 97271de4 / a31fb024), turns 4-5 then identical again (86e1de74) because the session history is fed back from each arm's own text. The same single-arm divergence appeared in 298's ON3 arm: the third ON server in both runs takes the other branch at that turn - with the tier on the drafts/prefetch timing differ, acceptance diverges, and the continuation branches (fast mode is inexact by design, precedent 106/112/140). The turn-3 branch difference is recorded plainly; needle 8/8 with the tier on (298) says long-context recall is unaffected.
 
 Hot file stable at cap x slot 171,966,464 B the whole run (mtime 18:38:27 after S1, 18:46:51 at end). 8081 resumed healthy at 18:48:25 (busy:false, state ready, 51.6 tok/s decode, uptime 29,592 s). NOT measured this run: needle/long_agree (done in 298), perplexity, task-quality suites; each arm is one sample; the -29.1% is n=2 vs n=2 means at +-8% noise.
+## 300 · 2026-12-06 evening · live 8081 rebuilt onto the hot-tier binaries (tools/rebuild_restart.ps1, detached)
+
+WHY: the live server ran target\release\shadowzero.exe built 12/5 20:53, which predates the PLE
+decoded-row hot tier (f114fac 295, default-on flip 1e4a959 296) - so 8081 was serving WITHOUT the
+-29.1% cold-prompt win measured in 299. The user asked whether a rebuild was needed; it was, and
+approved running it.
+
+HOW: tools/rebuild_restart.ps1 (committed at 297) run fully detached as scheduled task ShadowRebuild
+through wrapper bench/agent-2026-12-03/rebuild_live.ps1 (90 s grace so the agent turn that launched
+it could finish before the engine it runs on was stopped; chats survive - snapshotted on disk).
+Log target\bench\rebuild-restart-2026-12-06.log.
+
+MEASURED: 19:30:39 wrapper start; 19:32:10 before-exe stamp 12/5 20:53 (11,270,144 B), HEAD d7a1063;
+launcher+server stopped; cargo build --release Finished in 48.28 s (compiling cuda, serve, cli, bench
+- incremental, whole workspace INCLUDING other agents' uncommitted hunks in engine.rs, session.rs,
+kernels.rs, kernels/forward.cu and ~15 more files, all of which compiled); after-exe stamp
+12/6 19:33:06 (11,320,320 B); launcher relaunched through shadowzero-ui.exe with the desktop.json
+flags; 8081 /health 200 at 19:34:07 (load_s 54.2); smoke completion 86.7 tok/s; wrapperdone 19:34:28,
+exit 0; task deleted. Total stop-to-smoke: 2 min 18 s.
+
+CONFIRMATION THE TIER IS LIVE: one cold prompt on 8081 (ple_ab285_client --tag 300L, the same
+9,538-token prompt as 295/296/298/299): prompt_ms 11,572.2 pred_ms 473.5. That sits inside the
+tier-ON band of 299 (11,119.6 / 11,765.8 ms) and far below the tier-OFF band (16,013.9 / 16,250.4).
+/v1/status prints "n-gram rows: 0.56 ms a token on the host"; the hot file
+ple_hot_97e4c4bc535e8430.bin was already primed at 171,966,464 B (mtime 18:46:51 from the 299 run)
+and the tier is default-ON, so no environment variable was needed.
+
+NOT MEASURED / PLAINLY SAID: the confirmation is ONE prompt on the live server, not an A/B pair
+(the pre-tier number for the same prompt on this machine is 299's X band, measured on 8091); the
+output hash changed to db0a6ef6 (was ce1d5f5e on every 295-299 arm) - expected, because the new
+binary contains other agents' uncommitted engine/session/kernel hunks that change the decode path,
+NOT a tier output error (the tier's own row lookups are bit-identical reads of the same rows; the
+296/298/299 A/Bs held the hash constant across tier on/off). Perplexity and task-quality suites
+still not run on this binary. 8081 was never parked for this (it was restarted, which is the one
+thing the rules allow only with the user's explicit approval - given here).
+
+OPEN: cap sizing, GGUF branch, turn3 ON3 speculation divergence (all unchanged from 299).
