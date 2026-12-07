@@ -134,6 +134,48 @@ fn clip_to(s: String, max: usize) -> String {
     )
 }
 
+/// Greps one file for the `grep` tool: hits go in `matches`; a file at or over `MAX_FILE_SIZE`, or one that is not valid UTF-8,
+/// is recorded in `skipped` instead of being passed over in silence (STATUS 302: silence read as "no occurrences found").
+fn grep_one_file(
+    path: &Path,
+    needle: &str,
+    re: Option<&regex::Regex>,
+    ignore_case: bool,
+    max_results: usize,
+    matches: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) {
+    if let Ok(meta) = path.metadata() {
+        if meta.len() >= MAX_FILE_SIZE {
+            skipped.push(format!("{} ({} MB)", path.display(), meta.len() / 1_048_576));
+            return;
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            for (line_idx, line) in content.lines().enumerate() {
+                let matched = (if ignore_case {
+                    line.to_lowercase().contains(needle)
+                } else {
+                    line.contains(needle)
+                }) || re.is_some_and(|r| r.is_match(line));
+                if matched {
+                    matches.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        line_idx + 1,
+                        line.trim()
+                    ));
+                    if matches.len() >= max_results {
+                        return;
+                    }
+                }
+            }
+        }
+        Err(_) => skipped.push(path.display().to_string()),
+    }
+}
+
 /// What one MCP tool may return into the conversation: a page snapshot can be huge, and the context window is not.
 const MAX_MCP_OUTPUT_CHARS: usize = 12_000;
 
@@ -995,7 +1037,23 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
                 .build()
                 .ok();
             let mut matches = Vec::new();
+            let mut skipped: Vec<String> = Vec::new();
             let mut stack = vec![PathBuf::from(root)];
+
+            // a `path` that names one file directly is searched as that file: read_dir on a file fails,
+            // and the walk below would then visit nothing at all (STATUS 302: a silent "no occurrences")
+            let root_path = PathBuf::from(root);
+            if root_path.is_file() {
+                grep_one_file(
+                    &root_path,
+                    &needle,
+                    re.as_ref(),
+                    ignore_case,
+                    max_results,
+                    &mut matches,
+                    &mut skipped,
+                );
+            }
 
             while let Some(dir) = stack.pop() {
                 if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -1011,30 +1069,16 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
                         }
                         if path.is_dir() {
                             stack.push(path);
-                        } else if let Ok(meta) = path.metadata() {
-                            if meta.len() < MAX_FILE_SIZE {
-                                if let Ok(content) = std::fs::read_to_string(&path) {
-                                    for (line_idx, line) in content.lines().enumerate() {
-                                        let matched =
-                                            (if ignore_case {
-                                                line.to_lowercase().contains(&needle)
-                                            } else {
-                                                line.contains(&needle)
-                                            }) || re.as_ref().is_some_and(|r| r.is_match(line));
-                                        if matched {
-                                            matches.push(format!(
-                                                "{}:{}: {}",
-                                                path.display(),
-                                                line_idx + 1,
-                                                line.trim()
-                                            ));
-                                            if matches.len() >= max_results {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        } else {
+                            grep_one_file(
+                                &path,
+                                &needle,
+                                re.as_ref(),
+                                ignore_case,
+                                max_results,
+                                &mut matches,
+                                &mut skipped,
+                            );
                         }
                         if matches.len() >= max_results {
                             break;
@@ -1046,17 +1090,43 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
                 }
             }
 
+            // a miss is only a miss when nothing was skipped: say which files were passed over
+            let skip_note = if skipped.is_empty() {
+                String::new()
+            } else {
+                let shown = skipped
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = if skipped.len() > 8 {
+                    format!("\n... and {} more", skipped.len() - 8)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "\n[skipped {} file(s): too big (>= {} MB) or not valid UTF-8:{}{more}]",
+                    skipped.len(),
+                    MAX_FILE_SIZE / 1_048_576,
+                    if shown.is_empty() { " " } else { "\n" },
+                )
+                .replace(": \n", ": ")
+                + &shown
+            };
+            let out = |base: String| format!("{base}{skip_note}");
+
             if matches.is_empty() {
                 ToolResult {
                     name: inv.name.clone(),
-                    output: format!("no occurrences found for '{pattern}'"),
+                    output: out(format!("no occurrences found for '{pattern}'")),
                     is_error: false,
                     images: vec![],
                 }
             } else {
                 ToolResult {
                     name: inv.name.clone(),
-                    output: tail_clip(matches.join("\n")),
+                    output: tail_clip(out(matches.join("\n"))),
                     is_error: false,
                     images: vec![],
                 }
@@ -2463,6 +2533,52 @@ five
                 "command": "Write-Output 'before-timeout'; Start-Sleep -Seconds 20",
                 "timeout_secs": 1
             }),
+    #[test]
+    fn grep_searches_a_single_file_and_reports_what_it_skipped() {
+        // STATUS 302: a path naming one file used to be silently passed over ("no occurrences found"),
+        // and files too big or not valid UTF-8 vanished without a word. Both are fixed and tested here.
+        let dir = std::env::temp_dir().join(format!("shadow-grep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("needle.txt");
+        std::fs::write(&one, "top\nthe needlehit line\nbottom\n").unwrap();
+        // path = a single file: the file itself is searched
+        let res = execute_tool(&ToolInvocation {
+            name: "grep".into(),
+            arguments: json!({"pattern": "needlehit", "path": one.to_string_lossy()}),
+        });
+        assert!(
+            res.output.contains("needle.txt:2: the needlehit line"),
+            "{}",
+            res.output
+        );
+        assert!(!res.output.contains("skipped"), "{}", res.output);
+        // a folder run: hits still come back, and the files passed over are named
+        std::fs::write(dir.join("hit.txt"), "a needlehit here\n").unwrap();
+        std::fs::write(dir.join("big.bin"), vec![b'a'; (MAX_FILE_SIZE + 1) as usize]).unwrap();
+        std::fs::write(dir.join("bad.bin"), [0xffu8, 0xfe, 0x00, 0x41]).unwrap();
+        let res = execute_tool(&ToolInvocation {
+            name: "grep".into(),
+            arguments: json!({"pattern": "needlehit", "path": dir.to_string_lossy()}),
+        });
+        assert!(res.output.contains("hit.txt:1: a needlehit here"), "{}", res.output);
+        assert!(res.output.contains("[skipped 2 file(s)"), "{}", res.output);
+        assert!(res.output.contains("big.bin (9 MB)"), "{}", res.output);
+        assert!(res.output.contains("bad.bin"), "{}", res.output);
+        // a miss is only a miss when nothing was skipped: here the miss says which files were passed over
+        let res = execute_tool(&ToolInvocation {
+            name: "grep".into(),
+            arguments: json!({"pattern": "not-in-the-small-files", "path": dir.to_string_lossy()}),
+        });
+        assert!(
+            res.output.starts_with("no occurrences found"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("[skipped 2 file(s)"), "{}", res.output);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
         };
         let res = execute_tool(&inv);
         assert!(res.is_error, "expected timeout error, got: {}", res.output);

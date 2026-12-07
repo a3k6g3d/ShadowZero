@@ -2647,3 +2647,43 @@ unattributed line-by-line (it is the whole set of other agents' hunks, not revie
 The 8/8 result is one pass, no repeats.
 
 OPEN: cap sizing, GGUF branch, turn3 ON3 speculation divergence (unchanged from 299/300).
+## 2026-12-06 — 302. grep tool: single-file paths now searched; skipped files reported (fix, no GPU)
+
+**Bug (user-reported).** `grep` with `path` = a single FILE always answered
+"no occurrences found" (is_error false, silent). Root cause in our own tool
+code, `crates/shadowzero-serve/src/orchestrator.rs` grep arm (HEAD ~997-1052):
+`stack = vec![PathBuf::from(root)]` then `read_dir(root)` — when root is a
+file that fails, and the per-file search branch sat INSIDE the `Ok(read_dir)`
+block, so the file itself was never searched. Folder paths were fine (grep
+found all 6 `SHADOWZERO_PLE_HOT` hits incl long lines). Big files were also
+silent: `MAX_FILE_SIZE` 10_000_000 (line ~39) skipped them with no report.
+
+**Fix (this commit, orchestrator.rs only).**
+- New helper `grep_one_file` (lines 137-177): size >= `MAX_FILE_SIZE` pushes
+  `"{path} ({n} MB)"` to a `skipped` list and returns; `read_to_string` Err
+  (non-UTF-8) pushes the bare path; otherwise per-line match (needle
+  `contains`, case-insensitive by default, or `regex::RegexBuilder`), pushes
+  `path:lineno: trimmed`, stops at `max_results`.
+- grep arm: `root_path.is_file()` searched directly first, then the usual
+  stack walk (still skips dot-dirs / target / node_modules / .git); every
+  file goes through `grep_one_file`.
+- New `skip_note`: when files were skipped, both the hit output and the
+  "no occurrences found" miss get
+  `[skipped N file(s): too big (>= 9 MB) or not valid UTF-8: <first 8, ... and N more>]`.
+- New unit test `grep_searches_a_single_file_and_reports_what_it_skipped`
+  (after the old glob/grep test): single-file hit (`needle.txt:2:`), folder
+  run names `big.bin (9 MB)` and `bad.bin` in the skip note, miss run starts
+  "no occurrences found" AND carries the skip note. First compile attempt
+  failed E0308 (`MAX_FILE_SIZE` u64 vs usize in the test) — fixed `as usize`.
+
+**Measured.** `cargo test --release -p shadowzero-serve` in target-dev
+(bench/agent-2026-12-03/test_serve.ps1): Finished 20.58 s, 159 tests
+153 passed / 0 failed / 6 ignored in 5.27 s — the new grep test ok, the old
+`glob_finds_files_by_real_patterns_and_grep_takes_regexes` ok, and
+`engine::tests::a_thinking_reply_is_left_room_for_its_thinking` ok (the one
+transient FAIL from an earlier run-through did not reproduce a third time).
+
+**Not measured / open.** No GPU work in this entry, 8081 untouched (the live
+server keeps its old tool behavior until the next rebuild). orchestrator.rs
+carries other agents' uncommitted hunks (after line ~1198 and ~2811) that
+were NOT staged with mine.
