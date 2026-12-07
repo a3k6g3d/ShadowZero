@@ -1160,6 +1160,24 @@ fn vt_report() {
     }
 }
 
+/// `SHADOWZERO_HOST_DELAY=<us>` (STATUS 307): spin the host this many microseconds at the end of a verify layer's host work,
+/// once per layer, only where vtime counts it (replay on, a verify pass). If decode slows by the share of the check pass the
+/// injected time is, the host's rebuild is EXPOSED (the GPU sits idle while it runs) and the graph-replay copy-list lead is
+/// worth building; if the loss lands inside the noise, it is hidden behind the GPU's tail and the lead is shelved.
+fn host_delay_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| std::env::var("SHADOWZERO_HOST_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn host_spin(vt: &Option<std::time::Instant>) {
+    let us = host_delay_us();
+    if us == 0 || vt.is_none() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_micros() < us as u128 {}
+}
+
 /// `SHADOWZERO_SHARED_EARLY=0`: the batched MoE queues the shared expert after it has the router's logits on the host (STATUS 107: by default it is queued behind the logits' copy, before
 /// the host's wait, so its launches cost nothing and its kernels run while the host routes).
 fn shared_early() -> bool {
@@ -10981,6 +10999,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             start = end;
             vt_lap(&mut vt, 10);
             if vt.is_some() && start == m {
+                host_spin(&vt);
                 VT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 vt_report();
             }
