@@ -7113,12 +7113,18 @@ void main() {
             .map((u, i) => ({ name: 'picture ' + (i + 1), image: u, text: '' })));
         const text = typeof ev.text === 'string' ? ev.text : '';
         if (isGenerating || stepBusy) {
-          // busy in the same chat: queued, sent when the reply ends (what typing here does);
+          // busy in the same chat: steer, exactly like typing here (5412): the current step is
+          // stopped and the message goes next; a cancelable "Sending next" card already shows it
           // busy in another chat: refused rather than interrupting work the phone cannot see
           if (ev.session && ev.session === currentChatId) {
-            sendQueue.push({ text, atts });
-            renderQueue();
-            return ack(true, { session: currentChatId, queued: true });
+            // (an empty "continue" does not steer: the run it asks for is the one going, and an empty entry would stall the queue)
+            if (text || atts.length) {
+              if (interruptPending) { interruptPending.text = [interruptPending.text, text].filter(Boolean).join('\n'); interruptPending.atts.push(...atts); }
+              else interruptPending = { text, atts };
+              renderQueue();
+              if (currentAbortController) currentAbortController.abort();
+            }
+            return ack(true, { session: currentChatId, steering: !!(text || atts.length) });
           }
           return ack(false, { error: 'The PC is busy with another chat right now. Try again when it finishes.' });
         }

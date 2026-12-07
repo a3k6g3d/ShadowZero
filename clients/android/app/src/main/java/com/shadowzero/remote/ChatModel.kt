@@ -155,9 +155,12 @@ class ChatModel(private val api: Api, private val app: Application, private val 
                 _pcOpen.value = true
                 // shown at once; the PC's save of the question replaces it moments later
                 if (text.isNotBlank() || atts.isNotEmpty()) _msgs.value = _msgs.value + msg
-                if (ack["queued"]?.jsonPrimitive?.booleanOrNull == true)
-                    _error.value = "The PC is still answering; your message is queued and goes next."
-                _busy.value = true
+                // busy: the PC steers like typing there does (stop the step, message goes next),
+                // or joins a paused queue when one is waiting there
+                val steer = ack["steering"]?.jsonPrimitive?.booleanOrNull == true
+                val que = ack["queued"]?.jsonPrimitive?.booleanOrNull == true
+                if (steer) _error.value = "The PC is stopping its current step; your message goes next."
+                else if (que) _error.value = "The PC is still answering; your message is queued and goes next."
                 _facts.update { it.copy(sending = false) }
                 watchStatus()
             } catch (e: ApiException) {
