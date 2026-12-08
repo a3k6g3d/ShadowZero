@@ -2816,3 +2816,32 @@ Mechanism visible in the counters: with the tier, file misses drop ~half (283k�
 Offline prior-pinned sizing sim (`bench/agent-2026-12-08/cache_sim312.py`, route311 trace + `profiles/routing-code-agent.shrc` SHRC prior, target/bench/cache_sim312.txt): pinning top-count experts INSIDE the 3,291 VRAM slots SHRINKS hits — frac 0.12 = 65.5%, 0.25 = 63.7%, 0.50 = 58.9%, 1.00 = 29.5% vs all-LRU 66.9%. So a prior-pinned set belongs in the RAM tier (where it costs nothing from the LRU), which is exactly the live layout; pinning inside VRAM is a cost. Fixed StopIteration in the sim's victim pick (transient miss when every LRU entry belongs to the current token — served transiently, as the engine copies it for that token).
 
 Not measured / caveats: single machine state, one traffic mix; B arms' 16 GiB is below the live auto tier (19-22.5 GiB) so the real production gap to no-tier may be larger than +15% but was not swept; RAM pressure during the run made the LIVE 8081's pinned allocator print CUDA 208 refusals (cuMemHostAlloc 1 GiB at 2.2-2.5 GiB available vs its 3.5 GiB floor, pinned.rs headroom) while the bench server held RAM — the launcher restarted 8081 at 10:59 and its tier refilled healthy (16,384 experts, 22.57 GiB pinned in 20.0 s, misses 430,527 from RAM, 0 from the file, ready/idle since); the bench itself never hit the FloorGiB kill (min available stayed above 2). Conclusion: keep the auto tier default; the knob `--ram-tier-gib` works as designed; no code change.
+### 313 - 2026-12-08 (midday): RAM-tier size sweep on the decode path - +38 pct from tier 0 to tier 24 GiB, the VRAM hit rate is flat, the win is entirely misses-served-from-RAM
+
+Eight arms, two interleaved passes (A-B-B-A order: pass 0 t0/t8/t16/t24, pass 1 t24/t16/t8/t0), each a fresh capped server on 8091 (tools/run_capped.ps1 -CapGiB 44 -FloorGiB 2, target-dev exe, serve ... --port 8091 --ctx 65536 --ram-tier-gib N --ram-floor-gib 3), each driven twice by tools/kv_ram_client.py 8091 60000 2 (two ~20k-token prompts + four short), 8081 parked before every client run and resumed at the end. Wrapper bench/agent-2026-12-08/tier_sweep313.ps1 under scheduled task ShadowTier313 (deleted after the run), wrapperdone 11:51:42, every surviving server exit 0. The p0t0 arm died at load: run_capped killed it "KILLED at 0.42 GiB available, exit -1, wall 45 s, peak working set 15.9 GiB" (route313-p0t0-cap.txt) - the machine was too tight for a zero-tier cold start that morning; p1t0 covers tier 0.
+
+Decode tok/s means per arm (from /v1/status, logged per arm in target/bench/route313-run.log):
+
+    tier GiB   pass0 cold   pass1 warm
+        0        (killed)      42.62
+        8         44.35        47.19
+       16         51.39        55.29
+       24         57.38        58.94
+
+t0 -> t24 = +38 pct (42.62 -> 58.94); t0 -> t16 = +30 pct; t16 -> t24 is +6.5 pct in pass 0 and +3.4 pct in pass 1 - borderline against the +-8 pct wall noise, so 16 GiB captures most of the win and 24 buys a little more. Warm beats cold in every tier (the OS page cache over the expert file is warm by pass 1).
+
+The per-arm engine lines show WHY: the VRAM hit rate does not move with tier size at all - 88.0-88.9 pct hits on the 3291 VRAM slots (4.54 GiB) in every arm (t0 88.3, t8 88.6-88.9, t16 88.8, t24 88.0-88.8), ~90k misses per arm either way. What changes is where those misses are served from and how long the GPU waits:
+
+    tier   RAM-served / file-served misses   file wait per step   verify pass
+      0              0 / 282,467                 196.2 ms          46.0 ms
+      8        63,044-63,520 / 219,446-220,486   171.5-173.5 ms    45.8-46.5 ms
+     16        65,843 / 216,960                  166.5 ms          46.0 ms
+     24        66,047-67,687 / 221,724-221,871   ~170 ms           46.0-46.4 ms
+
+The tier turns ~70 pct of file misses into RAM hits; the file wait per step drops 196 -> ~167 ms and decode rises with it. The verify pass (46 ms) and GPU wait (21 ms) are flat - the gain is purely the SSD-to-RAM swap, not deeper pipelining. The t0 arm also loses the DFlash draft tail (tail skip 0 vs ~520k skipped, 1146 verify passes at 2.8 tokens vs ~1030 at 3.3): with the file path this slow the drafter cannot stay ahead, so tier 0 pays twice.
+
+The auto tier at 8081 sizes itself the same way it always has (pinned.rs tier_for_available:62-73: the largest ladder step that leaves floor + AUTO_MARGIN_EXTRA 6 GiB free, pinned.rs:79; its tests at :580-589: 53 GiB free -> 45 GiB, 49 -> 36, 12 -> 0). The live server runs a 19 GiB tier between the 16 and 24 arms, consistent with the sweep: the default is already near the top of the curve for this machine; a bigger tier only helps when RAM is spare, and the sweep's own p0t0 kill is a reminder that the machine-wide margin, not the tier knob, is the binding constraint.
+
+Not measured: tier 32+ (the sweep stopped at 24 because the live 8081 keeps its own ~19-24 GiB tier while parked and free RAM was 14-15 GiB); prompt-path throughput per arm (the client's prefill lines vary with cold/warm OS cache, not the tier); quality (greedy clients, no fidelity gate run - the tier changes only WHERE weights are read from, the bytes are the same). The route313 trace (route313.log.bin 89,218,576 B, captured in the p0t16 arm WITH the tier populated, closing the 311 caveat) was not simulated: the route log records tops BEFORE the cache filter (session.rs:11109), so it is cache-independent and would only repeat 311's LRU-ties-LFU result on the same client.
+
+Open lead this leaves: the tier fills in 16-24 s at startup (filled in 16.2 s at 16 GiB, 24.3 s at 24 GiB) - if the fill order is slot order rather than hot-first, the first minutes of a fresh server serve misses the tier would have caught. Not checked yet: pinned.rs fill order.
