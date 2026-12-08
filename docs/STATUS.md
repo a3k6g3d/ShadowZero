@@ -2870,3 +2870,40 @@ The three capture prompts (client walls in `%TEMP%\nsys_copy310.client.txt`): pr
 - What already mitigates it, in-tree: the session pre-warms the evictable VRAM slots at start from the RAM tier in placement order (session.rs:4031-4068) or from the file through a pinned staging buffer when there is no tier (:4069-4135); the web page sends a one-token warm request with the same system part while idle so the user's first real message starts at once (ui.rs:4771-4790 `warmPrompt`, fires only when ready, idle, nothing cached, no conversation held); the survival calibrator refuses to record the cold warmup spike (>1.67x outlier, engine.rs:2082); `p2probe.rs:154` warms both slots with one short prompt (graphs capture on first use).
 - Not measured / caveats, stated plainly: the 7.27 s pre-window is NOT broken down into its parts (SSD wait vs tokenization vs first-request setup) - this capture ran without I/O tracing (`--trace=cuda` only), so that split needs a fresh capture with `--trace=osapi,cuda` or ETW. The capture server was 8095 `--ctx 24576` with the AUTO RAM tier at about 0 GiB (13 GiB free maps to 0 on the pinned.rs:62-73 ladder), so its cold path overstates what the live 8081 (22.57 GiB tier, hot-first fill) pays for its first prompt. Kernel-name attribution per gap was not done. The warmPrompt path was not measured end-to-end through the API. The pre-warm pass fills all 3,291 evictable slots (4.54 GiB) at start, yet prompt 1 still moved the same 32.31 GB as the warm prompts - why the pre-warm does not shorten the first prompt's byte path is unexplained by this trace.
 - Verdict: no engine change follows from this measurement. The first-prompt gap is cold sources, and the levers against it are the ones already measured and default-on (RAM tier residency 313, hot-first fill 314, slot pre-warm at session start, the page's idle warm request). A scripted API client that wants a warm first call can send the same one-token warm request the page sends; that is client-side, not engine speed.
+### 316 - 2026-12-08 (evening): the web ladder is the default route for every fetch - web_search goes through it too
+The user asked that the anti-bot ladder built in STATUS 303 become "the default
+browsing solution across all of ShadowZero". The ladder (try a URL direct, and
+on a bot-block status `HTTP 401/403/406/429/503` retry it once through the
+reader proxy `https://r.jina.ai/<url>`) already covered `web_fetch`; `web_search`
+was the one browsing call still taking the direct-only route, so DuckDuckGo
+answering 403 to a plain client from some IPs (the reason 303 built the ladder)
+would have failed a search outright. `web_search` now calls
+`http_get_with_reader` like every other fetch
+(`crates/shadowzero-serve/src/webtools.rs`, +8/-1: the call plus a comment;
+`http_get` survives as `#[cfg(test)]` for the tests that check the direct
+route's own behaviour). `docs/USAGE.md`'s `SHADOWZERO_WEB_READER` row was
+rewritten to describe the ladder as the default for both tools.
+Checked what else in the product reaches the web: `git grep` for
+`reqwest|Invoke-WebRequest|curl.exe|http_get` outside `webtools` finds nothing
+in `crates` - `ui.rs`'s `fetch()` calls are all same-origin `/v1/*`,
+`semsearch.rs` speaks plain HTTP to the local embedder over a `TcpStream`, and
+the `Invoke-WebRequest` uses in `tools/*.ps1` are localhost health and shutdown
+checks that no bot-blocker can meet. So the ladder now fronts every web access
+ShadowZero itself makes.
+Measured, live from this PC: DuckDuckGo's HTML endpoint answers 200 to a direct
+fetch today, and the reader proxy answers 403 when asked for that same endpoint
+(the proxy's own fetch is what DDG refuses). That is what the ladder is for: a
+direct 2xx never touches the proxy, so nothing changes while DDG cooperates,
+and the proxy rung only engages if it starts answering 403 - and if the proxy
+is itself refused, its body carries "Target URL returned error 403" and the
+ladder rejects that, as 303 designed.
+Not measured: no end-to-end `web_search` call through a running server (the
+live 8081 runs the exe built before this change; the change builds clean in
+`target-dev` - `cargo build --release -p shadowzero-serve` Finished, and
+`cargo test --release -p shadowzero-serve --lib` passes 156, 0 failed, 7
+ignored, run before and after the `#[cfg(test)]` gate so the test-visible
+route is covered). No model output is involved (tool plumbing only), so no
+fidelity gate was run. The ladder's off-switch `SHADOWZERO_WEB_READER=0` is
+unchanged and now also turns the search's reader rung off.
+Open: the reader rung's health is outside our control (r.jina.ai rate limits
+and refuses vary); if it degrades, `=0` and the direct route stand as before.

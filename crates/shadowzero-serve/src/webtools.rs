@@ -58,6 +58,9 @@ fn curl_fetch(url: &str) -> Result<(String, String, String), String> {
 }
 
 /// GETs a URL (http or https only) and returns the body; an HTTP error status is an error.
+/// This is the direct-only route, kept for the tests: the ladder that every
+/// browsing tool takes by default is `http_get_with_reader` below (STATUS 303, 316).
+#[cfg(test)]
 fn http_get(url: &str) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("only http:// and https:// URLs can be fetched".into());
@@ -330,7 +333,10 @@ pub fn web_search(query: &str, max_results: usize) -> Result<String, String> {
     if query.trim().is_empty() {
         return Err("missing required argument 'query'".into());
     }
-    let html = http_get(&format!(
+    // The search endpoint goes through the same ladder as every other fetch
+    // (STATUS 303): DuckDuckGo answers 403 to a plain client from some IPs,
+    // and the reader proxy rescues it the same way a blocked page is rescued.
+    let (html, _note) = http_get_with_reader(&format!(
         "https://html.duckduckgo.com/html/?q={}",
         percent_encode(query.trim())
     ))?;
