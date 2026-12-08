@@ -1912,7 +1912,7 @@ fn builtin_tool_definitions_core() -> Value {
         },
         {
             "name": "web_fetch",
-            "description": "Fetch a web page (http or https) as readable text; long pages come in parts (use start to continue).",
+            "description": "Fetch a web page (http or https) as readable text; long pages come in parts (use start to continue). A bot-blocked page (401/403/406/429/503) is retried once through the reader proxy; a GitHub raw file that answers 404 is recovered from the repository's own file list (the right path is fetched, or the closest names come back in the error to fetch next).",
             "input_schema": {
                 "type": "object",
                 "properties": {

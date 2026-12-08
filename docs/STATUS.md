@@ -2913,3 +2913,43 @@ Change made (bench/agent-2026-12-08/restart317.ps1, run detached as scheduled ta
 Measured, same boot conditions: BEFORE (last boot of the old process): auto tier 16,384 experts, 22.57 GiB pinned, filled in 22.1 s, VRAM cache 12,549 slots 18.53 GiB at 99.7 % hits, decode 71.3 tok/s, 14.5 GiB free. AFTER (fresh boot with the explicit flag): 16,384 experts, 22.57 GiB pinned, filled in 23.5 s, ready in 52.4 s, VRAM cache 12,549 slots 18.53 GiB at 99.9 % hits, 0 misses served from the file, 16.5 GiB free. The 24 GiB request fills 22.57 GiB and stops there: 16,384 whole chunk-aligned experts (1.41 MiB each) fit; the remainder is smaller than the next aligned expert set, so RamTier::fill breaks at the byte budget exactly where the auto tier had stopped. The explicit flag therefore changes nothing measurable on this machine today beyond removing the free-RAM dependence: the tier is now the same at every boot regardless of what else holds RAM.
 Not measured: no controlled A/B decode pair (this was a one-shot restart, not a bench; the 71.3 before and 58.6 right after boot are not comparable - the after number is the cold warmup window, the before number a long-uptime steady state with the OS page cache and VRAM cache fully seasoned). No fidelity gate (no code changed, only the launch flags). The task's stdout log target\bench\restart317.log was never produced (schtasks /tr redirection did not create the file), so the verification came from /v1/status and the console log instead.
 Open: the tier ceiling is the chunk-aligned expert count, not the GiB figure - if a bigger resident set is ever wanted, the lever is the chunk alignment in PinnedRegion::fit (session.rs:2921-2933), not a larger --ram-tier-gib number.
+## 318 (2026-12-08, evening) the failing web fetches: wrong URLs, and a GitHub rung that reads the repository's own file list
+The user showed fetches failing with `HTTP 404` on
+`raw.githubusercontent.com/MicrosoftDocs/windows-driver-docs-ddi/staging/wdk-ddi-src/content/d3dkmddt/ne-d3dkmddt-_d3dkmddt_monitor_source_mode_{preference,origin}.md`.
+Diagnosed with plain curl and `gh api` before touching the ladder: the 404s are
+**genuinely wrong paths**, not a block. The repository's default branch is
+`staging` (so the ref was right), but the folder is `d3dkmdt` (one `d`) and the
+real enums are `wdk-ddi-src/content/d3dkmdt/ne-d3dkmdt-_d3dkmdt_mode_preference.md`
+and `.../ne-d3dkmdt-_d3dkmdt_monitor_capabilities_origin.md` - both 200. The
+`learn.microsoft.com` equivalent of the screenshot URL is 404 in a real browser
+too. The ladder was not at fault: it retries only bot-block statuses
+(401/403/406/429/503), and a probe showed `r.jina.ai` answering a 404 target
+with 200 and a body that repeats `Warning: Target URL returned error 404` -
+sending a 404 to the reader buys nothing. A direct sweep of twelve addresses
+(docs.rs 400, stackoverflow 403, wikipedia 404, a GitHub blob README 404,
+nvidia/man7/phoronix/kernel.org 200) found no plumbing fault either.
+What was missing is recovery: an agent that half-remembers a path gets a bare
+404 and gives up. `webtools.rs` now has a rung for `raw.githubusercontent.com`
+404s (`SHADOWZERO_WEB_GH_RECOVER=0` off): it asks GitHub's API for the
+repository's own file list (`git/trees/HEAD?recursive=1`, no token, 24 MB cap,
+a truncated list is reported rather than guessed at) and matches the asked-for
+path - the same path ignoring case, or the same file name under the closest
+directory (deepest agreement wins), counted inside-out; either match is fetched
+from the default branch (`/HEAD/`) and the answer says where it came from.
+Nothing confident: a Levenshtein distance bounded by path length offers up to
+three close names inside the error to fetch next, never fetched on a guess. A
+plain 404 anywhere else now carries the hint to search for the page instead.
+Measured: `cargo test --release -p shadowzero-serve --lib` = 160 passed, 0
+failed (5 new unit tests: address parsing, the off switch, the distance, the
+matching table including no-suggestion honesty); `-- --ignored webtools` = 3
+passed in 11.3 s against the real net - `BurntSushi/ripgrep` with a bogus
+branch is rescued to `/HEAD/README.md`, the screenshot's `d3dkmddt` names come
+back with the real `d3dkmdt` files offered, and the discogs reader test is now
+honest-either-way (the proxy itself gets 403 from discogs some days, and a
+refusal the proxy repeats is reported, never handed over as a page). The
+`rust-lang/rust` tree is truncated by GitHub (36k paths), which is why the
+rescue test uses a small repository and reports truncation as such. Not
+measured: end-to-end through the live 8081 server, which still runs the 12-07
+exe (neither the 316 ladder default nor this rung is in it yet); no restart was
+done for this. `USAGE.md` rows for both rungs and the `web_fetch` tool
+description in `orchestrator.rs` now say what the ladder does.
