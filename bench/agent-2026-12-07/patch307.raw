@@ -1,0 +1,42 @@
+diff --git a/crates/shadowzero-cuda/src/session.rs b/crates/shadowzero-cuda/src/session.rs
+--- a/crates/shadowzero-cuda/src/session.rs
++++ b/crates/shadowzero-cuda/src/session.rs
+@@ -1159,7 +1159,25 @@
+         eprintln!("vtime: {n} verify layers; per layer in us: wait for the router {:.0}; host {:.0} = {}", g(1), (2..VT_N).map(g).sum::<f64>(), parts.join(", "));
+     }
+ }
+ 
++/// `SHADOWZERO_HOST_DELAY=<us>` (STATUS 307): spin the host this many microseconds at the end of a verify layer's host work,
++/// once per layer, only where vtime counts it (replay on, a verify pass). If decode slows by the share of the check pass the
++/// injected time is, the host's rebuild is EXPOSED (the GPU sits idle while it runs) and the graph-replay copy-list lead is
++/// worth building; if the loss lands inside the noise, it is hidden behind the GPU's tail and the lead is shelved.
++fn host_delay_us() -> u64 {
++    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *US.get_or_init(|| std::env::var("SHADOWZERO_HOST_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
++}
++
++fn host_spin(vt: &Option<std::time::Instant>) {
++    let us = host_delay_us();
++    if us == 0 || vt.is_none() {
++        return;
++    }
++    let t0 = std::time::Instant::now();
++    while t0.elapsed().as_micros() < us as u128 {}
++}
++
+ /// `SHADOWZERO_SHARED_EARLY=0`: the batched MoE queues the shared expert after it has the router's logits on the host (STATUS 107: by default it is queued behind the logits' copy, before
+ /// the host's wait, so its launches cost nothing and its kernels run while the host routes).
+ fn shared_early() -> bool {
+@@ -10981,6 +10981,7 @@
+             start = end;
+             vt_lap(&mut vt, 10);
+             if vt.is_some() && start == m {
++                host_spin(&vt);
+                 VT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 vt_report();
+             }
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -2774,0 +2775,1 @@
++- **2026-12-07 (307): HOST-DELAY EXPOSURE TEST - the ~150 us a layer the host rebuilds is ABSORBED by the router wait, not exposed: the graph-replay copy-list lead is SHELVED for good.** **Why:** STATUS 306 left the gate open (host ~150 us/verify layer, ~7.2 ms of a ~40 ms check pass, ~18% ceiling) but never measured whether the GPU sits idle while the host runs; a CUDA-graph-replayed copy list only wins if it does. New permanent diagnostic (user's call to keep it either way): `SHADOWZERO_HOST_DELAY=<us>` in session.rs (`host_delay_us`/`host_spin`, ~1599-1615), spins once per MoE verify layer after ALL that layer's GPU launches are queued (injected at the group loop's close before VT[0].fetch_add/vt_report), gated exactly like vtime (SHADOWZERO_VTIME=1 + replay on + m<=MAX_VERIFY) so both arms pay identical bookkeeping; no-op unless the env var is set. **Run:** detached task ShadowHostDelay307 -> bench/agent-2026-12-07/host_delay_307.ps1 (wrapper start 16:00:12; 90 s grace, parked 8081; target-dev exe 11,321,344 B 12/7 15:57:36, build 34.24 s clean; 4 fresh capped servers on 8091 arms 0/150/150/0 us = A-B-B-A, SHADOWZERO_VTIME=1 both arms, 2 greedy runs each tools/kv_ram_client.py 8091 60000 2; resumed 8081 16:14:55 health 200 busy:false; wrapperdone 16:15:10, task deleted; logs target/bench/hostdelay307-run.log + hostdelay307-srv{0..3}.txt.err; analysis bench/agent-2026-12-07/analyze307.py, analyze307b.py). **The decisive measurement (vtime medians per session): the injection worked and the wait ate it** - srv0 A: wait 472 us, host 150, wait+host 621; srv1 B: wait 282 (-190), host 347 (+197), wait+host 629 (+8, +1.3%); srv2 B: wait 324 (-148), host 158, wait+host 481 (that session ran fast overall); srv3 A: wait 482, host 165, wait+host 646. Both B sessions lost ~150-190 us of ROUTER WAIT for the ~150 us gained in host - the GPU runs further ahead while the host spins, so the next wait returns sooner; per-layer wait+host moved 621 -> 629, inside noise. **Decode (16 runs/arm):** all A 56.81 tok/s vs all B 53.33 (-6.1%) BUT B's first session ran COLD (prompt 461-728 t/s vs 1100-1300 for every warm run; decodes 39-56) - cold-vs-warm dwarfs the +-8% wall noise; warm-to-warm B session 58.05 vs A sessions 58.04/55.59 = equal-or-better; dropping each session's first rep A 56.58 vs B 54.52 (-3.6%, still inside the cold contamination). **Verdict: HIDDEN** - the host rebuild is already behind the GPU's tail, a replayed copy list would remove time the GPU never waits for; lead CLOSED by direct injection, bytes over PCIe stay the lever (confirms 219 "the wait moved instead of going away"). **Not measured:** warm-only long-prompt pairs (cold B session not re-run warm); GPU idle during the spin under nsys; prompt speed; delays under 150 us. **Open:** none - this lead is closed by measurement; the spin stays in-tree off-by-default as a diagnostic.]

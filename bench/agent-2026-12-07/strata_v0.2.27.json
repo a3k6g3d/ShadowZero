@@ -1,0 +1,107 @@
+﻿# Strata 0.2.27
+
+## Update, Dec 5 / Control 0.1.74.4
+
+For Windows and Linux. macOS gets the same fixes in the next app update. The app and the Terminal pick it up with their next update check, or run `strata update`.
+
+- **Drafting and Loop (2 steps) can be turned off again.** Off now takes effect on the next load. Picking Auto after Off brings drafting back. `strata launch --drafting off` works for Qwen4.
+- **Qwen4 UD GGUF builds load with Read pictures ticked** (#7905). Reading pictures with the UD builds inside the app comes in 0.2.28.
+- **Delete version** removes exactly the files of that version.
+- **Intel Arc** is offered the UD GGUF builds (UD-Q4_K_XL first), which its engine runs. Windows Intel gets its Qwen4 engine.
+- **AMD Radeon RX 6000, 7000 and 9000 on Linux:** new engine packages 0.1.74.1 fix the crash in long chats (#7884).
+- Setup no longer prints the memory-plan paragraphs.
+
+## 0.2.27 (Dec 4)
+
+The app and the Terminal are 0.2.27, Control is 0.1.74.2. No engine changes: the Qwen4 engine (`strata-q4-lite`, 0.1.74), the Qwen, Inkling and Ling engines (0.1.73) and the Hy4 engine (0.1.67) are the ones from the earlier releases. The update feed points at them and nothing is downloaded again for them.
+
+## What's new
+
+- **Qwen4 installs from the app work in more cases.** Asking for pictures (vision) for a Qwen4 tier no longer stops the download, and the Qwen4 GGUF draft layer (MTP) can be set up from the app. UD-IQ4_XS and UD-IQ3_XXS files install and load, the fp16, fp8 and k8v8 cache types can be picked, a Qwen4 folder of your own (with its own shard names, or without a picture file) installs, and Hy4 and Inkling installs go on when their picture reader is missing and cannot be fetched.
+- **Models page.** Qwen4 and Ling show Conversation context, Drafting and Computer use and nothing else. The Loop (2 steps) row of Qwen4 sits below them, with a short explanation behind its info button.
+- **Terminal.** Under Qwen4 and Ling the Terminal no longer prints the memory-plan, tier, fit, platform and Loop paragraphs, and the files of your own Qwen4 install like those of the other families.
+- **Agent configs** now name Qwen4-35B-A3B and Ling-3.2-Air by their own names, not Qwen3.8-Flash-Next (#7877).
+- **Windows with a display card:** `strata-q4-lite` starts with 1.5 GB of video memory kept free.
+
+## Known limits
+
+- **Intel Arc:** the Compact/Balanced/Ultra tiers come to Intel in a later update; the UD GGUF builds work today.
+- **Pictures:** in the app, Qwen4 does not read pictures yet on NVIDIA and AMD, neither with the Compact/Balanced/Ultra tiers nor with the UD GGUF builds. Loading works; picture reading comes in 0.2.28.
+
+## Updating
+
+- **App:** the in-app update offers 0.2.27, or download the installer below.
+- **If the in-app update does not finish** (it keeps loading, or Update in Settings does nothing): close Strata, download the installer for your system below and run it over your current Strata (Mac: drag Strata into Applications and choose Replace; Linux: replace the AppImage). Your models, chats and settings stay. A fix for the in-app update comes in 0.2.28.
+- **Terminal:** `strata update`.
+- **Repository clone:** `UPDATE.bat` (Windows) or `./setup.sh --update`.
+
+## Downloads
+
+Total: 20 files, 989,120,202 bytes.
+
+| File | Bytes |
+|---|---|
+| install-manifest.txt | 561 |
+| install.ps1 | 16,236 |
+| install.sh | 12,331 |
+| latest.json | 2,134 |
+| SHA256SUMS.txt | 1,811 |
+| Strata-0.2.27-linux-x86_64.AppImage | 294,103,544 |
+| Strata-0.2.27-linux-x86_64.AppImage.sig | 428 |
+| Strata-0.2.27-macos-arm64.dmg | 153,715,290 |
+| Strata-0.2.27-windows-x64-setup.exe | 104,151,175 |
+| Strata-0.2.27-windows-x64-setup.exe.sig | 428 |
+| strata-control-0.1.74.2-linux-aarch64.tar.gz | 80,022,040 |
+| strata-control-0.1.74.2-linux-x86_64.tar.gz | 96,458,071 |
+| strata-control-0.1.74.2-macos-arm64.tar.gz | 43,619,998 |
+| strata-control-0.1.74.2-windows-x86_64.zip | 63,423,781 |
+| strata-feed-linux-aarch64.json | 6,093 |
+| strata-feed-linux-aarch64.json.sig | 151 |
+| strata-feed.json | 57,942 |
+| strata-feed.json.sig | 151 |
+| Strata.app.tar.gz | 153,527,633 |
+| Strata.app.tar.gz.sig | 404 |
+
+The installers, Control and the update feed are in this release. The Qwen4 engine packages are on the 0.2.26 release, the Qwen, Inkling and Ling engines on the 0.2.25 release, the Hy4 `.strata` engine 0.1.67 on the 0.2.21 release, the Qwen DFlash drafters on 0.2.16 and DeepSeek on 0.2.13; the update feed points at them and you do not need to fetch them by hand.
+
+## Thank you
+
+Thanks again to the contributors whose work brought Qwen4-35B-A3B to Strata in 0.2.26:
+
+- @saatvik-viniak:
+  - Qwen4-35B-A3B support in the GGUF engine and the packer;
+  - the MTP draft file;
+  - the trunk-view tool;
+  - multi-GPU and many-user measurements on 3× V100;
+  - a fix for prompt reading on Radeon RX 9000 cards.
+- @alesha-pro (Alexey Fateev): the RTX 3090 speed work for Qwen4 (decode, prompt reading and MTP), and multi-GPU support for the Loop add-on.
+- @zacharyblasczyk (Zachary Blasczyk): the Qwen4 file checks, the Qwen4 tokenizer rules, a UD-Q4_K_XL test file and an RTX 5090 report.
+- @Dave3991 (David Bauer): the Loop add-on, with loops only while the model is thinking and a loop count per request, plus builds for AMD, Mac and Intel.
+- @hotocoo: the Loop add-on on Mac.
+- @phosphorhouse: the Qwen4 MTP packing tool.
+- @IronicDeGawd: a fix for the MTP file sizes.
+- @smashdog: a fix in the AMD prompt-reading path.
+- Community speed reports for Qwen4:
+  - @rioryugen: RTX 4090;
+  - @adamjen: RTX 3090, plus a setup guide for AI agents;
+  - @cxfcxf: RTX 3090;
+  - @noahark: 3× Tesla;
+  - @Zuzik01: Radeon VII;
+  - @onkanat: RTX 2080 Ti.
+
+Thank you also to everyone who sponsors Strata on GitHub or buys a coffee. The full list is in [SUPPORTERS.md](https://github.com/Niko1221/Strata/blob/main/SUPPORTERS.md).
+
+---
+
+Strata is sponsored by Linger and Olares:
+
+<p align="center">
+  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Niko1221/Strata/v0.2.27/docs/media/sponsors/linger-logo-white.svg"><img src="https://raw.githubusercontent.com/Niko1221/Strata/v0.2.27/docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Niko1221/Strata/v0.2.27/docs/media/sponsors/olares-logo-white.svg"><img src="https://raw.githubusercontent.com/Niko1221/Strata/v0.2.27/docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
+</p>
+
+Strata is free and open source. If it runs well on your PC, a coffee keeps the work on it going:
+
+<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="50"></a>
+

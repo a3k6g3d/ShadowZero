@@ -1,0 +1,166 @@
+@@ -2197,1 +2235,17 @@
+-/// Clean assistant prose for rolling conversation summary (strips `<tool_call>` blocks and `<think>` tags).
++/// What an old tool output becomes when microcompaction clears it (STATUS 280): a one-line pointer
++/// with no preview - shorter than `shortened_tool_output`, because a cleared output is meant to be
++/// read again rather than skimmed.  Numbered outputs come back with `recall`, unnumbered ones by
++/// running the tool again.
++fn cleared_tool_output(clean: &str) -> String {
++    let numbered = clean
++        .strip_prefix("(output #")
++        .and_then(|r| r.split_once(')'))
++        .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
++    let n = clean.chars().count();
++    match numbered {
++        Some((id, _)) => format!("[earlier tool output #{id} ({n} chars) cleared to save context; call recall with id {id} to read it again]"),
++        None => format!("[earlier tool output ({n} chars) cleared to save context; call the tool again if you need more of it]"),
++    }
++}
++
++/// Clean assistant prose for rolling conversation summary (strips `<ΓÇïtool_call>` blocks and `<ΓÇïthink>` tags).
+@@ -2349,0 +2407,42 @@
++    // STATUS 280: microcompact, borrowed from Claude Code (no LLM): once old tool results pile up
++    // past about an eighth of the window in characters, the older ones are cleared in place to a
++    // one-line pointer and the newest 3 (plus the active step's results) stay whole.  Our Stage 1
++    // below only shrinks them when the prompt does not fit; this runs even when it fits, so the
++    // newest turns stay verbatim and there is room left before the fold (Stage 2) has to start.
++    // A numbered output is read back with recall, an unnumbered one by running the tool again.
++    // Outputs holding images are left alone: the image slots in `imgs` are aligned to message
++    // order.  Off by default: SHADOWZERO_MICROCOMPACT=1 turns it on.
++    let microcompact_on = std::env::var("SHADOWZERO_MICROCOMPACT")
++        .map(|v| v.trim() != "0")
++        .unwrap_or(false);
++    if microcompact_on {
++        let last_non_tool = msgs
++            .iter()
++            .rposition(|m| m.role != shadowzero_model::chat::Role::Tool)
++            .unwrap_or(0);
++        let mut clearable: Vec<(usize, usize)> = Vec::new();
++        for (idx, m) in msgs.iter().enumerate().take(last_non_tool) {
++            if m.role == shadowzero_model::chat::Role::Tool
++                && m.content.chars().count() > 280
++                && !m.content.contains(crate::IMAGE_MARK)
++            {
++                clearable.push((idx, m.content.chars().count()));
++            }
++        }
++        let total: usize = clearable.iter().map(|(_, n)| n).sum();
++        if total > cap / 2 {
++            for &(idx, _) in clearable.iter().take(clearable.len().saturating_sub(3)) {
++                let clean = msgs[idx]
++                    .content
++                    .trim()
++                    .strip_prefix("<tool_response>")
++                    .unwrap_or(&msgs[idx].content)
++                    .strip_suffix("</tool_response>")
++                    .unwrap_or(&msgs[idx].content)
++                    .trim();
++                msgs[idx].content = cleared_tool_output(clean);
++                compacted_turns = compacted_turns.max(1);
++            }
++        }
++    }
++
+@@ -2352,1 +2451,1 @@
+-        return Ok((msgs, imgs, 0));
++        return Ok((msgs, imgs, compacted_turns));
+@@ -4911,0 +5045,99 @@
++    #[test]
++    fn fit_context_microcompact_clears_old_tool_outputs_keeps_newest_three_and_is_off_by_default() {
++        let opts = Options::default();
++        let pad = |n: usize| "y ".repeat(n);
++        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
++        // 8 turns each with a numbered tool output of about 312 chars; short user
++        // messages so the whole prompt fits under the reply reserve when nothing
++        // is cleared. Then one active step with a SHORT tool output (it must stay
++        // whole and must not match the "y y y" filter) and the final user message.
++        for i in 0..8 {
++            msgs.push(Message::new(Role::User, &format!("TASK{i}: work on file {i}")));
++            let mut a = Message::new(Role::Assistant, "working on it");
++            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
++                name: "read_file".into(),
++                arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
++            }];
++            msgs.push(a);
++            msgs.push(Message::new(Role::Tool, &format!("(output #{}) {}", 10 + i, pad(150))));
++        }
++        msgs.push(Message::new(Role::User, "GO: the real task"));
++        let mut act = Message::new(Role::Assistant, "the active step");
++        act.tool_calls = vec![shadowzero_model::chat::ToolCall {
++            name: "cmd".into(),
++            arguments: vec![("command".into(), "dir".into())],
++        }];
++        msgs.push(act);
++        msgs.push(Message::new(Role::Tool, "dir: README.md Cargo.toml src"));
++        msgs.push(Message::new(Role::User, &pad(150)));
++        let cap = 3600;
++        let enc = |m: &[Message], _: &[Vec<u8>]| -> Result<usize, String> {
++            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
++        };
++        // Off by default: the prompt fits as it is, nothing is cleared.
++        let (fit_off, _, comp_off) =
++            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
++                .unwrap();
++        assert_eq!(comp_off, 0, "with the switch off nothing is compacted");
++        assert!(
++            !fit_off.iter().any(|m| m.content.contains("cleared to save context")),
++            "the default must not clear anything"
++        );
++        // On: the older outputs become one-line pointers, the newest three stay whole.
++        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
++        let (fit, _, compacted) =
++            fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im))
++                .unwrap();
++        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
++        assert!(compacted >= 1, "microcompaction must report it cleared something");
++        let cleared: Vec<&Message> = fit
++            .iter()
++            .filter(|m| m.content.contains("cleared to save context"))
++            .collect();
++        assert_eq!(cleared.len(), 5, "8 clearable minus the newest 3: {}", cleared.len());
++        for m in &cleared {
++            assert!(m.content.contains("call recall with id"), "{}", m.content);
++            assert!(m.content.starts_with("[earlier tool output #"), "{}", m.content);
++            assert!(!m.content.contains("y y y"), "a cleared output keeps no preview: {}", m.content);
++        }
++        let whole: Vec<&Message> = fit
++            .iter()
++            .filter(|m| m.role == Role::Tool && m.content.contains("y y y"))
++            .collect();
++        assert_eq!(whole.len(), 3, "the newest three tool outputs stay whole");
++        assert!(
++            fit.iter().any(|m| m.content.contains("(output #15)")),
++            "the newest numbered output must stay whole"
++        );
++        assert!(
++            fit.iter().any(|m| m.role == Role::User && m.content == "GO: the real task"),
++            "the task message must stay untouched"
++        );
++        assert!(
++            !fit.iter().any(|m| m.content.contains("[Earlier conversation summary")),
++            "clearing alone must not inject a fold summary"
++        );
++        // Under the threshold (the clearable outputs hold less than half the
++        // window in characters): nothing is cleared even with the switch on.
++        let mut small = vec![Message::new(Role::System, "You are ShadowZero.")];
++        for i in 0..4 {
++            small.push(Message::new(Role::User, &format!("TASK{i}: short")));
++            let mut a = Message::new(Role::Assistant, "done");
++            a.tool_calls = vec![shadowzero_model::chat::ToolCall {
++                name: "read_file".into(),
++                arguments: vec![("path".into(), format!("crates/g{i}.rs"))],
++            }];
++            small.push(a);
++            small.push(Message::new(Role::Tool, &format!("(output #{}) {}", 30 + i, pad(150))));
++        }
++        small.push(Message::new(Role::User, &pad(150)));
++        std::env::set_var("SHADOWZERO_MICROCOMPACT", "1");
++        let (fit_small, _, comp_small) = fit_context(
++            "qwen35", &small, &opts, &[], cap, 0, None, &mut None, &mut |m, im| enc(m, im),
++        )
++        .unwrap();
++        std::env::remove_var("SHADOWZERO_MICROCOMPACT");
++        assert_eq!(comp_small, 0, "under the threshold nothing is cleared");
++        assert!(!fit_small.iter().any(|m| m.content.contains("cleared to save context")));
++    }
++
+

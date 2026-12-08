@@ -1,0 +1,2556 @@
+diff --git a/crates/shadowzero-cuda/src/session.rs b/crates/shadowzero-cuda/src/session.rs
+index 393489c..157d582 100644
+--- a/crates/shadowzero-cuda/src/session.rs
++++ b/crates/shadowzero-cuda/src/session.rs
+@@ -17,7 +17,7 @@ use crate::kernels::{file, Arg, Program, FAST_KERNELS, PAIR2_KERNELS, PAIR_KERNE
+ use crate::pinned::PinnedRegion;
+ use shadowzero_model::forward::{ple_rows, route, route_biased, route_fast_into, route_into, Model, Stepper};
+ use shadowzero_model::gguf::TensorInfo;
+-use shadowzero_model::placement::{uniform_order, RoutingCounts};
++use shadowzero_model::placement::{uniform_order, RoutingCounts, RoutingProfile};
+ use shadowzero_model::quant::dequantize;
+ use std::collections::{BTreeMap, HashMap};
+ 
+@@ -93,6 +93,10 @@ struct StagePipe<'c> {
+     pending: bool,
+ }
+ 
++/// Short- and long-timescale EMA retention factors per `adapt_every` decode tokens (RustingStrata `expert_cache.rs`).
++const ADAPT_KEEP: f32 = 0.95;
++const ADAPT_LONG_KEEP: f32 = 0.999;
++
+ /// Routed experts resident in VRAM: either partitioned per layer at each layer's exact expert size (0 wasted padding
+ /// across mixed-quant layers) or shared `slots` of `slot_bytes` when the budget is too small to give every layer its
+ /// minimum slots.
+@@ -115,6 +119,20 @@ struct ExpertCache<'c> {
+     admit_after: usize,
+     seen: HashMap<(usize, usize), u32>,
+     scratch_reads: u64,
++    /// Online dual-timescale EMA adaptation (`short_ema` for live swaps/eviction, `long_ema` for saved profiles).
++    adapt_on: bool,
++    n_layer: usize,
++    n_expert: usize,
++    short_ema: Vec<f32>,
++    long_ema: Vec<f32>,
++    prompt_ema: Vec<f32>,
++    steady: f32,
++    decode_steps: usize,
++    decode_tokens_total: u64,
++    adapt_every: usize,
++    adapt_swaps_cap: usize,
++    adapt_swaps: u64,
++    hysteresis_skips: u64,
+ }
+ 
+ impl ExpertCache<'_> {
+@@ -125,24 +143,203 @@ impl ExpertCache<'_> {
+         Some(s)
+     }
+ 
+-    /// A slot in layer `l` for a new expert: a free one, else the least recently used evictable slot not used by the
+-    /// current token.
++    fn init_ema(&mut self, seed: Option<&[f32]>) {
++        let total = self.n_layer * self.n_expert;
++        self.short_ema.resize(total, 0.0);
++        self.long_ema.resize(total, 0.0);
++        self.prompt_ema.resize(total, 0.0);
++        let Some(src) = seed else { return };
++        if src.len() != total {
++            return;
++        }
++        self.long_ema.copy_from_slice(src);
++        let ne = self.n_expert.max(1);
++        for l in 0..self.n_layer {
++            let r = l * ne..(l + 1) * ne;
++            let sum: f32 = src[r.clone()].iter().sum();
++            if sum > 0.0 {
++                let scale = self.steady / sum;
++                for i in r {
++                    self.short_ema[i] = src[i] * scale;
++                }
++            }
++        }
++    }
++
++    fn record_decode(&mut self, l: usize, e: usize) {
++        if !self.adapt_on || l >= self.n_layer || e >= self.n_expert {
++            return;
++        }
++        let idx = l * self.n_expert + e;
++        self.short_ema[idx] += 1.0;
++        self.long_ema[idx] += 1.0;
++    }
++
++    fn record_prompt(&mut self, l: usize, e: usize) {
++        if !self.adapt_on || l >= self.n_layer || e >= self.n_expert {
++            return;
++        }
++        self.prompt_ema[l * self.n_expert + e] += 1.0;
++    }
++
++    /// Blends prefill routing counts gently into `short_ema` (never `long_ema`, so huge prompts never drown decode profiles).
++    fn settle_prefill(&mut self, mode: &str) {
++        if !self.adapt_on || self.prompt_ema.is_empty() {
++            return;
++        }
++        if !mode.eq_ignore_ascii_case("strict") {
++            let ne = self.n_expert.max(1);
++            let prompt_cap = 0.25 * self.steady;
++            for l in 0..self.n_layer {
++                let r = l * ne..(l + 1) * ne;
++                let psum: f32 = self.prompt_ema[r.clone()].iter().sum();
++                if psum <= 0.0 {
++                    continue;
++                }
++                let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
++                for i in r.clone() {
++                    self.short_ema[i] += self.prompt_ema[i] * pscale;
++                }
++                let sum: f32 = self.short_ema[r.clone()].iter().sum();
++                if sum > self.steady && sum > 0.0 {
++                    let s = self.steady / sum;
++                    for i in r {
++                        self.short_ema[i] *= s;
++                    }
++                }
++            }
++        }
++        self.prompt_ema.fill(0.0);
++    }
++
++    fn slot_ema(&self, slot: usize) -> f32 {
++        match self.owner[slot] {
++            Some((ol, oe)) => self.short_ema.get(ol * self.n_expert + oe).copied().unwrap_or(0.0),
++            None => -1.0,
++        }
++    }
++
++    /// How many evictable slots in layer `l` can be evicted right now (`owner.is_none() || stamp < clock`).
++    fn free_evictable_count(&self, l: usize) -> usize {
++        self.evict_range[l].clone().filter(|&i| self.owner[i].is_none() || self.stamp[i] < self.clock).count()
++    }
++
+     /// Whether layer l has a slot `victim` may take now.
+     fn has_victim(&self, l: usize) -> bool {
+         self.evict_range[l].clone().any(|i| self.owner[i].is_none() || self.stamp[i] < self.clock)
+     }
+ 
+-    fn victim(&mut self, l: usize) -> usize {
++    fn coldest_victim(&self, l: usize) -> Option<usize> {
+         let r = self.evict_range[l].clone();
+-        let s = r
+-            .filter(|&i| self.owner[i].is_none() || self.stamp[i] < self.clock)
+-            .min_by_key(|&i| (self.owner[i].is_some(), self.stamp[i]))
+-            .expect("the cache has fewer slots than one token routes to");
++        if self.adapt_on {
++            r.filter(|&i| self.owner[i].is_none() || self.stamp[i] < self.clock).min_by(|&a, &b| {
++                self.owner[a]
++                    .is_some()
++                    .cmp(&self.owner[b].is_some())
++                    .then_with(|| self.slot_ema(a).total_cmp(&self.slot_ema(b)))
++                    .then_with(|| self.stamp[a].cmp(&self.stamp[b]))
++            })
++        } else {
++            r.filter(|&i| self.owner[i].is_none() || self.stamp[i] < self.clock)
++                .min_by_key(|&i| (self.owner[i].is_some(), self.stamp[i]))
++        }
++    }
++
++    fn should_admit(&self, l: usize, e: usize, victim_slot: usize) -> bool {
++        if !self.adapt_on || self.owner[victim_slot].is_none() {
++            return true;
++        }
++        let hot = self.short_ema.get(l * self.n_expert + e).copied().unwrap_or(0.0);
++        let cold = self.slot_ema(victim_slot);
++        hot >= 1.5 * cold + 2.0
++    }
++
++    /// Picks a victim slot in `evict_range[l]`, or skips eviction (`None`) when `allow_scratch` and hysteresis rejects admission.
++    fn victim_for(&mut self, l: usize, e: usize, allow_scratch: bool) -> Option<usize> {
++        let s = self.coldest_victim(l)?;
++        if allow_scratch && !self.should_admit(l, e, s) {
++            self.hysteresis_skips += 1;
++            return None;
++        }
++        if let Some(old) = self.owner[s].take() {
++            self.map.remove(&old);
++        }
++        Some(s)
++    }
++
++    fn victim(&mut self, l: usize) -> usize {
++        let s = self.coldest_victim(l).expect("the cache has fewer slots than one token routes to");
+         if let Some(old) = self.owner[s].take() {
+             self.map.remove(&old);
+         }
+         s
+     }
++
++    fn decay_tick(&mut self) {
++        if !self.adapt_on {
++            return;
++        }
++        for c in &mut self.short_ema {
++            *c *= ADAPT_KEEP;
++        }
++        for c in &mut self.long_ema {
++            *c *= ADAPT_LONG_KEEP;
++        }
++    }
++
++    /// Plans up to `max_swaps` swaps per MoE layer in `layers` inside `evict_range[l]`, replacing cold residents
++    /// with significantly hotter RAM-resident experts (`short_ema >= 1.5 * cold + 2.0`).
++    fn plan_adapt_swaps(
++        &self,
++        layers: std::ops::Range<usize>,
++        ram_contains: impl Fn(usize, usize) -> bool,
++        max_swaps: usize,
++    ) -> Vec<(usize, usize, usize)> {
++        if !self.adapt_on || max_swaps == 0 {
++            return Vec::new();
++        }
++        let ne = self.n_expert;
++        let mut swaps = Vec::new();
++        for l in layers {
++            if self.evict_range[l].is_empty() {
++                continue;
++            }
++            let base = l * ne;
++            let mut hot: Vec<usize> = (0..ne)
++                .filter(|&e| !self.map.contains_key(&(l, e)) && ram_contains(l, e))
++                .collect();
++            if hot.is_empty() {
++                continue;
++            }
++            hot.sort_by(|&a, &b| self.short_ema[base + b].total_cmp(&self.short_ema[base + a]).then_with(|| a.cmp(&b)));
++            hot.truncate(max_swaps);
++
++            let mut cold: Vec<usize> = self.evict_range[l]
++                .clone()
++                .filter(|&s| self.owner[s].is_none() || self.stamp[s] < self.clock)
++                .collect();
++            if cold.is_empty() {
++                continue;
++            }
++            cold.sort_by(|&a, &b| {
++                self.owner[a]
++                    .is_some()
++                    .cmp(&self.owner[b].is_some())
++                    .then_with(|| self.slot_ema(a).total_cmp(&self.slot_ema(b)))
++                    .then_with(|| self.stamp[a].cmp(&self.stamp[b]))
++            });
++            cold.truncate(max_swaps);
++
++            for (&h, &slot) in hot.iter().zip(&cold) {
++                if self.owner[slot].is_none() || self.short_ema[base + h] >= 1.5 * self.slot_ema(slot) + 2.0 {
++                    swaps.push((l, h, slot));
++                } else {
++                    break;
++                }
++            }
++        }
++        swaps
++    }
+ }
+ 
+ /// Where a step's time goes, with `SHADOWZERO_PROFILE=1`: each `mark` synchronizes the device and charges the wall time
+@@ -666,12 +863,14 @@ pub struct GpuSession<'c, 'm> {
+     /// `SHADOWZERO_KV_RAM` (`kv_ram_for`): the attention layers' K, V and raw indexer keys live in this pinned RAM (mapped: the kernels read and write it over PCIe), not in
+     /// VRAM; the indexer's block keys stay in VRAM (every query scores all of them).  Empty when off.
+     kv_host: Vec<crate::driver::PinnedHost>,
+-    /// Packed 16-byte-aligned symmetric Q8_KV cache (`SHADOWZERO_KV_Q8=0` off; default ON with `--tensor-prompt` when `head_dim % 64 == 0`)
+-    kv_q8: bool,
++    /// Active KV cache format (see `KvFormat`).
++    kv_fmt: KvFormat,
+     /// Packed per-32 symmetric Q8 hyper-connection weights (`SHADOWZERO_HC_Q8=0` off; default ON with `--tensor-prompt`).
+     hc_q8: bool,
+-    /// Bytes per token position in each attention layer's K and V buffers (`n_kv_head * kv_q8_head_bytes(hd)` when `kv_q8`, else `n_kv_head * hd * 4`)
+-    kv_row_bytes: usize,
++    /// Bytes per token position in each attention layer's K buffer.
++    k_row_bytes: usize,
++    /// Bytes per token position in each attention layer's V buffer (differs from `k_row_bytes` for `Turbo43` and the `Q8Turbo*` formats).
++    v_row_bytes: usize,
+     kv_extra: Option<DeviceBuffer<'c>>,
+     /// the address range `kv_extra` lives in: fixed, so the CUDA graphs captured over the big batch's buffers stay valid from one prompt to the next
+     kv_extra_reg: Option<crate::kvvmm::VmmRegion<'c>>,
+@@ -881,6 +1080,12 @@ pub struct GpuSession<'c, 'm> {
+     gstream: Stream<'c>,
+     capturing: std::cell::Cell<bool>,
+     verify_tree: Option<VerifyTree>,
++    in_prefill: bool,
++    adapt_ev: Event<'c>,
++    /// Execution schedule over `[layers.0..layers.1)`: maps each forward step to `(phys, slot)` (the layers in order since the loop was removed, STATUS 272).
++    schedule: Vec<LayerStep>,
++    /// Mapping `slot -> physical_layer` for all `0..n_slots`.
++    slot_phys: Vec<usize>,
+ }
+ 
+ /// What the pre-gating probe has seen: the prediction waiting for each layer, and per-layer counts of (real experts,
+@@ -984,28 +1189,259 @@ pub fn kv_ram_for(layers: (usize, usize), n_layer: usize) -> bool {
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) struct LayerStep {
++    /// Physical layer index `0..n_layer` (weights, ExpertCache, is_attention, compress, res_eaddr).
++    pub(super) phys: usize,
++    /// State slot index `0..n_slots` (`delta`, `attn`, `replay`, CUDA graph & multi job keys); the same as `phys` since the loop was removed (STATUS 272).
++    pub(super) slot: usize,
++}
++
++/// The stage's layers in order: `(schedule_for_stage, n_slots, slot_phys)`.
++fn build_schedule(lo: usize, hi: usize, n_layer: usize) -> (Vec<LayerStep>, usize, Vec<usize>) {
++    let sched = (lo..hi).map(|l| LayerStep { phys: l, slot: l }).collect();
++    (sched, n_layer, (0..n_layer).collect())
++}
++
++/// KV cache storage / quantization format (`--kv-quant` or `SHADOWZERO_KV_QUANT`).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum KvFormat {
++    F32,
++    Q8,
++    Turbo4,
++    Turbo43,
++    Turbo3,
++    /// Q8 keys (unrotated, as `Q8`) with TurboQuant 4-bit values.
++    Q8Turbo4,
++    /// Q8 keys with TurboQuant 3-bit values.
++    Q8Turbo3,
++}
++
++impl KvFormat {
++    /// Parses a KV cache format name (`f32`, `q8`, `q8-turbo4`, `q8-turbo3`, `turbo4`, `turbo4-3`, `turbo3`).
++    pub fn parse(s: &str) -> Result<Self, String> {
++        match s.trim().to_ascii_lowercase().as_str() {
++            "f32" | "fp32" | "off" => Ok(Self::F32),
++            "q8" | "q8_kv" | "1" | "on" | "true" => Ok(Self::Q8),
++            "turbo4" | "tq4" => Ok(Self::Turbo4),
++            "turbo4-3" | "turbo4_3" | "tq4-3" | "tq43" => Ok(Self::Turbo43),
++            "turbo3" | "tq3" => Ok(Self::Turbo3),
++            "q8-turbo4" | "q8_turbo4" | "q8-tq4" | "q8tq4" => Ok(Self::Q8Turbo4),
++            "q8-turbo3" | "q8_turbo3" | "q8-tq3" | "q8tq3" => Ok(Self::Q8Turbo3),
++            _ => Err(format!("unknown KV format '{s}' (expected f32, q8, q8-turbo4, q8-turbo3, turbo4, turbo4-3, or turbo3)")),
++        }
++    }
++
++    pub const fn name(self) -> &'static str {
++        match self {
++            Self::F32 => "f32",
++            Self::Q8 => "q8",
++            Self::Turbo4 => "turbo4",
++            Self::Turbo43 => "turbo4-3",
++            Self::Turbo3 => "turbo3",
++            Self::Q8Turbo4 => "q8-turbo4",
++            Self::Q8Turbo3 => "q8-turbo3",
++        }
++    }
++
++    /// A format with TurboQuant (WHT-rotated) values: none of the tensor-core attention kernels reads those.
++    pub const fn is_turbo(self) -> bool {
++        matches!(self, Self::Turbo4 | Self::Turbo43 | Self::Turbo3 | Self::Q8Turbo4 | Self::Q8Turbo3)
++    }
++
++    /// Packed `(k_head_bytes, v_head_bytes)` per KV head.
++    pub const fn head_bytes(self, hd: usize) -> (usize, usize) {
++        match self {
++            Self::F32 => (hd * 4, hd * 4),
++            Self::Q8 => (kv_q8_head_bytes(hd), kv_q8_head_bytes(hd)),
++            Self::Turbo4 => (kv_tq4_head_bytes(hd), kv_tq4_head_bytes(hd)),
++            Self::Turbo43 => (kv_tq4_head_bytes(hd), kv_tq3_head_bytes(hd)),
++            Self::Turbo3 => (kv_tq3_head_bytes(hd), kv_tq3_head_bytes(hd)),
++            Self::Q8Turbo4 => (kv_q8_head_bytes(hd), kv_tq4_head_bytes(hd)),
++            Self::Q8Turbo3 => (kv_q8_head_bytes(hd), kv_tq3_head_bytes(hd)),
++        }
++    }
++
++    /// Bytes per token position `(k_row_bytes, v_row_bytes)` across all KV heads.
++    pub const fn row_bytes(self, nkv: usize, hd: usize) -> (usize, usize) {
++        let (kh, vh) = self.head_bytes(hd);
++        (nkv * kh, nkv * vh)
++    }
++
++    pub(crate) const fn supports_head_dim(self, hd: usize) -> bool {
++        match self {
++            Self::F32 => true,
++            Self::Q8 => hd > 0 && hd.is_multiple_of(32),
++            // the dense and v3 attention bodies hold a head in 256 floats of shared memory
++            Self::Turbo4 | Self::Turbo43 | Self::Turbo3 | Self::Q8Turbo4 | Self::Q8Turbo3 => hd > 0 && hd.is_multiple_of(32) && hd <= 256,
++        }
++    }
++
++    /// True for formats whose K representation uses unrotated F32 or Q8_KV, enabling FP16 Tensor Core Q·K.
++    const fn supports_tc_k(self) -> bool {
++        matches!(self, Self::F32 | Self::Q8 | Self::Q8Turbo4 | Self::Q8Turbo3)
++    }
++
++    const fn v_quant_kernel(self) -> Option<&'static str> {
++        match self {
++            Self::F32 => None,
++            Self::Q8 => Some("kv_quant_q8_rows"),
++            Self::Turbo4 | Self::Q8Turbo4 => Some("kv_quant_tq4_rows"),
++            Self::Turbo43 | Self::Turbo3 | Self::Q8Turbo3 => Some("kv_quant_tq3_rows"),
++        }
++    }
++
++    const fn qgk_kernel(self, fast: bool, tree: bool) -> &'static str {
++        match (self, fast, tree) {
++            (Self::F32, false, false) => "head_norm_rope_qgk_rows",
++            (Self::F32, true, false) => "head_norm_rope_qgk_rows_f",
++            (Self::F32, false, true) => "head_norm_rope_qgk_rows_tree",
++            (Self::F32, true, true) => "head_norm_rope_qgk_rows_tree_f",
++            (Self::Q8 | Self::Q8Turbo4 | Self::Q8Turbo3, false, false) => "head_norm_rope_qgk_rows_q8",
++            (Self::Q8 | Self::Q8Turbo4 | Self::Q8Turbo3, true, false) => "head_norm_rope_qgk_rows_fq8",
++            (Self::Q8 | Self::Q8Turbo4 | Self::Q8Turbo3, false, true) => "head_norm_rope_qgk_rows_tree_q8",
++            (Self::Q8 | Self::Q8Turbo4 | Self::Q8Turbo3, true, true) => "head_norm_rope_qgk_rows_tree_fq8",
++            (Self::Turbo4 | Self::Turbo43, false, false) => "head_norm_rope_qgk_rows_tq4",
++            (Self::Turbo4 | Self::Turbo43, true, false) => "head_norm_rope_qgk_rows_ftq4",
++            (Self::Turbo4 | Self::Turbo43, false, true) => "head_norm_rope_qgk_rows_tree_tq4",
++            (Self::Turbo4 | Self::Turbo43, true, true) => "head_norm_rope_qgk_rows_tree_ftq4",
++            (Self::Turbo3, false, false) => "head_norm_rope_qgk_rows_tq3",
++            (Self::Turbo3, true, false) => "head_norm_rope_qgk_rows_ftq3",
++            (Self::Turbo3, false, true) => "head_norm_rope_qgk_rows_tree_tq3",
++            (Self::Turbo3, true, true) => "head_norm_rope_qgk_rows_tree_ftq3",
++        }
++    }
++
++    const fn decode_kernel(self) -> &'static str {
++        match self {
++            Self::F32 => "attention_heads",
++            Self::Q8 => "attention_heads_q8",
++            Self::Turbo4 => "attention_heads_tq44",
++            Self::Turbo43 => "attention_heads_tq43",
++            Self::Turbo3 => "attention_heads_tq33",
++            Self::Q8Turbo4 => "attention_heads_tq84",
++            Self::Q8Turbo3 => "attention_heads_tq83",
++        }
++    }
++
++    const fn rows_kernel(self) -> &'static str {
++        match self {
++            Self::F32 => "attention_heads_rows",
++            Self::Q8 => "attention_heads_rows_q8",
++            Self::Turbo4 => "attention_heads_rows_tq44",
++            Self::Turbo43 => "attention_heads_rows_tq43",
++            Self::Turbo3 => "attention_heads_rows_tq33",
++            Self::Q8Turbo4 => "attention_heads_rows_tq84",
++            Self::Q8Turbo3 => "attention_heads_rows_tq83",
++        }
++    }
++
++    const fn sel_rows_kernel(self) -> &'static str {
++        match self {
++            Self::F32 => "attention_heads_sel_rows",
++            Self::Q8 => "attention_heads_sel_rows_q8",
++            Self::Turbo4 => "attention_heads_sel_rows_tq44",
++            Self::Turbo43 => "attention_heads_sel_rows_tq43",
++            Self::Turbo3 => "attention_heads_sel_rows_tq33",
++            Self::Q8Turbo4 => "attention_heads_sel_rows_tq84",
++            Self::Q8Turbo3 => "attention_heads_sel_rows_tq83",
++        }
++    }
++
++    const fn group_sel_v3_kernel(self, tc: bool) -> &'static str {
++        match (self, tc) {
++            (Self::Q8, true) => "attention_group_sel_rows_tc_q8",
++            (Self::Q8, false) => "attention_group_sel_rows_v3_q8",
++            (Self::Turbo4, _) => "attention_group_sel_rows_v3_tq44",
++            (Self::Turbo43, _) => "attention_group_sel_rows_v3_tq43",
++            (Self::Turbo3, _) => "attention_group_sel_rows_v3_tq33",
++            (Self::Q8Turbo4, true) => "attention_group_sel_rows_tc_tq84",
++            (Self::Q8Turbo4, false) => "attention_group_sel_rows_v3_tq84",
++            (Self::Q8Turbo3, true) => "attention_group_sel_rows_tc_tq83",
++            (Self::Q8Turbo3, false) => "attention_group_sel_rows_v3_tq83",
++            (Self::F32, true) => "attention_group_sel_rows_tc",
++            (Self::F32, false) => "attention_group_sel_rows_v3",
++        }
++    }
++
++    const fn dense_rows_kernel(self, tcd: bool, tree: bool) -> &'static str {
++        match (self, tcd, tree) {
++            (Self::Q8, true, false) => "attention_group_dense_rows_tc_q8",
++            (Self::Q8, false, false) => "attention_group_dense_rows_f32_q8",
++            (Self::Q8, true, true) => "attention_group_dense_rows_tree_tc_q8",
++            (Self::Q8, false, true) => "attention_group_dense_rows_tree_f32_q8",
++            (Self::Turbo4, _, false) => "attention_group_dense_rows_f32_tq44",
++            (Self::Turbo4, _, true) => "attention_group_dense_rows_tree_f32_tq44",
++            (Self::Turbo43, _, false) => "attention_group_dense_rows_f32_tq43",
++            (Self::Turbo43, _, true) => "attention_group_dense_rows_tree_f32_tq43",
++            (Self::Turbo3, _, false) => "attention_group_dense_rows_f32_tq33",
++            (Self::Turbo3, _, true) => "attention_group_dense_rows_tree_f32_tq33",
++            (Self::Q8Turbo4, true, false) => "attention_group_dense_rows_tc_tq84",
++            (Self::Q8Turbo4, false, false) => "attention_group_dense_rows_f32_tq84",
++            (Self::Q8Turbo4, true, true) => "attention_group_dense_rows_tree_tc_tq84",
++            (Self::Q8Turbo4, false, true) => "attention_group_dense_rows_tree_f32_tq84",
++            (Self::Q8Turbo3, true, false) => "attention_group_dense_rows_tc_tq83",
++            (Self::Q8Turbo3, false, false) => "attention_group_dense_rows_f32_tq83",
++            (Self::Q8Turbo3, true, true) => "attention_group_dense_rows_tree_tc_tq83",
++            (Self::Q8Turbo3, false, true) => "attention_group_dense_rows_tree_f32_tq83",
++            (Self::F32, true, false) => "attention_group_dense_rows_tc",
++            (Self::F32, false, false) => "attention_group_dense_rows_f32",
++            (Self::F32, true, true) => "attention_group_dense_rows_tree_tc",
++            (Self::F32, false, true) => "attention_group_dense_rows_tree_f32",
++        }
++    }
++}
++
+ /// Packed 16-byte-aligned symmetric Q8_KV bytes for one KV head (`hd % 32 == 0`):
+ /// `hd` int8 elements followed by `hd / 32` fp16 scales padded to a 16-byte multiple.
+ /// For `hd = 256`: `256 + 16 = 272` bytes (8 fp16 scales, zero wasted padding).
+-pub fn kv_q8_head_bytes(hd: usize) -> usize {
++pub const fn kv_q8_head_bytes(hd: usize) -> usize {
+     hd + (((hd >> 5) * 2 + 15) & !15)
+ }
+ 
++/// Packed 16-byte-aligned WHT-32 TurboQuant 4-bit bytes for one KV head (`hd % 32 == 0`):
++/// `hd / 2` nibble bytes followed by `hd / 32` fp16 scales (group L2 norm over codebook norm) padded to 16 bytes (`144` B at `hd = 256`).
++pub const fn kv_tq4_head_bytes(hd: usize) -> usize {
++    (hd >> 1) + (((hd >> 5) * 2 + 15) & !15)
++}
++
++/// Packed 16-byte-aligned WHT-32 TurboQuant 3-bit bytes for one KV head (`hd % 32 == 0`):
++/// `hd * 3 / 8` 3-bit packed bytes followed by `hd / 32` fp16 scales padded to 16 bytes (`112` B at `hd = 256`).
++pub const fn kv_tq3_head_bytes(hd: usize) -> usize {
++    ((hd * 3) >> 3) + (((hd >> 5) * 2 + 15) & !15)
++}
++
+ /// Bytes per token position in a Q8_KV K or V buffer (`n_kv_head * kv_q8_head_bytes(hd)`).
+ pub fn kv_q8_row_bytes(nkv: usize, hd: usize) -> usize {
+     nkv * kv_q8_head_bytes(hd)
+ }
+ 
++/// Resolves the effective KV cache format for `head_dim`: `--kv-quant` (`explicit`) > `SHADOWZERO_KV_QUANT` >
++/// `SHADOWZERO_KV_Q8` > `tensor_prompt` (`Q8` when `true`, `F32` when `false`).
++pub fn kv_format_enabled(head_dim: usize, tensor_prompt: bool, explicit: Option<KvFormat>) -> KvFormat {
++    let pick = explicit
++        .or_else(|| std::env::var("SHADOWZERO_KV_QUANT").ok().and_then(|v| KvFormat::parse(&v).ok()))
++        .unwrap_or_else(|| {
++            match std::env::var("SHADOWZERO_KV_Q8").as_deref() {
++                Ok("0") | Ok("off") | Ok("false") => KvFormat::F32,
++                Ok("1") | Ok("on") | Ok("true") => KvFormat::Q8,
++                _ if tensor_prompt => KvFormat::Q8,
++                _ => KvFormat::F32,
++            }
++        });
++    if pick.supports_head_dim(head_dim) {
++        pick
++    } else if KvFormat::Q8.supports_head_dim(head_dim) && pick != KvFormat::F32 {
++        KvFormat::Q8
++    } else {
++        KvFormat::F32
++    }
++}
++
+ /// Whether packed symmetric Q8_KV is enabled: requires `head_dim % 32 == 0`; `SHADOWZERO_KV_Q8` overrides,
+ /// otherwise follows `tensor_prompt` (default ON for `shadowzero serve`, OFF for `--exact`).
+ pub fn kv_q8_enabled(head_dim: usize, tensor_prompt: bool) -> bool {
+-    head_dim > 0
+-        && head_dim % 32 == 0
+-        && match std::env::var("SHADOWZERO_KV_Q8").as_deref() {
+-            Ok("0") | Ok("off") | Ok("false") => false,
+-            Ok("1") | Ok("on") | Ok("true") => true,
+-            _ => tensor_prompt,
+-        }
++    kv_format_enabled(head_dim, tensor_prompt, None) == KvFormat::Q8
+ }
+ 
+ /// Whether per-32 symmetric Q8 hyper-connection weights (`hc8`) are enabled: requires `(hidden * streams) % 32 == 0`
+@@ -1160,6 +1596,24 @@ fn vt_report() {
+     }
+ }
+ 
++/// `SHADOWZERO_HOST_DELAY=<us>` (STATUS 307): spin the host this many microseconds at the end of a verify layer's host work,
++/// once per layer, only where vtime counts it (replay on, a verify pass). If decode slows by the share of the check pass the
++/// injected time is, the host's rebuild is EXPOSED (the GPU sits idle while it runs) and the graph-replay copy-list lead is
++/// worth building; if the loss lands inside the noise, it is hidden behind the GPU's tail and the lead is shelved.
++fn host_delay_us() -> u64 {
++    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *US.get_or_init(|| std::env::var("SHADOWZERO_HOST_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
++}
++
++fn host_spin(vt: &Option<std::time::Instant>) {
++    let us = host_delay_us();
++    if us == 0 || vt.is_none() {
++        return;
++    }
++    let t0 = std::time::Instant::now();
++    while t0.elapsed().as_micros() < us as u128 {}
++}
++
+ /// `SHADOWZERO_SHARED_EARLY=0`: the batched MoE queues the shared expert after it has the router's logits on the host (STATUS 107: by default it is queued behind the logits' copy, before
+ /// the host's wait, so its launches cost nothing and its kernels run while the host routes).
+ fn shared_early() -> bool {
+@@ -1710,8 +2164,8 @@ fn hop_report() {
+ /// What a snapshot's per-position rows (for positions `a..b`) hold, in order: for each attention layer with a KV: K, V, indexer rows (positions `a..b`),
+ /// the pooled blocks that positions `a..b` complete; then the draft layer's K and V.  The lengths follow from the state part and `a`, `b`.
+ struct RowGeom {
+-    /// per attention layer: (K / V bytes a position, indexer bytes a position (= bytes a block), positions a block)
+-    layers: Vec<Option<(usize, usize, usize)>>,
++    /// per attention layer: (K bytes a position, V bytes a position, indexer bytes a position (= bytes a block), positions a block)
++    layers: Vec<Option<(usize, usize, usize, usize)>>,
+     /// the draft layer's K / V bytes a position, when it has a KV
+     mtp: Option<usize>,
+ }
+@@ -1723,9 +2177,9 @@ impl RowGeom {
+     /// The byte lengths of positions `a..b` in each row buffer, in the order of the rows payload.
+     fn lens(&self, a: usize, b: usize) -> Vec<usize> {
+         let mut o = Vec::new();
+-        for (kst, rst, ratio) in self.layers.iter().flatten().copied() {
+-            o.push((b - a) * kst);
++        for (kst, vst, rst, ratio) in self.layers.iter().flatten().copied() {
+             o.push((b - a) * kst);
++            o.push((b - a) * vst);
+             o.push((b - a) * rst);
+             o.push((Self::blocks(ratio, b) - Self::blocks(ratio, a)) * rst);
+         }
+@@ -1795,24 +2249,26 @@ impl<'c> Snapshot<'c> {
+                 Some(k) => {
+                     let (kk, vv, raw, blocks) = (host_slice(&k.k)?, host_slice(&k.v)?, host_slice(&k.raw)?, host_slice(&k.blocks)?);
+                     let kst = per(kk.len(), "K")?;
++                    let vst = per(vv.len(), "V")?;
+                     let rst = per(raw.len(), "indexer")?;
+-                    if vv.len() != kk.len() {
+-                        return Err("disk_parts: K and V differ in size".into());
+-                    }
+                     if rst > 0 && (k.ratio == 0 || blocks.len() != RowGeom::blocks(k.ratio, n) * rst) {
+                         return Err("disk_parts: the pooled blocks are not those of the positions held".into());
+                     }
+                     if rst == 0 && !blocks.is_empty() {
+                         return Err("disk_parts: blocks without an indexer".into());
+                     }
+-                    st.push(1);
++                    // flag 1: V takes the bytes K takes (the layout of every snapshot written before the asymmetric KV formats); flag 2: V's own follows K's
++                    st.push(if vst == kst { 1 } else { 2 });
+                     put_u64(&mut st, kst);
++                    if vst != kst {
++                        put_u64(&mut st, vst);
++                    }
+                     put_u64(&mut st, rst);
+                     put_u64(&mut st, k.ratio);
+                     put_u64(&mut st, k.nblocks);
+                     let ratio = if rst > 0 { k.ratio } else { 0 };
+                     rows.extend_from_slice(&kk[base * kst..n * kst]);
+-                    rows.extend_from_slice(&vv[base * kst..n * kst]);
++                    rows.extend_from_slice(&vv[base * vst..n * vst]);
+                     rows.extend_from_slice(&raw[base * rst..n * rst]);
+                     rows.extend_from_slice(&blocks[RowGeom::blocks(ratio, base) * rst..RowGeom::blocks(ratio, n) * rst]);
+                 }
+@@ -1894,11 +2350,14 @@ impl<'c> Snapshot<'c> {
+         let mut kv = Vec::with_capacity(nk.min(1024));
+         let mut layers = Vec::with_capacity(nk.min(1024));
+         for _ in 0..nk {
+-            if r.u8()? == 1 {
+-                let (kst, rst, ratio, nblocks) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
++            let flag = r.u8()?;
++            if flag == 1 || flag == 2 {
++                let kst = r.u64()?;
++                let vst = if flag == 2 { r.u64()? } else { kst };
++                let (rst, ratio, nblocks) = (r.u64()?, r.u64()?, r.u64()?);
+                 let nb = RowGeom::blocks(if rst > 0 { ratio } else { 0 }, n);
+-                kv.push(Some(SnapKv { k: alloc(n * kst)?, v: alloc(n * kst)?, raw: alloc(n * rst)?, blocks: alloc(nb * rst)?, nblocks, ratio }));
+-                layers.push(Some((kst, rst, if rst > 0 { ratio } else { 0 })));
++                kv.push(Some(SnapKv { k: alloc(n * kst)?, v: alloc(n * vst)?, raw: alloc(n * rst)?, blocks: alloc(nb * rst)?, nblocks, ratio }));
++                layers.push(Some((kst, vst, rst, if rst > 0 { ratio } else { 0 })));
+             } else {
+                 kv.push(None);
+                 layers.push(None);
+@@ -1962,12 +2421,12 @@ impl<'c> SnapBuilder<'c> {
+         let mut j = 0usize;
+         let geom = &self.geom;
+         for (kv, g) in self.snap.kv.iter_mut().zip(&geom.layers) {
+-            let (Some(k), Some((kst, rst, ratio))) = (kv.as_mut(), g) else { continue };
++            let (Some(k), Some((kst, vst, rst, ratio))) = (kv.as_mut(), g) else { continue };
+             let (Saved::Host(kb), Saved::Host(vb), Saved::Host(rb), Saved::Host(bb)) = (&mut k.k, &mut k.v, &mut k.raw, &mut k.blocks) else {
+                 return Err("a builder holds host buffers only".into());
+             };
+             kb[a * kst..b * kst].copy_from_slice(&payload[offs[j] + (a - start) * kst..offs[j] + (b - start) * kst]);
+-            vb[a * kst..b * kst].copy_from_slice(&payload[offs[j + 1] + (a - start) * kst..offs[j + 1] + (b - start) * kst]);
++            vb[a * vst..b * vst].copy_from_slice(&payload[offs[j + 1] + (a - start) * vst..offs[j + 1] + (b - start) * vst]);
+             rb[a * rst..b * rst].copy_from_slice(&payload[offs[j + 2] + (a - start) * rst..offs[j + 2] + (b - start) * rst]);
+             let (b0, b1, bs) = (RowGeom::blocks(*ratio, a), RowGeom::blocks(*ratio, b), RowGeom::blocks(*ratio, start));
+             bb[b0 * rst..b1 * rst].copy_from_slice(&payload[offs[j + 3] + (b0 - bs) * rst..offs[j + 3] + (b1 - bs) * rst]);
+@@ -2320,6 +2779,12 @@ pub struct Tiers {
+     pub accept_budget: f64,
+     /// `--fuse N`: the kernel fusions to use (`SHADOWZERO_FUSE`'s bits; default none: measured 1.1% slower at 7, a tie at 0).
+     pub fuse: Option<u8>,
++    /// Long-EMA or raw routing vector loaded from `--placement` (`SHRC` / `SHRP`), used to seed online EMA adaptation.
++    pub placement_ema: Option<Vec<f32>>,
++    /// Override dual-timescale expert cache adaptation (`Some(true)` from `--expert-adapt`, `Some(false)` from `--no-expert-adapt` / `--exact`, `None` reads `SHADOWZERO_EXPERT_ADAPT=1`).
++    pub adapt_experts: Option<bool>,
++    /// KV cache quantization (`--kv-quant f32|q8|q8-turbo4|q8-turbo3|turbo4|turbo4-3|turbo3`). `None` uses `SHADOWZERO_KV_QUANT` / `tensor_prompt`.
++    pub kv_quant: Option<KvFormat>,
+ }
+ 
+ impl Tiers {
+@@ -2346,14 +2811,26 @@ impl Tiers {
+                           g as f64 / GIB, crate::pinned::RAM_FLOOR as f64 / GIB);
+             }
+         }
+-        let order = match flag("--placement") {
++        let (order, placement_ema) = match flag("--placement") {
+             Some(p) => {
+-                let rc = RoutingCounts::load(std::path::Path::new(p)).map_err(|e| format!("--placement: {e}"))?;
+-                eprintln!("placement: {p}, {} tokens of routing", rc.tokens);
+-                Some(rc.ranked())
++                let loaded = RoutingCounts::load_any_order(std::path::Path::new(p)).map_err(|e| format!("--placement: {e}"))?;
++                eprintln!(
++                    "placement: {p}, {} tokens of routing ({})",
++                    loaded.tokens,
++                    if loaded.is_profile { "SHRP profile" } else { "SHRC" }
++                );
++                (Some(loaded.order), loaded.long_ema)
+             }
+-            None => None,
++            None => (None, None),
+         };
++        let adapt_experts = if args.iter().any(|a| a == "--no-expert-adapt") {
++            Some(false)
++        } else if args.iter().any(|a| a == "--expert-adapt") {
++            Some(true)
++        } else {
++            None
++        };
++        let kv_quant = flag("--kv-quant").map(|v| KvFormat::parse(v)).transpose()?;
+         let ram_auto = flag("--ram-tier-gib").map(String::as_str) == Some("auto");
+         let ram_bytes = if ram_auto { 0 } else { gib("--ram-tier-gib")?.unwrap_or(0) };
+         if (ram_auto || ram_bytes > 0) && order.is_none() {
+@@ -2386,7 +2863,10 @@ impl Tiers {
+                    admit_after: num("--admit-after", 0)?,
+                    slots: num("--slots", 1)?,
+                    pin_margin: flag("--pin-margin").map(|v| v.parse().map_err(|_| format!("--pin-margin: not a number: {v}")))
+-                       .transpose()? })
++                       .transpose()?,
++                   placement_ema,
++                   adapt_experts,
++                   kv_quant })
+     }
+ }
+ 
+@@ -2980,6 +3460,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         if layers.0 >= layers.1 || layers.1 > c.n_layer {
+             return Err(format!("the layer range {}..{} is not inside 0..{}", layers.0, layers.1, c.n_layer));
+         }
++        let (schedule, n_slots, slot_phys) = build_schedule(layers.0, layers.1, c.n_layer);
+         let in_stage = |l: usize| l >= layers.0 && l < layers.1;
+         // the drafter runs on the last stage (it uses the head); a first stage only keeps the taps' features for it (`df_taps`); the MTP head is not split
+         if tiers.layers.is_some() && (tiers.mtp_dir.is_some() || (tiers.dflash_dir.is_some() && layers.1 < c.n_layer)) {
+@@ -3095,7 +3576,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let bb = make_bb(c, MAX_BATCH, &mut |n| a(n), fixed)?;
+         let make_replay = || -> Result<Replay<'c>, String> {
+             Ok(Replay {
+-                qkv: a(c.n_layer * MAX_VERIFY * (2 * kd + vd))?, ba: a(c.n_layer * MAX_VERIFY * 2 * c.ssm_v_heads)?,
++                qkv: a(n_slots * MAX_VERIFY * (2 * kd + vd))?, ba: a(n_slots * MAX_VERIFY * 2 * c.ssm_v_heads)?,
+                 ple: a(MAX_VERIFY * ch)?, pass: None, on: std::cell::Cell::new(false), df_ok: std::cell::Cell::new(false),
+             })
+         };
+@@ -3111,23 +3592,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let kv_ram = kv_ram_for(layers, c.n_layer);
+         // a K/V in RAM is not VRAM to lend: the prompt borrows from the expert cache instead (as with `SHADOWZERO_KV_LEND=0`)
+         let kv_lend = !kv_ram && !std::env::var("SHADOWZERO_KV_LEND").is_ok_and(|v| v == "0");
+-        let kv_q8 = kv_q8_enabled(c.head_dim, tiers.tensor_prompt);
+-        let kv_row_bytes = if kv_q8 { kv_q8_row_bytes(c.n_kv_head, c.head_dim) } else { kvd * 4 };
++        let kv_fmt = kv_format_enabled(c.head_dim, tiers.tensor_prompt, tiers.kv_quant);
++        let (k_row_bytes, v_row_bytes) = kv_fmt.row_bytes(c.n_kv_head, c.head_dim);
+         let kv_extra_reg: Option<crate::kvvmm::VmmRegion<'c>> = None; // made at the first lend, when the slot size is known
+         // one conversation's layers' state; made once, and once more for every further conversation slot
+         let conv_alloc = || -> Result<ConvAlloc<'c>, String> {
+         let mut kv_regions: Vec<crate::kvvmm::VmmRegion<'c>> = Vec::new();
+         let mut kv_host: Vec<crate::driver::PinnedHost> = Vec::new();
+-        let mut delta = Vec::new();
+-        let mut attn = Vec::new();
+-        for l in 0..c.n_layer {
+-            if !in_stage(l) {
+-                delta.push(None);
+-                attn.push(None);
+-                continue;
+-            }
++        let mut delta: Vec<Option<(DeviceBuffer<'c>, DeviceBuffer<'c>)>> = (0..n_slots).map(|_| None).collect();
++        let mut attn: Vec<Option<Attn<'c>>> = (0..n_slots).map(|_| None).collect();
++        for &step in &schedule {
++            let l = step.phys;
++            let slot = step.slot;
+             if c.is_attention(l) {
+-                delta.push(None);
+                 let blocks = if id > 0 { cap / c.compress[l].max(1) + 1 } else { 0 };
+                 let at = if kv_ram {
+                     // pinned and mapped RAM, zeroed on the host; the kernels get its device address
+@@ -3141,7 +3618,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         kv_host.push(h);
+                         Ok(v)
+                     };
+-                    let (k, v, raw) = (mk(cap * kv_row_bytes)?, mk(cap * kv_row_bytes)?, mk(cap * id * 4)?);
++                    let (k, v, raw) = (mk(cap * k_row_bytes)?, mk(cap * v_row_bytes)?, mk(cap * id * 4)?);
+                     Attn { k, v, raw, blocks: a(blocks * id)?, nblocks: 0 }
+                 } else if kv_lend {
+                     let mk = |per_pos: usize, regs: &mut Vec<crate::kvvmm::VmmRegion<'c>>| -> Result<DeviceBuffer<'c>, String> {
+@@ -3151,12 +3628,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         regs.push(r);
+                         Ok(v)
+                     };
+-                    let (k, v, raw) = (mk(kv_row_bytes, &mut kv_regions)?, mk(kv_row_bytes, &mut kv_regions)?, mk(id * 4, &mut kv_regions)?);
++                    let (k, v, raw) = (mk(k_row_bytes, &mut kv_regions)?, mk(v_row_bytes, &mut kv_regions)?, mk(id * 4, &mut kv_regions)?);
+                     Attn { k, v, raw, blocks: a(blocks * id)?, nblocks: 0 }
+                 } else {
+                     let mut at = Attn {
+-                        k: ctx.alloc((cap * kv_row_bytes).max(4)).map_err(e)?,
+-                        v: ctx.alloc((cap * kv_row_bytes).max(4)).map_err(e)?,
++                        k: ctx.alloc((cap * k_row_bytes).max(4)).map_err(e)?,
++                        v: ctx.alloc((cap * v_row_bytes).max(4)).map_err(e)?,
+                         raw: a(cap * id)?,
+                         blocks: a(blocks * id)?,
+                         nblocks: 0,
+@@ -3165,15 +3642,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                     at.v.zero().map_err(e)?;
+                     at
+                 };
+-                attn.push(Some(at));
++                attn[slot] = Some(at);
+             } else {
+                 let mut s = a(c.ssm_v_heads * c.ssm_head_dim * c.ssm_head_dim)?;
+                 let mut conv = a((c.conv_k.max(1) - 1) * (2 * kd + vd))?;
+                 let (sb, cb) = (s.bytes, conv.bytes);
+-                s.zero().map_err(|x| format!("zeroing a DeltaNet state of {sb} bytes at layer {l} on {}: {x}", ctx.name))?;
+-                conv.zero().map_err(|x| format!("zeroing a conv state of {cb} bytes at layer {l} on {}: {x}", ctx.name))?;
+-                delta.push(Some((s, conv)));
+-                attn.push(None);
++                s.zero().map_err(|x| format!("zeroing a DeltaNet state of {sb} bytes at layer {l} (slot {slot}) on {}: {x}", ctx.name))?;
++                conv.zero().map_err(|x| format!("zeroing a conv state of {cb} bytes at layer {l} (slot {slot}) on {}: {x}", ctx.name))?;
++                delta[slot] = Some((s, conv));
+             }
+         }
+         let mut ple_state = a((c.ple_conv_k.max(1) - 1) * c.ple_ngram * ch)?;
+@@ -3501,11 +3977,41 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         vm("before the RAM tier");
+         let ram = RamTier::fill(ctx, m, ram_bytes, if layers == (0, c.n_layer) { tiers.order.clone() } else { Some(order.clone()) }, &vram_pinned, arena_ptr)?;
+         vm("RAM tier filled");
++        let adapt_on = slots > 0
++            && tiers.adapt_experts.unwrap_or_else(|| {
++                std::env::var("SHADOWZERO_EXPERT_ADAPT").is_ok_and(|v| v == "1" || v == "on" || v == "true")
++            });
++        let adapt_every = std::env::var("SHADOWZERO_ADAPT_EVERY")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .unwrap_or(64)
++            .max(1);
++        let adapt_swaps_cap = std::env::var("SHADOWZERO_ADAPT_SWAPS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .unwrap_or(1);
++        let steady = (c.n_expert_used * adapt_every) as f32 / (1.0 - ADAPT_KEEP);
+         let mut cache = ExpertCache {
+             arena, slot_offset, layer_range, evict_range, slot_bytes, arena_bytes, used_bytes, slots, map: HashMap::new(),
+             owner: vec![None; slots], stamp: vec![0; slots], clock: 0, hits: 0, misses: 0,
+             admit_after: tiers.admit_after, seen: HashMap::new(), scratch_reads: 0,
++            adapt_on,
++            n_layer: c.n_layer,
++            n_expert: c.n_expert,
++            short_ema: Vec::new(),
++            long_ema: Vec::new(),
++            prompt_ema: Vec::new(),
++            steady,
++            decode_steps: 0,
++            decode_tokens_total: 0,
++            adapt_every,
++            adapt_swaps_cap,
++            adapt_swaps: 0,
++            hysteresis_skips: 0,
+         };
++        if adapt_on {
++            cache.init_ema(tiers.placement_ema.as_deref());
++        }
+         for (l, ep, s) in vram_pinned_slots {
+             cache.owner[s] = Some((l, ep));
+             cache.map.insert((l, ep), s);
+@@ -3708,7 +4214,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let mut s = GpuSession {
+             ctx, m, mvp, ex3, exl3_rot, head_proxy, fw, w, v, b, bb, replay, dscr, mmq, mmq_y, mmq_y_tag: std::cell::Cell::new((0, 0, 0, 0, 0)), fused,
+             rparts: Vec::new(), bb_sig: 0, logits_last: false, sub_last: true, sub_first: true,
+-            devplan: tiers.tensor_prompt && !std::env::var("SHADOWZERO_PREFILL_DEVPLAN").is_ok_and(|v| v == "0"), dp_tidx, dp_cnt, dp_gstart, dp_copied, dp_copied_dirty: false, dp_eaddr, res_eaddr, dp_lay, kv_regions, kv_host, kv_q8, hc_q8: hc_q8_ok, kv_row_bytes, kv_extra: None, kv_extra_reg, vmm_pool: Vec::new(), prompt_hint: 0, kv_rows: 0, kv_halves: false, router_bias: std::env::var("SHADOWZERO_ROUTER_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), batch_scratch, delta, attn, ple_state, ple_tickets: std::collections::VecDeque::new(), tokens: vec![], layers, layers_in: None, layers_out: None, peer: None, reset_tokens: vec![], pictures: vec![], rope_tab: None, rope_on: false, cap, trace: None, stop_after: None,
++            devplan: tiers.tensor_prompt && !std::env::var("SHADOWZERO_PREFILL_DEVPLAN").is_ok_and(|v| v == "0"), dp_tidx, dp_cnt, dp_gstart, dp_copied, dp_copied_dirty: false, dp_eaddr, res_eaddr, dp_lay, kv_regions, kv_host, kv_fmt, hc_q8: hc_q8_ok, k_row_bytes, v_row_bytes, kv_extra: None, kv_extra_reg, vmm_pool: Vec::new(), prompt_hint: 0, kv_rows: 0, kv_halves: false, router_bias: std::env::var("SHADOWZERO_ROUTER_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), batch_scratch, delta, attn, ple_state, ple_tickets: std::collections::VecDeque::new(), tokens: vec![], layers, layers_in: None, layers_out: None, peer: None, reset_tokens: vec![], pictures: vec![], rope_tab: None, rope_on: false, cap, trace: None, stop_after: None,
+             hook: crate::steer::ResidualHook::from_env(ctx, c.hidden, layers)?,
+             resident_bytes, expert_uploads: 0, cache, ram, copy_stream, copy_stream2, copy_ev2, copy_event, staging,
+             pending: vec![], routing: RoutingCounts::new(c.n_layer, c.n_expert),
+@@ -3828,6 +4334,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             capturing: std::cell::Cell::new(false),
+             verify_tree: None,
+             batch_max: std::env::var("SHADOWZERO_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BATCH).clamp(1, MAX_BATCH),
++            in_prefill: false,
++            adapt_ev: ctx.event().map_err(e)?,
++            schedule,
++            slot_phys,
+         };
+         s.stage_ptr = s.stage.as_mut_slice().as_mut_ptr();
+         if let Ok(path) = std::env::var("SHADOWZERO_EXPERT_MASK") {
+@@ -4129,9 +4639,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 Some(a) => {
+                     let id = if a.raw.bytes > 0 { a.raw.bytes / self.cap } else { 0 };
+                     Some(SnapKv {
+-                        k: copy(&a.k, n * self.kv_row_bytes)?, v: copy(&a.v, n * self.kv_row_bytes)?, raw: copy(&a.raw, n * id)?,
++                        k: copy(&a.k, n * self.k_row_bytes)?, v: copy(&a.v, n * self.v_row_bytes)?, raw: copy(&a.raw, n * id)?,
+                         blocks: copy(&a.blocks, (a.nblocks * id).min(a.blocks.bytes))?, nblocks: a.nblocks,
+-                        ratio: c.compress.get(l).map_or(0, |r| (*r).max(1)),
++                        ratio: self.slot_phys.get(l).and_then(|&p| c.compress.get(p)).map_or(0, |r| (*r).max(1)),
+                     })
+                 }
+                 None => None,
+@@ -4298,10 +4808,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             let Some(a) = a.as_mut() else { continue };
+             match &snap.kv[l] {
+                 Some(k) => {
+-                    let expect_kv = snap.tokens.len() * self.kv_row_bytes;
+-                    if k.k.len() != expect_kv || k.v.len() != expect_kv {
+-                        let got = if snap.tokens.is_empty() { 0 } else { k.k.len() / snap.tokens.len() };
+-                        return Err(format!("restore: snapshot KV format mismatch ({got} vs {} bytes/pos)", self.kv_row_bytes));
++                    let expect_k = snap.tokens.len() * self.k_row_bytes;
++                    let expect_v = snap.tokens.len() * self.v_row_bytes;
++                    if k.k.len() != expect_k || k.v.len() != expect_v {
++                        let got_k = if snap.tokens.is_empty() { 0 } else { k.k.len() / snap.tokens.len() };
++                        let got_v = if snap.tokens.is_empty() { 0 } else { k.v.len() / snap.tokens.len() };
++                        return Err(format!("restore: snapshot KV format mismatch ({got_k}/{got_v} vs {}/{} bytes/pos)", self.k_row_bytes, self.v_row_bytes));
+                     }
+                     for (saved, buf) in [(&k.k, &a.k), (&k.v, &a.v), (&k.raw, &a.raw), (&k.blocks, &a.blocks)] {
+                         if saved.len() > buf.bytes {
+@@ -5236,7 +5748,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+     }
+ 
+     pub fn step_prefill(&mut self, token: u32) {
++        let prev = self.in_prefill;
++        self.in_prefill = true;
+         self.step_opt(token, false);
++        self.in_prefill = prev;
+     }
+ 
+     pub fn step_opt(&mut self, token: u32, with_logits: bool) -> Vec<f32> {
+@@ -5288,7 +5803,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let graphs = self.graphs_on && self.trace.is_none() && self.stop_after.is_none() && self.prof.is_none()
+             && self.hook.is_none() && self.prefetch.is_none() && self.pregate.is_none() && self.cache.slots > 0;
+         let mut rn_ready = false;
+-        for l in lo..hi {
++        let sched_len = self.schedule.len();
++        for idx in 0..sched_len {
++            let step = self.schedule[idx];
++            let (l, slot) = (step.phys, step.slot);
+             if self.stop_after == Some(l) {
+                 self.hc_read("output_hc", false, rn_ready);
+                 self.rec("final_u".into(), self.b.u.ptr, h);
+@@ -5302,9 +5820,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             }
+             if graphs && !c.is_attention(l) && l != c.ple_layer {
+                 // everything up to the router read is the same launches every token: one graph
+-                self.graph_segment((l, rn_ready), |s| {
++                self.graph_segment((slot, rn_ready), |s| {
+                     s.hc_read(&format!("blk.{l}.hc_attn"), true, rn_ready);
+-                    s.delta_net(l);
++                    s.delta_net(l, slot);
+                     s.hc_write_norm(&format!("blk.{l}.hc_ffn_norm.weight"));
+                     s.hc_read(&format!("blk.{l}.hc_ffn"), true, true);
+                     s.moe_router(l);
+@@ -5314,9 +5832,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.hc_read(&format!("blk.{l}.hc_attn"), true, rn_ready);
+                 self.rec(format!("layer{l}.attn_hc_u"), self.b.u.ptr, h);
+                 if c.is_attention(l) {
+-                    self.attention(l);
++                    self.attention(l, slot);
+                 } else {
+-                    self.delta_net(l);
++                    self.delta_net(l, slot);
+                 }
+                 self.rec(format!("layer{l}.mixer"), self.b.y.ptr, h);
+                 self.hc_write_norm(&format!("blk.{l}.hc_ffn_norm.weight"));
+@@ -5325,12 +5843,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.moe(l, false);
+             }
+             self.rec(format!("layer{l}.moe"), self.b.y.ptr, h);
+-            if (l + 1 == c.ple_layer) || (l + 1 == hi && hi < c.n_layer) {
+-                // the PLE layer's input, or the end of this stage: the streams are written as they are, the next layer norms them itself
++            let next_step = self.schedule.get(idx + 1).copied();
++            let stop_next = next_step.is_some_and(|ns| self.stop_after == Some(ns.phys));
++            if next_step.is_some_and(|ns| ns.phys == c.ple_layer) || (next_step.is_none() && hi < c.n_layer) {
++                // the PLE layer's input, or the end of this stage: plain write
+                 self.hc_write();
+                 rn_ready = false;
+-            } else if l + 1 < c.n_layer && self.stop_after != Some(l + 1) {
+-                self.hc_write_norm(&format!("blk.{}.hc_attn_norm.weight", l + 1));
++            } else if let (Some(ns), false) = (next_step, stop_next) {
++                self.hc_write_norm(&format!("blk.{}.hc_attn_norm.weight", ns.phys));
+                 rn_ready = true;
+             } else {
+                 self.hc_write_norm("output_hc_norm.weight");
+@@ -5345,6 +5865,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.df_capture(l, self.b.r.ptr, 1);
+             }
+         }
++        if !self.in_prefill && !self.replay.on.get() {
++            self.maybe_adapt(1);
++        }
+         if hi < c.n_layer {
+             // not the last stage: the streams go to the next one (and the drafter's features of the taps in this stage's layers)
+             if hop_pinned() {
+@@ -5582,24 +6105,24 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             Arg::F32(c.eps)]);
+     }
+ 
+-    fn delta_net(&self, l: usize) {
++    fn delta_net(&self, l: usize, slot: usize) {
+         let b = &self.b;
+         let p = format!("blk.{l}");
+         self.mv_pair(&format!("{p}.attn_qkv.weight"), b.qkv.ptr, &format!("{p}.attn_gate.weight"), b.z.ptr, b.u.ptr);
+         self.mv_pair(&format!("{p}.ssm_beta.weight"), b.beta.ptr, &format!("{p}.ssm_alpha.weight"), b.alpha.ptr, b.u.ptr);
+-        self.delta_mid(l, b.qkv.ptr, b.z.ptr, b.beta.ptr, b.alpha.ptr, b.o.ptr);
++        self.delta_mid(l, slot, b.qkv.ptr, b.z.ptr, b.beta.ptr, b.alpha.ptr, b.o.ptr);
+         self.mv(&format!("{p}.ssm_out.weight"), b.o.ptr, b.y.ptr);
+     }
+ 
+     /// DeltaNet's per-token part, in order: the conv window, the q/k norms, the state update, the gated norm into o.
+-    fn delta_mid(&self, l: usize, qkv: u64, z: u64, beta: u64, alpha: u64, o: u64) {
++    fn delta_mid(&self, l: usize, slot: usize, qkv: u64, z: u64, beta: u64, alpha: u64, o: u64) {
+         let c = &self.m.cfg;
+         let b = &self.b;
+         let p = format!("blk.{l}");
+         let (kh, vh, d) = (c.ssm_k_heads, c.ssm_v_heads, c.ssm_head_dim);
+         let kd = kh * d;
+         let ch = 2 * kd + vh * d;
+-        let (s, conv) = self.delta[l].as_ref().unwrap();
++        let (s, conv) = self.delta[slot].as_ref().unwrap();
+         self.k1("conv_silu_step", ch, &[Arg::Ptr(qkv), Arg::Ptr(conv.ptr), Arg::Ptr(self.sv(&format!("{p}.ssm_conv1d.weight"))),
+                                        Arg::Ptr(b.x.ptr), Arg::U32(ch as u32), Arg::U32(c.conv_k as u32)]);
+         self.k("l2norm_qk_heads", (2 * kh) as u32, 128, &[
+@@ -5613,7 +6136,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                                                        Arg::Ptr(z), Arg::U32(d as u32), Arg::F32(c.eps)]);
+     }
+ 
+-    fn attention(&mut self, l: usize) {
++    fn attention(&mut self, l: usize, slot: usize) {
+         let p = format!("blk.{l}");
+         let c = &self.m.cfg;
+         let (nkv, hd, id) = (c.n_kv_head, c.head_dim, c.idx_dim);
+@@ -5621,28 +6144,28 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let (qg, kk, iq, ao) = (self.b.qg.ptr, self.b.kk.ptr, self.b.iq.ptr, self.b.ao.ptr);
+         {
+             let b = &self.b;
+-            let at = self.attn[l].as_ref().unwrap();
++            let at = self.attn[slot].as_ref().unwrap();
+             let raw_slot = at.raw.ptr + (pos * id * 4) as u64;
+             self.mv(&format!("{p}.attn_q.weight"), b.u.ptr, qg);
+-            if self.kv_q8 {
+-                // ao has qd >= kvd floats and is unused until attention_heads_q8 at the end of attention_mid
++            if let Some(vq) = self.kv_fmt.v_quant_kernel() {
++                // ao has qd >= kvd floats and is unused until attention writes outputs at the end of attention_mid
+                 self.mv_pair(&format!("{p}.attn_k.weight"), kk, &format!("{p}.attn_v.weight"), ao, b.u.ptr);
+-                self.k2("kv_quant_q8_rows", nkv as u32, 1, 128, &[
++                self.k2(vq, nkv as u32, 1, 128, &[
+                     Arg::Ptr(ao), Arg::Ptr(at.v.ptr), Arg::U32(pos as u32), Arg::U32(nkv as u32), Arg::U32(hd as u32), Arg::U32(1)]);
+             } else {
+-                let slot = (pos * nkv * hd * 4) as u64;
+-                self.mv_pair(&format!("{p}.attn_k.weight"), kk, &format!("{p}.attn_v.weight"), at.v.ptr + slot, b.u.ptr);
++                let v_dst = at.v.ptr + (pos * nkv * hd * 4) as u64;
++                self.mv_pair(&format!("{p}.attn_k.weight"), kk, &format!("{p}.attn_v.weight"), v_dst, b.u.ptr);
+             }
+             self.mv_pair(&format!("{p}.indexer.q_proj.weight"), iq, &format!("{p}.indexer.k_proj.weight"), raw_slot, b.u.ptr);
+         }
+-        self.attention_mid(l, pos, qg, kk, iq, ao);
++        self.attention_mid(l, slot, pos, qg, kk, iq, ao);
+         self.mv(&format!("{p}.attn_output.weight"), ao, self.b.y.ptr);
+     }
+ 
+     /// Attention's per-position part, once its projections are in (v and the indexer key already in the caches at
+     /// `pos`): q/k norms and RoPE (k into the cache), the indexer's pooled blocks and selection, attention over the
+     /// positions <= pos into ao.
+-    fn attention_mid(&mut self, l: usize, pos: usize, qg: u64, kk: u64, iq: u64, ao: u64) {
++    fn attention_mid(&mut self, l: usize, slot: usize, pos: usize, qg: u64, kk: u64, iq: u64, ao: u64) {
+         let c = &self.m.cfg;
+         let p = format!("blk.{l}");
+         let (nh, nkv, hd) = (c.n_head, c.n_kv_head, c.head_dim);
+@@ -5650,35 +6173,35 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+         {
+             let b = &self.b;
+-            let at = self.attn[l].as_ref().unwrap();
+-            if self.kv_q8 {
+-                self.k2("head_norm_rope_qgk_rows_q8", (nh + nkv) as u32, 1, 128, &[
++            let at = self.attn[slot].as_ref().unwrap();
++            if self.kv_fmt != KvFormat::F32 {
++                self.k2(self.kv_fmt.qgk_kernel(false, false), (nh + nkv) as u32, 1, 128, &[
+                     Arg::Ptr(qg), Arg::Ptr(b.q.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(self.sv(&format!("{p}.attn_q_norm.weight"))),
+                     Arg::Ptr(kk), Arg::Ptr(at.k.ptr), Arg::Ptr(self.sv(&format!("{p}.attn_k_norm.weight"))),
+                     Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::U32(hd as u32), Arg::F32(eps), Arg::U32(pos as u32), Arg::U32(rd), Arg::F32(th)]);
+             } else {
+-                let slot = (pos * nkv * hd * 4) as u64;
++                let k_off = (pos * nkv * hd * 4) as u64;
+                 self.k("head_norm_rope_qgk", (nh + nkv) as u32, 128, &[
+                     Arg::Ptr(qg), Arg::Ptr(b.q.ptr), Arg::Ptr(b.gate.ptr), Arg::Ptr(self.sv(&format!("{p}.attn_q_norm.weight"))),
+-                    Arg::Ptr(kk), Arg::Ptr(at.k.ptr + slot), Arg::Ptr(self.sv(&format!("{p}.attn_k_norm.weight"))),
++                    Arg::Ptr(kk), Arg::Ptr(at.k.ptr + k_off), Arg::Ptr(self.sv(&format!("{p}.attn_k_norm.weight"))),
+                     Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::F32(eps), Arg::U32(pos as u32), Arg::U32(rd), Arg::F32(th)]);
+             }
+         }
+         // complete blocks get their pooled keys once
+         let n = pos + 1;
+         let nb = n / ratio;
+-        let done = self.attn[l].as_ref().unwrap().nblocks;
++        let done = self.attn[slot].as_ref().unwrap().nblocks;
+         for blk in done..nb {
+-            let at = self.attn[l].as_ref().unwrap();
++            let at = self.attn[slot].as_ref().unwrap();
+             self.k("pool_block", 1, 128, &[
+                 Arg::Ptr(at.raw.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(self.sv(&format!("{p}.indexer.k_norm.weight"))),
+                 Arg::U32(blk as u32), Arg::U32(ratio as u32), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(rd), Arg::F32(th)]);
+         }
+-        self.attn[l].as_mut().unwrap().nblocks = nb;
++        self.attn[slot].as_mut().unwrap().nblocks = nb;
+         let keep = c.idx_budget / ratio;
+         let selected: Option<Vec<u32>> = (nb > keep).then(|| {
+             let b = &self.b;
+-            let at = self.attn[l].as_ref().unwrap();
++            let at = self.attn[slot].as_ref().unwrap();
+             self.k("head_norm_rope", c.idx_heads as u32, 128, &[
+                 Arg::Ptr(iq), Arg::U32(id as u32), Arg::Ptr(b.iqn.ptr), Arg::U32(id as u32),
+                 Arg::Ptr(self.sv(&format!("{p}.indexer.q_norm.weight"))), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(pos as u32),
+@@ -5703,8 +6226,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         };
+         {
+             let b = &self.b;
+-            let at = self.attn[l].as_ref().unwrap();
+-            let ak = if self.kv_q8 { "attention_heads_q8" } else { "attention_heads" };
++            let at = self.attn[slot].as_ref().unwrap();
++            let ak = self.kv_fmt.decode_kernel();
+             self.k(ak, nh as u32, 256, &[
+                 Arg::Ptr(b.q.ptr), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::Ptr(tptr), Arg::U32(ntok as u32),
+                 Arg::Ptr(b.gate.ptr), Arg::Ptr(ao), Arg::Ptr(b.scratch.ptr), Arg::U32(self.cap as u32),
+@@ -6346,17 +6869,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         }
+     }
+ 
+-    /// Starts reading layer `l`'s file-only experts (in neither the VRAM cache nor the RAM tier) on the read pool into the buffer of l's parity.
+-    fn stage_pipe_read(&mut self, l: usize) {
+-        if self.sp.is_none() || l >= self.m.cfg.n_layer {
++    /// Starts reading schedule step `step_idx`'s file-only experts (in neither the VRAM cache nor the RAM tier) on the read pool into buffer `step_idx % 3`.
++    fn stage_pipe_read(&mut self, step_idx: usize) {
++        if self.sp.is_none() || step_idx >= self.schedule.len() {
+             return;
+         }
++        let l = self.schedule[step_idx].phys;
+         self.stage_pipe_wait();
+-        if self.fv_on {
+-            // the file-only experts are copied from file views by `stage_copy`: no read-ahead
++        let rb = step_idx % 3;
++        if self.fv_on || !self.m.cfg.is_moe(l) {
++            // the file-only experts are copied from file views by `stage_copy` (or dense layer): no read-ahead
+             let sp = self.sp.as_mut().unwrap();
+-            sp.layer[l % 3] = l;
+-            sp.at[l % 3].clear();
++            sp.layer[rb] = step_idx;
++            sp.at[rb].clear();
+             return;
+         }
+         let names = ["gate", "up", "down"].map(|p| format!("blk.{l}.ffn_{p}_exps.weight"));
+@@ -6366,23 +6891,22 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let want: Vec<usize> = (0..self.m.cfg.n_expert)
+             .filter(|&e| !self.cache.map.contains_key(&(l, e)) && !self.ram.at.contains_key(&(l, e)) && !avalon_oracle_skips(e, self.m.cfg.n_expert)).collect();
+         let sp = self.sp.as_mut().unwrap();
+-        let p = l % 3;
+         // The buffers were sized for the file-only experts a layer had when the pipeline was set up; the RAM tier changes while a long prompt is read
+         // (promotions, evictions), so a layer can have more now.  This half gets a bigger buffer (it is free: what it held was copied out, `stage_pipe_wait`
+         // above); cutting `want` short would leave experts in neither place and `stage_copy` would panic.
+-        if want.len() * stride > sp.bufs[p].len() {
++        if want.len() * stride > sp.bufs[rb].len() {
+             if let Ok(r) = PinnedRegion::new(self.ctx, want.len() * stride) {
+-                sp.bufs[p] = r;
++                sp.bufs[rb] = r;
+             }
+         }
+-        let want = &want[..want.len().min(sp.bufs[p].len() / stride)];
+-        sp.layer[p] = l;
+-        sp.at[p] = want.iter().enumerate().map(|(s, &e)| (e, s)).collect();
++        let want = &want[..want.len().min(sp.bufs[rb].len() / stride)];
++        sp.layer[rb] = step_idx;
++        sp.at[rb] = want.iter().enumerate().map(|(s, &e)| (e, s)).collect();
+         if want.is_empty() {
+             return;
+         }
+         let mut jobs: Vec<(&str, usize, &mut [u8])> = Vec::with_capacity(3 * want.len());
+-        for (&e, slot) in want.iter().zip(sp.bufs[p].as_mut_slice().chunks_mut(stride)) {
++        for (&e, slot) in want.iter().zip(sp.bufs[rb].as_mut_slice().chunks_mut(stride)) {
+             let (gate, more) = slot[..total].split_at_mut(sizes[0]);
+             let (up, down) = more.split_at_mut(sizes[1]);
+             jobs.push((&names[2], e, down));
+@@ -6408,17 +6932,18 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         }
+     }
+ 
+-    /// Queues the copy of all of layer `l`'s experts that the VRAM cache does not hold into stage half l & 1 (slot = expert number), from the
++    /// Queues the copy of all of schedule step `step_idx`'s experts that the VRAM cache does not hold into stage half `step_idx & 1` (slot = expert number), from the
+     /// RAM tier or the read-ahead buffer (waiting for its reads), and records the half's event.
+-    fn stage_copy(&mut self, l: usize) {
++    fn stage_copy(&mut self, step_idx: usize) {
++        let l = self.schedule[step_idx].phys;
+         let t_sc = std::time::Instant::now();
+         self.stage_pipe_wait();
+         let t_rw = t_sc.elapsed();
+         let names = ["gate", "up", "down"].map(|p| format!("blk.{l}.ffn_{p}_exps.weight"));
+         let total: usize = names.iter().map(|n| self.m.expert_bytes(n)).sum();
+         let stream = self.copy_stream.raw();
+-        let p = l & 1;
+-        let rb = l % 3;
++        let p = step_idx & 1;
++        let rb = step_idx % 3;
+         let half = self.sp.as_ref().unwrap().base + (p * self.m.cfg.n_expert * self.cache.slot_bytes) as u64;
+         let mut n = 0u64;
+         let (mut dsts, mut srcs, mut host_srcs, mut lens): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<usize>) = (vec![], vec![], vec![], vec![]);
+@@ -6481,7 +7006,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             } else {
+                 let sp = self.sp.as_ref().unwrap();
+                 let slot = *sp.at[rb].get(&e).expect("a staged expert in neither the RAM tier nor the read-ahead");
+-                debug_assert_eq!(sp.layer[rb], l);
++                debug_assert_eq!(sp.layer[rb], step_idx);
+                 let at = slot * self.cache.slot_bytes;
+                 srcs.push(sp.bufs[rb].dev_ptr + at as u64);
+                 host_srcs.push(sp.bufs[rb].as_slice()[at..at + total].as_ptr() as u64);
+@@ -6514,7 +7039,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         if avalon_oracle_n() > 0 {
+             use std::sync::atomic::Ordering::Relaxed;
+             AVALON_LAYERS.fetch_add(1, Relaxed);
+-            if l + 1 == self.m.cfg.n_layer {
++            if step_idx + 1 == self.schedule.len() {
+                 eprintln!("AVALON-ORACLE n={}: {:.1} experts a layer left out of the copy (mean over {} layer copies; the others were resident)", avalon_oracle_n(),
+                           AVALON_SKIPPED.load(Relaxed) as f64 / AVALON_LAYERS.load(Relaxed) as f64, AVALON_LAYERS.load(Relaxed));
+             }
+@@ -6523,17 +7048,19 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         sp.events[p].record(Some(&self.copy_stream)).unwrap();
+         sp.buf_done[rb].record(Some(&self.copy_stream)).unwrap();
+         self.copy_stream.flush();
+-        sp.ready[p] = l;
++        sp.ready[p] = step_idx;
+         heap_check("stage_copy");
+     }
+ 
+-    /// Layer `l`'s routed experts for a long prompt's m tokens, all in one group: the resident ones from the cache, the rest from stage
+-    /// half l & 1, which the previous layer's `moe_staged` has been copying in while it ran (the first layer of a pass fills it here);
+-    /// then layer l + 1's copy is queued behind the resident experts' launches and layer l + 2's file reads started.
+-    fn moe_staged(&mut self, l: usize, m: usize, tops: Option<&[Vec<(usize, f64)>]>, infos: &[TensorInfo], sizes: &[usize], _names: &[String; 3]) {
++    /// Schedule step `step_idx`'s routed experts for a long prompt's m tokens, all in one group: the resident ones from the cache, the rest from stage
++    /// half `step_idx & 1`, which the previous step's `moe_staged` has been copying in while it ran (the first step of a pass fills it here);
++    /// then step `step_idx + 1`'s copy is queued behind the resident experts' launches and step `step_idx + 2`'s file reads started.
++    fn moe_staged(&mut self, step_idx: usize, m: usize, tops: Option<&[Vec<(usize, f64)>]>, infos: &[TensorInfo], sizes: &[usize], _names: &[String; 3]) {
+         let c = &self.m.cfg;
+         let (h, k, ne) = (c.hidden, c.n_expert_used, c.n_expert);
+-        let p = l & 1;
++        let l = self.schedule[step_idx].phys;
++        let sched_len = self.schedule.len();
++        let p = step_idx & 1;
+         // oracle cost probe (timing only): a CPU path needs this layer's router tops on the host, so the host would wait for the GPU here, every layer, and could no longer run ahead
+         if avalon_oracle_n() > 0 && std::env::var("SHADOWZERO_AVALON_ORACLE_SYNC").is_ok_and(|v| v == "1") {
+             let ev = self.ctx.event().unwrap();
+@@ -6543,11 +7070,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let stage_time = stage_time_level() == 1;
+         heap_check("moe_staged start");
+         let t_start = std::time::Instant::now();
+-        // the copy of layer l + 1 is queued behind layer l's experts (it overlaps them); `SHADOWZERO_STAGE_LEAD=2`: layer l + 2's is queued there instead and waits
+-        // for layer l's combine, so each copy overlaps a whole layer ahead of its use - a tie at 4,096 rows (docs/STATUS.md 2026-11-04), so opt-in
++        // the copy of step `step_idx + 1` is queued behind step `step_idx`'s experts (it overlaps them); `SHADOWZERO_STAGE_LEAD=2`: step `step_idx + 2`'s is queued there instead and waits
++        // for step `step_idx`'s combine, so each copy overlaps a whole step ahead of its use - a tie at 4,096 rows (docs/STATUS.md 2026-11-04), so opt-in
+         let lead2 = std::env::var("SHADOWZERO_STAGE_LEAD").is_ok_and(|v| v == "2");
+         let sub_fast = !std::env::var("SHADOWZERO_SUBCHUNK_FAST").is_ok_and(|v| v == "0");
+-        let first_of_pass = self.sp.as_ref().unwrap().ready[p] != l;
++        let first_of_pass = self.sp.as_ref().unwrap().ready[p] != step_idx;
+         if first_of_pass {
+             let on = avalon_oracle_n().min(c.n_expert);
+             if on > 0 {
+@@ -6559,45 +7086,45 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                     unsafe { DeviceBuffer::view(self.ctx, at, on * sb) }.zero().unwrap();
+                 }
+             }
+-            // the first layer of a pass: Wait if a prior chunk on the same `StagePipe` still used half `p` or read buffer `l % 3` / `(l + 1) % 3`.
++            // the first step of a pass: Wait if a prior chunk on the same `StagePipe` still used half `p` or read buffer `step_idx % 3` / `(step_idx + 1) % 3`.
+             if self.sp.as_ref().unwrap().ready[p] != usize::MAX {
+                 self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[p]).unwrap();
+-                if !self.sp.as_ref().unwrap().at[l % 3].is_empty() {
+-                    self.sp.as_ref().unwrap().buf_done[l % 3].synchronize().unwrap();
++                if !self.sp.as_ref().unwrap().at[step_idx % 3].is_empty() {
++                    self.sp.as_ref().unwrap().buf_done[step_idx % 3].synchronize().unwrap();
+                 }
+             }
+-            self.stage_pipe_read(l);
+-            self.stage_copy(l);
+-            if l + 1 < c.n_layer {
+-                if self.sp.as_ref().unwrap().ready[(l + 1) & 1] != usize::MAX && !self.sp.as_ref().unwrap().at[(l + 1) % 3].is_empty() {
+-                    self.sp.as_ref().unwrap().buf_done[(l + 1) % 3].synchronize().unwrap();
++            self.stage_pipe_read(step_idx);
++            self.stage_copy(step_idx);
++            if step_idx + 1 < sched_len {
++                if self.sp.as_ref().unwrap().ready[(step_idx + 1) & 1] != usize::MAX && !self.sp.as_ref().unwrap().at[(step_idx + 1) % 3].is_empty() {
++                    self.sp.as_ref().unwrap().buf_done[(step_idx + 1) % 3].synchronize().unwrap();
+                 }
+-                self.stage_pipe_read(l + 1);
++                self.stage_pipe_read(step_idx + 1);
+             }
+-            if lead2 && l + 1 < c.n_layer {
+-                // two layers in flight: layer l + 1's copy too (half (l + 1) & 1 is free at the start of a pass)
+-                if self.sp.as_ref().unwrap().ready[(l + 1) & 1] != usize::MAX {
+-                    self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(l + 1) & 1]).unwrap();
++            if lead2 && step_idx + 1 < sched_len {
++                // two steps in flight: step `step_idx + 1`'s copy too (half `(step_idx + 1) & 1` is free at the start of a pass)
++                if self.sp.as_ref().unwrap().ready[(step_idx + 1) & 1] != usize::MAX {
++                    self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(step_idx + 1) & 1]).unwrap();
+                 }
+-                self.stage_copy(l + 1);
++                self.stage_copy(step_idx + 1);
+             }
+         }
+-        // the next layer's copy and the read-ahead after it are queued at the start of the layer (its first sub-chunk), not behind its last experts: the half the copy fills
+-        // was read by layer l - 1, whose combine the copy stream waits for, so the copy runs behind the whole layer's mixers and experts
+-        // (`SHADOWZERO_STAGE_EARLY=0`: after the layer, as before; on the first layer of a pass with `SHADOWZERO_SUBCHUNK_FAST` on, queued after sub-chunk 0's MoE launches so `stage_pipe_read(l + 1)` overlaps sub-chunk 0's GPU work)
++        // the next step's copy and the read-ahead after it are queued at the start of the step (its first sub-chunk), not behind its last experts: the half the copy fills
++        // was read by step `step_idx - 1`, whose combine the copy stream waits for, so the copy runs behind the whole step's mixers and experts
++        // (`SHADOWZERO_STAGE_EARLY=0`: after the step, as before; on the first step of a pass with `SHADOWZERO_SUBCHUNK_FAST` on, queued after sub-chunk 0's MoE launches so `stage_pipe_read(step_idx + 1)` overlaps sub-chunk 0's GPU work)
+         let early = !lead2 && !std::env::var("SHADOWZERO_STAGE_EARLY").is_ok_and(|v| v == "0");
+-        if early && !(first_of_pass && sub_fast) && self.sub_first && l + 1 < c.n_layer {
++        if early && !(first_of_pass && sub_fast) && self.sub_first && step_idx + 1 < sched_len {
+             let t0 = std::time::Instant::now();
+-            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(l + 1) & 1]).unwrap();
+-            self.stage_copy(l + 1);
++            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(step_idx + 1) & 1]).unwrap();
++            self.stage_copy(step_idx + 1);
+             let t1 = t0.elapsed();
+-            if !self.sp.as_ref().unwrap().at[(l + 2) % 3].is_empty() {
+-                self.sp.as_ref().unwrap().buf_done[(l + 2) % 3].synchronize().unwrap();
++            if !self.sp.as_ref().unwrap().at[(step_idx + 2) % 3].is_empty() {
++                self.sp.as_ref().unwrap().buf_done[(step_idx + 2) % 3].synchronize().unwrap();
+             }
+             let t2 = t0.elapsed();
+-            self.stage_pipe_read(l + 2);
++            self.stage_pipe_read(step_idx + 2);
+             if stage_time_level() == 3 {
+-                eprintln!("HOSTWAIT L{l}: stage_copy({}) incl. read wait {:.1} ms, buf_done wait {:.1} ms, read submit {:.1} ms", l + 1, t1.as_secs_f64() * 1e3,
++                eprintln!("HOSTWAIT L{l}: stage_copy({}) incl. read wait {:.1} ms, buf_done wait {:.1} ms, read submit {:.1} ms", step_idx + 1, t1.as_secs_f64() * 1e3,
+                           (t2 - t1).as_secs_f64() * 1e3, (t0.elapsed() - t2).as_secs_f64() * 1e3);
+             }
+         }
+@@ -6639,13 +7166,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             (plan, set.len())
+         } else if buckets {
+             // routed and planned on the device, in width classes (`plan_fill_w`, skipped when the fused int8 path covers the layer)
+-            let (lay, any_res) = self.dev_plan_buckets(l, m, sizes, infos);
++            let (lay, any_res) = self.dev_plan_buckets(l, p, m, sizes, infos);
+             let plan = GroupedPlan { bytes: vec![], phase: [(0, 0, 0); 2], weights: lay.weights as u64, counts: lay.counts as u64, chunk_n: 32, max_group: 32 };
+             blay = Some((lay, any_res));
+             (plan, 0)
+         } else {
+             // routed and planned on the device: nothing the host decided depends on the tokens' routing
+-            (self.dev_plan(l, m, sizes, if exl3_dp { 64 } else { mma_group() }), 0)
++            (self.dev_plan(l, p, m, sizes, if exl3_dp { 64 } else { mma_group() }), 0)
+         };
+         let t_plan = t_start.elapsed();
+         match &blay {
+@@ -6674,66 +7201,65 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             Arg::Ptr(row(&bb.so, h, 0)), Arg::Ptr(row(&bb.sgl, 1, 0)), Arg::Ptr(bb.gtab.ptr + plan.counts),
+             Arg::U32(h as u32), Arg::U32(k as u32)]);
+         if !self.sub_last {
+-            if early && first_of_pass && sub_fast && self.sub_first && l + 1 < c.n_layer {
+-                self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(l + 1) & 1]).unwrap();
+-                self.stage_copy(l + 1);
+-                if !self.sp.as_ref().unwrap().at[(l + 2) % 3].is_empty() {
+-                    self.sp.as_ref().unwrap().buf_done[(l + 2) % 3].synchronize().unwrap();
++            if early && first_of_pass && sub_fast && self.sub_first && step_idx + 1 < sched_len {
++                self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(step_idx + 1) & 1]).unwrap();
++                self.stage_copy(step_idx + 1);
++                if !self.sp.as_ref().unwrap().at[(step_idx + 2) % 3].is_empty() {
++                    self.sp.as_ref().unwrap().buf_done[(step_idx + 2) % 3].synchronize().unwrap();
+                 }
+-                self.stage_pipe_read(l + 2);
++                self.stage_pipe_read(step_idx + 2);
+             }
+-            // not the layer's last sub-chunk: the copy pipeline moves on once, after the last one
++            // not the step's last sub-chunk: the copy pipeline moves on once, after the last one
+             return;
+         }
+         if !lead2 {
+             self.sp.as_ref().unwrap().done[p].record(None).unwrap();
+         }
+-        if early && first_of_pass && sub_fast && self.sub_first && l + 1 < c.n_layer {
+-            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(l + 1) & 1]).unwrap();
+-            self.stage_copy(l + 1);
+-            if !self.sp.as_ref().unwrap().at[(l + 2) % 3].is_empty() {
+-                self.sp.as_ref().unwrap().buf_done[(l + 2) % 3].synchronize().unwrap();
++        if early && first_of_pass && sub_fast && self.sub_first && step_idx + 1 < sched_len {
++            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(step_idx + 1) & 1]).unwrap();
++            self.stage_copy(step_idx + 1);
++            if !self.sp.as_ref().unwrap().at[(step_idx + 2) % 3].is_empty() {
++                self.sp.as_ref().unwrap().buf_done[(step_idx + 2) % 3].synchronize().unwrap();
+             }
+-            self.stage_pipe_read(l + 2);
++            self.stage_pipe_read(step_idx + 2);
+         }
+         if early {
+             return;
+         }
+-        // now the next layer's copy and the one after's reads, behind this layer's launches: the GPU runs this layer while the host queues them
++        // now the next step's copy and the read-ahead after it, behind this step's launches: the GPU runs this step while the host queues them
+         if lead2 {
+-            let n_layer = self.m.cfg.n_layer;
+             self.sp.as_ref().unwrap().done[p].record(None).unwrap();
+-            if l + 2 < n_layer {
+-                if self.sp.as_ref().unwrap().layer[(l + 2) % 3] != l + 2 {
+-                    // the buffer held layer l - 1's file-only experts: their copy is done before the buffer is read into again
+-                    if !self.sp.as_ref().unwrap().at[(l + 2) % 3].is_empty() {
+-                        self.sp.as_ref().unwrap().buf_done[(l + 2) % 3].synchronize().unwrap();
++            if step_idx + 2 < sched_len {
++                if self.sp.as_ref().unwrap().layer[(step_idx + 2) % 3] != step_idx + 2 {
++                    // the buffer held step `step_idx - 1`'s file-only experts: their copy is done before the buffer is read into again
++                    if !self.sp.as_ref().unwrap().at[(step_idx + 2) % 3].is_empty() {
++                        self.sp.as_ref().unwrap().buf_done[(step_idx + 2) % 3].synchronize().unwrap();
+                     }
+-                    self.stage_pipe_read(l + 2);
++                    self.stage_pipe_read(step_idx + 2);
+                 }
+-                // the half it fills is the one this layer's experts read: wait for their combine
++                // the half it fills is the one this step's experts read: wait for their combine
+                 self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[p]).unwrap();
+-                self.stage_copy(l + 2);
++                self.stage_copy(step_idx + 2);
+             }
+-            if l + 3 < n_layer {
+-                // the buffer layer l + 3 reads into held layer l's file-only experts: their copy has finished
+-                if !self.sp.as_ref().unwrap().at[(l + 3) % 3].is_empty() {
+-                    self.sp.as_ref().unwrap().buf_done[(l + 3) % 3].synchronize().unwrap();
++            if step_idx + 3 < sched_len {
++                // the buffer step `step_idx + 3` reads into held step `step_idx`'s file-only experts: their copy has finished
++                if !self.sp.as_ref().unwrap().at[(step_idx + 3) % 3].is_empty() {
++                    self.sp.as_ref().unwrap().buf_done[(step_idx + 3) % 3].synchronize().unwrap();
+                 }
+-                self.stage_pipe_read(l + 3);
++                self.stage_pipe_read(step_idx + 3);
+             }
+-        } else if l + 1 < self.m.cfg.n_layer {
+-            // layer l + 1's copy fills the half layer l - 1's experts read: with the host running ahead of the GPU (the device planner: no wait for the router's logits) they may
+-            // not be done, so the copy stream waits for the event recorded after layer l - 1's combine
+-            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(l + 1) & 1]).unwrap();
+-            self.stage_copy(l + 1);
++        } else if step_idx + 1 < sched_len {
++            // step `step_idx + 1`'s copy fills the half step `step_idx - 1`'s experts read: with the host running ahead of the GPU (the device planner: no wait for the router's logits) they may
++            // not be done, so the copy stream waits for the event recorded after step `step_idx - 1`'s combine
++            self.ctx.stream_wait_event(Some(&self.copy_stream), &self.sp.as_ref().unwrap().done[(step_idx + 1) & 1]).unwrap();
++            self.stage_copy(step_idx + 1);
+             let t_copyq = t_start.elapsed();
+-            // the buffer layer l + 2 reads into held layer l - 1's file-only experts: their copy was queued two layers ago, and is done (or soon)
+-            if !self.sp.as_ref().unwrap().at[(l + 2) % 3].is_empty() {
+-                self.sp.as_ref().unwrap().buf_done[(l + 2) % 3].synchronize().unwrap();
++            // the buffer step `step_idx + 2` reads into held step `step_idx - 1`'s file-only experts: their copy was queued two steps ago, and is done (or soon)
++            if !self.sp.as_ref().unwrap().at[(step_idx + 2) % 3].is_empty() {
++                self.sp.as_ref().unwrap().buf_done[(step_idx + 2) % 3].synchronize().unwrap();
+             }
+             let t_sync = t_start.elapsed();
+-            self.stage_pipe_read(l + 2);
++            self.stage_pipe_read(step_idx + 2);
+             if stage_time {
+                 eprintln!("STAGE L{l} m={m} experts={} plan {:.1} launch {:.1} copy_queued {:.1} event_sync {:.1} read_started {:.1} ms (file waits so far {:.2} s)",
+                           n_set, t_plan.as_secs_f64() * 1e3, t_launch.as_secs_f64() * 1e3, t_copyq.as_secs_f64() * 1e3, t_sync.as_secs_f64() * 1e3,
+@@ -7111,6 +7637,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         self.mark("router (logits down, top-10)");
+         for &(e, _) in &top {
+             self.routing.add(l, e);
++            if self.in_prefill {
++                self.cache.record_prompt(l, e);
++            } else {
++                self.cache.record_decode(l, e);
++            }
+         }
+         if let Some((_, log)) = self.route_log.as_mut() {
+             log.push(l as u16);
+@@ -7901,7 +8432,6 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             return Ok(false);
+         }
+         let keep = kept_rows.len();
+-        let (lo, hi) = self.layers;
+         let c = &self.m.cfg;
+         let (kd, vh) = (c.ssm_k_heads * c.ssm_head_dim, c.ssm_v_heads);
+         let chd = 2 * kd + vh * c.ssm_head_dim;
+@@ -7910,17 +8440,20 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let needs_compact = kept_rows.iter().enumerate().any(|(i, &r)| i != r);
+         if needs_compact {
+             let src_packed: u32 = kept_rows.iter().enumerate().fold(0u32, |acc, (k, &r)| acc | (((r as u32) & 0xf) << (4 * k)));
+-            let kv_words = self.kv_row_bytes / 4;
+-            for l in lo..hi {
+-                if let Some(at) = self.attn[l].as_ref() {
+-                    let kv_off = (p0 * self.kv_row_bytes) as u64;
++            let k_words = self.k_row_bytes / 4;
++            let v_words = self.v_row_bytes / 4;
++            for &step in &self.schedule {
++                let (l, slot) = (step.phys, step.slot);
++                if let Some(at) = self.attn[slot].as_ref() {
++                    let k_off = (p0 * self.k_row_bytes) as u64;
++                    let v_off = (p0 * self.v_row_bytes) as u64;
+                     let raw_off = (p0 * id * 4) as u64;
+-                    self.k1("compact_rows_u32", kv_words, &[Arg::Ptr(at.k.ptr + kv_off), Arg::U32(kv_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+-                    self.k1("compact_rows_u32", kv_words, &[Arg::Ptr(at.v.ptr + kv_off), Arg::U32(kv_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
++                    self.k1("compact_rows_u32", k_words, &[Arg::Ptr(at.k.ptr + k_off), Arg::U32(k_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
++                    self.k1("compact_rows_u32", v_words, &[Arg::Ptr(at.v.ptr + v_off), Arg::U32(v_words as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                     self.k1("compact_rows_u32", id, &[Arg::Ptr(at.raw.ptr + raw_off), Arg::U32(id as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                 } else {
+-                    let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+-                    let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
++                    let qkv = self.replay.qkv.ptr + (slot * MAX_VERIFY * chd * 4) as u64;
++                    let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
+                     self.k1("compact_rows_u32", chd, &[Arg::Ptr(qkv), Arg::U32(chd as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                     self.k1("compact_rows_u32", vh, &[Arg::Ptr(ba), Arg::U32(vh as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+                     self.k1("compact_rows_u32", vh, &[Arg::Ptr(ba + (MAX_VERIFY * vh * 4) as u64), Arg::U32(vh as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
+@@ -7974,7 +8507,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.emit_fast_replay(keep);
+             }
+         } else {
+-            for l in lo..hi {
++            for &step in &self.schedule {
++                let (l, slot) = (step.phys, step.slot);
+                 if l == c.ple_layer {
+                     let p = format!("blk.{l}");
+                     for j in 0..keep {
+@@ -7988,30 +8522,31 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 if c.is_attention(l) {
+                     continue;
+                 }
+-                let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+-                let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
++                let qkv = self.replay.qkv.ptr + (slot * MAX_VERIFY * chd * 4) as u64;
++                let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
+                 for j in 0..keep {
+-                    self.delta_mid(l, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
++                    self.delta_mid(l, slot, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
+                                    ba + ((MAX_VERIFY + j) * vh * 4) as u64, self.b.o.ptr);
+                 }
+             }
+         }
+         let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+-        for l in lo..hi {
++        for &step in &self.schedule {
++            let (l, slot) = (step.phys, step.slot);
+             if !c.is_attention(l) {
+                 continue;
+             }
+             let ratio = c.compress[l].max(1);
+             let target_nb = (p0 + keep) / ratio;
+-            let done = self.attn[l].as_ref().unwrap().nblocks;
++            let done = self.attn[slot].as_ref().unwrap().nblocks;
+             if target_nb > done {
+                 let p = format!("blk.{l}");
+-                let at = self.attn[l].as_ref().unwrap();
++                let at = self.attn[slot].as_ref().unwrap();
+                 self.k("pool_blocks", (target_nb - done) as u32, 128, &[
+                     Arg::Ptr(at.raw.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(self.sv(&format!("{p}.indexer.k_norm.weight"))),
+                     Arg::U32(done as u32), Arg::U32(ratio as u32), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(rd), Arg::F32(th),
+                 ]);
+-                self.attn[l].as_mut().unwrap().nblocks = target_nb;
++                self.attn[slot].as_mut().unwrap().nblocks = target_nb;
+             }
+         }
+         self.tokens.extend_from_slice(kept_toks);
+@@ -8045,7 +8580,6 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         if !fits {
+             return Ok(false);
+         }
+-        let (lo, hi) = self.layers;
+         let c = &self.m.cfg;
+         let (kd, vh) = (c.ssm_k_heads * c.ssm_head_dim, c.ssm_v_heads);
+         let chd = 2 * kd + vh * c.ssm_head_dim;
+@@ -8079,7 +8613,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.emit_fast_replay(m_keep);
+             }
+         } else {
+-            for l in lo..hi {
++            for &step in &self.schedule {
++                let (l, slot) = (step.phys, step.slot);
+                 if l == c.ple_layer {
+                     let p = format!("blk.{l}");
+                     for j in 0..kept.len() {
+@@ -8091,10 +8626,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 if c.is_attention(l) {
+                     continue;
+                 }
+-                let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+-                let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
++                let qkv = self.replay.qkv.ptr + (slot * MAX_VERIFY * chd * 4) as u64;
++                let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
+                 for j in 0..kept.len() {
+-                    self.delta_mid(l, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
++                    self.delta_mid(l, slot, qkv + (j * chd * 4) as u64, self.b.z.ptr, ba + (j * vh * 4) as u64,
+                                    ba + ((MAX_VERIFY + j) * vh * 4) as u64, self.b.o.ptr);
+                 }
+             }
+@@ -8112,13 +8647,13 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+     /// `ple_state_update` and DeltaNet recurrent/conv states via `conv_silu_steps_kv_f` -> K-only `l2norm_qk_rows_f` ->
+     /// `delta_replay128_kh2` without computing unused `q`, `S·q`, `o`, or gated RMSNorm.
+     fn emit_fast_replay(&self, m_keep: usize) {
+-        let (lo, hi) = self.layers;
+         let c = &self.m.cfg;
+         let (kh, vh, d) = (c.ssm_k_heads, c.ssm_v_heads, c.ssm_head_dim);
+         let kd = kh * d;
+         let chd = 2 * kd + vh * d;
+         let ch = c.hidden * c.streams;
+-        for l in lo..hi {
++        for &step in &self.schedule {
++            let (l, slot) = (step.phys, step.slot);
+             if l == c.ple_layer {
+                 let hist = c.ple_conv_k.saturating_sub(1) * c.ple_ngram;
+                 if hist > 0 {
+@@ -8135,9 +8670,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 continue;
+             }
+             let p = format!("blk.{l}");
+-            let (s, conv) = self.delta[l].as_ref().unwrap();
+-            let qkv = self.replay.qkv.ptr + (l * MAX_VERIFY * chd * 4) as u64;
+-            let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
++            let (s, conv) = self.delta[slot].as_ref().unwrap();
++            let qkv = self.replay.qkv.ptr + (slot * MAX_VERIFY * chd * 4) as u64;
++            let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
+             let beta = ba;
+             let alpha = ba + (MAX_VERIFY * vh * 4) as u64;
+             self.k1("conv_silu_steps_kv_f", chd, &[
+@@ -8268,9 +8803,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                             .collect();
+                         self.ple_tickets.push_back(self.m.ple_prefetch_enqueue(rows));
+                     }
++                }
+                 // when the PLE layer is the peer's, its own `batch` enqueues per its own sub-chunks at the fallback
+                 // (9089-9102): the same split its join pops against, aligned by construction - leave its queue empty for that
+-                }
+                 if use_single_pass {
+                     let pad_a = (p_rows - subs[0].1) % p_rows;
+                     let mut last_feat_ok = false;
+@@ -8729,8 +9264,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         // whether each row's normalized input to the layer is in `rn`; a sub-chunked pass keeps only the residual streams between sub-chunks, so each sub-chunk
+         // normalizes its own at the start (`rmsnorm_groups_rows`, 0.2 ms) and `rn` is the sub-chunk's scratch
+         let mut rn_layer = rn_ready;
+-        let layer_loop = if piped { 0..0 } else { lo..hi };
+-        for l in layer_loop {
++        let sched_len = if piped { 0 } else { self.schedule.len() };
++        for idx in 0..sched_len {
++            let step = self.schedule[idx];
++            let (l, slot) = (step.phys, step.slot);
+             for (si, &(s0, ms)) in subs.iter().enumerate() {
+                 rn_ready = rn_layer && !sub_mode;
+                 if sub_mode {
+@@ -8785,16 +9322,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 {
+                     let on = self.replay.on.get();
+                     if !c.is_attention(l) {
+-                        self.ensure_multi(l, 0, on);
++                        self.ensure_multi(l, slot, 0, on);
+                     }
+-                    self.ensure_multi(l, 1, false);
+-                    self.ensure_multi(l, 2, false);
++                    self.ensure_multi(l, l, 1, false);
++                    self.ensure_multi(l, l, 2, false);
+                 }
+                 heap_check("layer loop top");
+-                let next = if l + 1 == c.ple_layer || (l + 1 == hi && hi < c.n_layer) {
+-                    None // the PLE layer's input, or the end of this stage: the next layer norms the streams itself
+-                } else if l + 1 < c.n_layer {
+-                    Some(format!("blk.{}.hc_attn_norm.weight", l + 1))
++                let next_step = self.schedule.get(idx + 1).copied();
++                let next = if next_step.is_some_and(|ns| ns.phys == c.ple_layer) || (next_step.is_none() && hi < c.n_layer) {
++                    None // the PLE layer's input, or the end of this stage
++                } else if let Some(ns) = next_step {
++                    Some(format!("blk.{}.hc_attn_norm.weight", ns.phys))
+                 } else {
+                     Some("output_hc_norm.weight".to_string())
+                 };
+@@ -8805,9 +9343,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         self.clear_dp_copied_if_dirty();
+                         let next_ref = next.as_deref();
+                         // the key holds where the batch buffers are (the graph's launches carry their addresses): the same row count at another address - a prompt that lent another stretch of the KV window - is another graph
+-                        self.batch_graph_segment((l, rn_ready, m, on, self.rows, self.bb.r.ptr), |s| {
++                        self.batch_graph_segment((slot, rn_ready, m, on, self.rows, self.bb.r.ptr), |s| {
+                             s.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, m);
+-                            s.delta_batch(l, m);
++                            s.delta_batch(l, slot, m);
+                             s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                             s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                             s.moe_router_batch(l, m);
+@@ -8821,30 +9359,30 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                     } else {
+                         // a DeltaNet layer up to its router is the same launches for every batch of m: one graph
+                         // the key holds where the batch buffers are (the graph's launches carry their addresses): the same row count at another address - a prompt that lent another stretch of the KV window - is another graph
+-                        self.batch_graph_segment((l, rn_ready, m, on, self.rows, self.bb.r.ptr), |s| {
++                        self.batch_graph_segment((slot, rn_ready, m, on, self.rows, self.bb.r.ptr), |s| {
+                             s.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, m);
+-                            s.delta_batch(l, m);
++                            s.delta_batch(l, slot, m);
+                             s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                             s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                             s.moe_router_batch(l, m);
+                         });
+                         self.lt_point(if graphs { "delta segment (graph)" } else { "delta segment" });
+                         heap_check("delta segment (graph) queued");
+-                        self.moe_batch(l, m, &mut logs[s0..s0 + m], true, None);
++                        self.moe_batch(idx, l, m, &mut logs[s0..s0 + m], true, None);
+                         heap_check("moe_batch after a graph segment");
+                         self.lt_point("moe (router wait, fetch, experts)");
+                     }
+                 } else if graphs && self.tensor_prompt && c.is_attention(l) && l != c.ple_layer && attn_ffn_graphs_on() {
+                     heap_check("attention start (eager)");
+                     self.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, m);
+-                    self.attention_batch(l, p0, m);
++                    self.attention_batch(l, slot, p0, m);
+                     self.mark("batch: mixers, norms, hc glue");
+                     self.lt_point("attention layer");
+                     heap_check("attention layer queued");
+                     if let Some(infos) = self.res_infos_if_ok(l, m) {
+                         self.clear_dp_copied_if_dirty();
+                         let next_ref = next.as_deref();
+-                        self.batch_graph_segment((l, false, m, false, self.rows, self.bb.r.ptr), |s| {
++                        self.batch_graph_segment((slot, false, m, false, self.rows, self.bb.r.ptr), |s| {
+                             s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                             s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                             s.moe_router_batch(l, m);
+@@ -8856,14 +9394,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         self.lt_point("attn ffn (graph)");
+                         heap_check("attn ffn (graph) queued");
+                     } else {
+-                        self.batch_graph_segment((l, false, m, false, self.rows, self.bb.r.ptr), |s| {
++                        self.batch_graph_segment((slot, false, m, false, self.rows, self.bb.r.ptr), |s| {
+                             s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                             s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                             s.moe_router_batch(l, m);
+                         });
+                         self.lt_point("attn ffn router (graph)");
+                         heap_check("attn ffn router (graph) queued");
+-                        self.moe_batch(l, m, &mut logs[s0..s0 + m], true, None);
++                        self.moe_batch(idx, l, m, &mut logs[s0..s0 + m], true, None);
+                         heap_check("moe_batch after attn ffn graph");
+                         self.lt_point("moe (router wait, fetch, experts)");
+                     }
+@@ -8871,16 +9409,16 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                     heap_check("layer start (eager)");
+                     self.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, m);
+                     if c.is_attention(l) {
+-                        self.attention_batch(l, p0, m);
++                        self.attention_batch(l, slot, p0, m);
+                     } else {
+-                        self.delta_batch(l, m);
++                        self.delta_batch(l, slot, m);
+                     }
+                     self.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), m);
+                     self.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, m);
+                     self.mark("batch: mixers, norms, hc glue");
+                     self.lt_point(if c.is_attention(l) { "attention layer" } else { "delta segment" });
+                     heap_check(if c.is_attention(l) { "attention layer queued" } else { "delta segment queued" });
+-                    self.moe_batch(l, m, &mut logs[s0..s0 + m], false, None);
++                    self.moe_batch(idx, l, m, &mut logs[s0..s0 + m], false, None);
+                     heap_check("moe_batch (eager)");
+                     self.lt_point("moe (router wait, fetch, experts)");
+                 }
+@@ -8915,6 +9453,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         }
+         self.sub_last = true;
+         self.sub_first = true;
++        if m > MAX_VERIFY || self.in_prefill {
++            let mode = std::env::var("SHADOWZERO_PREFILL_PROTECT").unwrap_or_default();
++            self.cache.settle_prefill(&mode);
++        } else if self.verify_tree.is_none() {
++            self.maybe_adapt(m);
++        }
+         if hi < c.n_layer {
+             if hop_pinned() {
+                 self.hop_p2p_ensure();
+@@ -9312,23 +9856,24 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         Some((bytes, first))
+     }
+ 
+-    /// Makes sure the table for (layer, group, rollback) exists (before a graph capture needs it).
+-    fn ensure_multi(&mut self, l: usize, group: u8, on: bool) {
+-        if self.multi.contains_key(&(l, group, on)) || self.fuse & 1 == 0 || !self.fast_order {
++    /// Makes sure the table for (slot/layer, group, rollback) exists (before a graph capture needs it).
++    pub(super) fn ensure_multi(&mut self, l: usize, slot: usize, group: u8, on: bool) {
++        let key_idx = if group == 0 { slot } else { l };
++        if self.multi.contains_key(&(key_idx, group, on)) || self.fuse & 1 == 0 || !self.fast_order {
+             return;
+         }
+-        let jobs = self.multi_group(l, group, on);
++        let jobs = self.multi_group(l, slot, group, on);
+         if let Some((bytes, _)) = self.multi_jobs(&jobs, self.m.cfg.hidden) {
+             let d = self.ctx.alloc(bytes.len()).unwrap();
+             d.upload(&bytes).unwrap();
+-            self.multi.insert((l, group, on), d);
++            self.multi.insert((key_idx, group, on), d);
+         }
+     }
+ 
+     /// Group 0: a DeltaNet layer's qkv, gate, beta, alpha (outputs: the rollback's slots when `on`).  Group 1: the
+     /// router and the shared expert's gate logit (before the host reads the logits).  Group 2: the shared expert's
+     /// gate and up (after the read, while the host routes and the copies run).
+-    fn multi_group(&self, l: usize, group: u8, on: bool) -> Vec<(String, u64, usize)> {
++    fn multi_group(&self, l: usize, slot: usize, group: u8, on: bool) -> Vec<(String, u64, usize)> {
+         let c = &self.m.cfg;
+         let p = format!("blk.{l}");
+         let bb = &self.bb;
+@@ -9337,8 +9882,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             let (kd, vd) = (c.ssm_k_heads * d, vh * d);
+             let ch = 2 * kd + vd;
+             let (qkv_p, beta_p, alpha_p) = if on {
+-                let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+-                (self.replay.qkv.ptr + (l * MAX_VERIFY * ch * 4) as u64, ba, ba + (MAX_VERIFY * vh * 4) as u64)
++                let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
++                (self.replay.qkv.ptr + (slot * MAX_VERIFY * ch * 4) as u64, ba, ba + (MAX_VERIFY * vh * 4) as u64)
+             } else {
+                 (bb.qkv.ptr, bb.beta.ptr, bb.alpha.ptr)
+             };
+@@ -9356,11 +9901,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+     }
+ 
+     /// The group's projections of bb.u for the batch's m tokens: one launch per chunk of 8, or one by one.
+-    fn multi_cols(&self, l: usize, group: u8, on: bool, m: usize) {
++    fn multi_cols(&self, l: usize, slot: usize, group: u8, on: bool, m: usize) {
+         let h = self.m.cfg.hidden;
+         let u = self.bb.u.ptr;
+-        if let Some(tab) = self.multi.get(&(l, group, on)) {
+-            let jobs = self.multi_group(l, group, on);
++        let key_idx = if group == 0 { slot } else { l };
++        if let Some(tab) = self.multi.get(&(key_idx, group, on)) {
++            let jobs = self.multi_group(l, slot, group, on);
+             let (_, blocks) = self.multi_jobs(&jobs, h).unwrap();
+             for j0 in (0..m).step_by(COLS_MAX) {
+                 let n = (m - j0).min(COLS_MAX) as u32;
+@@ -9374,7 +9920,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             }
+             return;
+         }
+-        for (name, y, ys) in self.multi_group(l, group, on) {
++        for (name, y, ys) in self.multi_group(l, slot, group, on) {
+             self.mv_cols(&name, u, h, y, ys, m);
+         }
+     }
+@@ -9517,26 +10063,25 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             Arg::Ptr(bb.r.ptr), Arg::Ptr(bb.g.ptr), Arg::Ptr(bb.y.ptr), Arg::U32(h as u32), Arg::U32(cs as u32)]);
+     }
+ 
+-    fn delta_batch(&self, l: usize, m: usize) {
++    pub(super) fn delta_batch(&self, l: usize, slot: usize, m: usize) {
+         let c = &self.m.cfg;
+         let p = format!("blk.{l}");
+         let (h, vh, d) = (c.hidden, c.ssm_v_heads, c.ssm_head_dim);
+         let (kd, vd) = (c.ssm_k_heads * d, vh * d);
+         let ch = 2 * kd + vd;
+         let bb = &self.bb;
+-        // a verify pass writes the recurrence's inputs straight into the rollback's slots for this layer
++        // a verify pass writes the recurrence's inputs straight into the rollback's slots for this state slot
+         let on = self.replay.on.get();
+         let (qkv_p, beta_p, alpha_p) = if on {
+-            let ba = self.replay.ba.ptr + (l * MAX_VERIFY * 2 * vh * 4) as u64;
+-            (self.replay.qkv.ptr + (l * MAX_VERIFY * ch * 4) as u64, ba, ba + (MAX_VERIFY * vh * 4) as u64)
++            let ba = self.replay.ba.ptr + (slot * MAX_VERIFY * 2 * vh * 4) as u64;
++            (self.replay.qkv.ptr + (slot * MAX_VERIFY * ch * 4) as u64, ba, ba + (MAX_VERIFY * vh * 4) as u64)
+         } else {
+             (bb.qkv.ptr, bb.beta.ptr, bb.alpha.ptr)
+         };
+-        let _ = h;
+-        self.multi_cols(l, 0, on, m);
++        self.multi_cols(l, slot, 0, on, m);
+         if let Some(tree) = self.verify_tree {
+             assert!(d == 128 && vh == 3 * c.ssm_k_heads && vd == vh * d, "tree verify requires DeltaNet d=128 kh*3=vh");
+-            let (s, conv) = self.delta[l].as_ref().unwrap();
++            let (s, conv) = self.delta[slot].as_ref().unwrap();
+             let kh = c.ssm_k_heads;
+             let parents = tree.parents_packed();
+             self.k2("conv_silu_steps_tree_f", (ch as u32).div_ceil(256), m as u32, 256, &[
+@@ -9556,7 +10101,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             self.gated_norm_rows(&format!("{p}.ssm_norm.weight"), d, vh, vd, m);
+         } else if d == 128 {
+             // conv and norms token by token (the conv window moves), then the recurrence for all of them at once
+-            let (s, conv) = self.delta[l].as_ref().unwrap();
++            let (s, conv) = self.delta[slot].as_ref().unwrap();
+             let kh = c.ssm_k_heads;
+             // every (token, channel) its own thread, the same sums in the same order (`SHADOWZERO_CONV_PAR=0`: one thread a channel walking the tokens)
+             if m >= 8 && !std::env::var("SHADOWZERO_CONV_PAR").is_ok_and(|v| v == "0") {
+@@ -9613,7 +10158,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             }
+         } else {
+             for j in 0..m {
+-                self.delta_mid(l, qkv_p + (j * ch * 4) as u64, row(&bb.z, vd, j), beta_p + (j * vh * 4) as u64,
++                self.delta_mid(l, slot, qkv_p + (j * ch * 4) as u64, row(&bb.z, vd, j), beta_p + (j * vh * 4) as u64,
+                                alpha_p + (j * vh * 4) as u64, row(&bb.o, vd, j));
+             }
+         }
+@@ -9622,7 +10167,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+ 
+     /// Attention for the batch's tokens at positions p0..p0 + m: v and the indexer keys go straight into the caches
+     /// (consecutive positions are consecutive rows), then each token attends over the positions up to its own.
+-    fn attention_batch(&mut self, l: usize, p0: usize, m: usize) {
++    pub(super) fn attention_batch(&mut self, l: usize, slot: usize, p0: usize, m: usize) {
+         let c = &self.m.cfg;
+         let p = format!("blk.{l}");
+         let h = c.hidden;
+@@ -9630,17 +10175,18 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let iqd = c.idx_heads * id;
+         {
+             let bb = &self.bb;
+-            let at = self.attn[l].as_ref().unwrap();
++            let at = self.attn[slot].as_ref().unwrap();
+             self.mv_cols(&format!("{p}.attn_q.weight"), bb.u.ptr, h, bb.qg.ptr, 2 * qd, m);
+             self.mv_cols(&format!("{p}.attn_k.weight"), bb.u.ptr, h, bb.kk.ptr, kvd, m);
+-            if self.kv_q8 {
++            if let Some(vq) = self.kv_fmt.v_quant_kernel() {
+                 // bb.ao holds m * qd >= m * kvd floats and is unused until attention writes outputs after V is quantized
+                 self.mv_cols(&format!("{p}.attn_v.weight"), bb.u.ptr, h, bb.ao.ptr, kvd, m);
+-                self.k2("kv_quant_q8_rows", c.n_kv_head as u32, m as u32, 128, &[
++                self.k2(vq, c.n_kv_head as u32, m as u32, 128, &[
+                     Arg::Ptr(bb.ao.ptr), Arg::Ptr(at.v.ptr), Arg::U32(p0 as u32),
+                     Arg::U32(c.n_kv_head as u32), Arg::U32(c.head_dim as u32), Arg::U32(m as u32)]);
+             } else {
+-                self.mv_cols(&format!("{p}.attn_v.weight"), bb.u.ptr, h, at.v.ptr + (p0 * kvd * 4) as u64, kvd, m);
++                let v_dst = at.v.ptr + (p0 * kvd * 4) as u64;
++                self.mv_cols(&format!("{p}.attn_v.weight"), bb.u.ptr, h, v_dst, kvd, m);
+             }
+             self.mv_cols(&format!("{p}.indexer.q_proj.weight"), bb.u.ptr, h, bb.iq.ptr, iqd, m);
+             self.mv_cols(&format!("{p}.indexer.k_proj.weight"), bb.u.ptr, h, at.raw.ptr + (p0 * id * 4) as u64, id, m);
+@@ -9650,20 +10196,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             assert!(self.trace.is_none(), "tree verify cannot run with trace enabled");
+             let (nh, nkv, hd) = (c.n_head, c.n_kv_head, c.head_dim);
+             let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+-            let at = self.attn[l].as_ref().unwrap();
++            let at = self.attn[slot].as_ref().unwrap();
+             let bb = &self.bb;
+-            let qgk = if self.kv_q8 {
+-                if !rope_f32_on() {
+-                    "head_norm_rope_qgk_rows_tree_q8"
+-                } else {
+-                    self.nk("head_norm_rope_qgk_rows_tree_q8", "head_norm_rope_qgk_rows_tree_fq8")
+-                }
+-            } else if !rope_f32_on() {
+-                "head_norm_rope_qgk_rows_tree"
+-            } else {
+-                self.nk("head_norm_rope_qgk_rows_tree", "head_norm_rope_qgk_rows_tree_f")
+-            };
+-            if qgk.ends_with("_f") || qgk.ends_with("_fq8") {
++            let exact_k = self.kv_fmt.qgk_kernel(false, true);
++            let fast_k = self.kv_fmt.qgk_kernel(true, true);
++            let qgk = if !rope_f32_on() { exact_k } else { self.nk(exact_k, fast_k) };
++            if qgk == fast_k {
+                 self.k("rope_pow_table", 1, 128, &[Arg::F32(th), Arg::U32(rd)]);
+             }
+             let depths = tree.depths_packed();
+@@ -9679,14 +10217,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 let dense_f32 = self.tensor_prompt && att_f32_on();
+                 assert!(dense_f32 && m <= 2 * ATT_ROWS, "tree verify dense attention requires tensor_prompt + att_f32_on");
+                 let group = nh / nkv;
+-                let tcd = hd % 16 == 0 && hd <= 256 && att_tcd_on();
++                let tcd = self.kv_fmt.supports_tc_k() && hd % 16 == 0 && hd <= 256 && att_tcd_on();
+                 let hb = if tcd { 8.min(group) } else { att_hb().min(group) };
+-                let dk = match (self.kv_q8, tcd) {
+-                    (true, true) => "attention_group_dense_rows_tree_tc_q8",
+-                    (true, false) => "attention_group_dense_rows_tree_f32_q8",
+-                    (false, true) => "attention_group_dense_rows_tree_tc",
+-                    (false, false) => "attention_group_dense_rows_tree_f32",
+-                };
++                let dk = self.kv_fmt.dense_rows_kernel(tcd, true);
+                 self.k2(dk, (nkv * group.div_ceil(hb)) as u32, m as u32, 256, &[
+                     Arg::Ptr(bb.q.ptr), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::U32((p0 + m) as u32),
+                     Arg::Ptr(bb.gate.ptr), Arg::Ptr(bb.ao.ptr), Arg::Ptr(bb.att.ptr),
+@@ -9741,15 +10274,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         let v2 = f32_on && att_v2_on();
+                         let v3 = v2 && group <= 12 && att_v3_on();
+                         let tc_mode = att_tc_mode();
+-                        let tc = v3 && tc_mode != 0;
+-                        if self.kv_q8 {
++                        let tc = self.kv_fmt.supports_tc_k() && v3 && tc_mode != 0;
++                        if self.kv_fmt != KvFormat::F32 {
+                             if v3 {
+                                 let mut a = args.to_vec();
+                                 a.push(Arg::U32(group as u32));
+-                                let kernel = if tc { "attention_group_sel_rows_tc_q8" } else { "attention_group_sel_rows_v3_q8" };
+-                                self.k2(kernel, nkv as u32, n as u32, 256, &a);
++                                self.k2(self.kv_fmt.group_sel_v3_kernel(tc), nkv as u32, n as u32, 256, &a);
+                             } else {
+-                                self.k2("attention_heads_sel_rows_q8", nh as u32, n as u32, 256, &args);
++                                self.k2(self.kv_fmt.sel_rows_kernel(), nh as u32, n as u32, 256, &args);
+                             }
+                         } else {
+                             let mut a = args.to_vec();
+@@ -9760,8 +10292,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                             self.k2(kernel, (nkv * group.div_ceil(hb)) as u32, n as u32, 256, &a);
+                         }
+                     } else {
+-                        let sk = if self.kv_q8 { "attention_heads_sel_rows_q8" } else { "attention_heads_sel_rows" };
+-                        self.k2(sk, nh as u32, n as u32, 256, &args);
++                        self.k2(self.kv_fmt.sel_rows_kernel(), nh as u32, n as u32, 256, &args);
+                     }
+                 }
+             }
+@@ -9770,38 +10301,30 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             // token order; the rest select their positions sel_rows() at a time (one scores download for each group)
+             let (nh, nkv, hd) = (c.n_head, c.n_kv_head, c.head_dim);
+             let (rd, th, eps) = (c.rope_dims as u32, c.rope_theta as f32, c.eps);
+-            let done = self.attn[l].as_ref().unwrap().nblocks;
++            let done = self.attn[slot].as_ref().unwrap().nblocks;
+             static ONE_LAUNCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let one = *ONE_LAUNCH.get_or_init(|| !std::env::var("SHADOWZERO_POOL_BATCH").is_ok_and(|v| v == "0"));
+             if !one {
+                 for blk in done..(p0 + m) / ratio {
+-                    let at = self.attn[l].as_ref().unwrap();
++                    let at = self.attn[slot].as_ref().unwrap();
+                     self.k("pool_block", 1, 128, &[
+                         Arg::Ptr(at.raw.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(self.sv(&format!("{p}.indexer.k_norm.weight"))),
+                         Arg::U32(blk as u32), Arg::U32(ratio as u32), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(rd), Arg::F32(th)]);
+                 }
+             } else if (p0 + m) / ratio > done {
+                 // one launch for all the blocks this pass completes (it was one each)
+-                let at = self.attn[l].as_ref().unwrap();
++                let at = self.attn[slot].as_ref().unwrap();
+                 self.k("pool_blocks", ((p0 + m) / ratio - done) as u32, 128, &[
+                     Arg::Ptr(at.raw.ptr), Arg::Ptr(at.blocks.ptr), Arg::Ptr(self.sv(&format!("{p}.indexer.k_norm.weight"))),
+                     Arg::U32(done as u32), Arg::U32(ratio as u32), Arg::U32(id as u32), Arg::F32(eps), Arg::U32(rd), Arg::F32(th)]);
+             }
+-            self.attn[l].as_mut().unwrap().nblocks = (p0 + m) / ratio;
++            self.attn[slot].as_mut().unwrap().nblocks = (p0 + m) / ratio;
+             let bb = &self.bb;
+-            let at = self.attn[l].as_ref().unwrap();
+-            let qgk = if self.kv_q8 {
+-                if !rope_f32_on() {
+-                    "head_norm_rope_qgk_rows_q8"
+-                } else {
+-                    self.nk("head_norm_rope_qgk_rows_q8", "head_norm_rope_qgk_rows_fq8")
+-                }
+-            } else if !rope_f32_on() {
+-                "head_norm_rope_qgk_rows"
+-            } else {
+-                self.nk("head_norm_rope_qgk_rows", "head_norm_rope_qgk_rows_f")
+-            };
+-            if qgk.ends_with("_f") || qgk.ends_with("_fq8") {
++            let at = self.attn[slot].as_ref().unwrap();
++            let exact_k = self.kv_fmt.qgk_kernel(false, false);
++            let fast_k = self.kv_fmt.qgk_kernel(true, false);
++            let qgk = if !rope_f32_on() { exact_k } else { self.nk(exact_k, fast_k) };
++            if qgk == fast_k {
+                 // the float kernel reads base^(2i / dims) from a table made here (a one-block launch)
+                 self.k("rope_pow_table", 1, 128, &[Arg::F32(th), Arg::U32(rd)]);
+             }
+@@ -9822,14 +10345,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 if dense_f32 {
+                     let group = nh / nkv;
+                     // the scores on the tensor cores (`SHADOWZERO_ATT_TCD=1`, fp16 inputs; the block's heads are the product's 8 columns): docs/STATUS.md 2026-11-06 (52)
+-                    let tcd = hd % 16 == 0 && hd <= 256 && att_tcd_on();
++                    let tcd = self.kv_fmt.supports_tc_k() && hd % 16 == 0 && hd <= 256 && att_tcd_on();
+                     let hb = if tcd { 8.min(group) } else { att_hb().min(group) };
+-                    let dk = match (self.kv_q8, tcd) {
+-                        (true, true) => "attention_group_dense_rows_tc_q8",
+-                        (true, false) => "attention_group_dense_rows_f32_q8",
+-                        (false, true) => "attention_group_dense_rows_tc",
+-                        (false, false) => "attention_group_dense_rows_f32",
+-                    };
++                    let dk = self.kv_fmt.dense_rows_kernel(tcd, false);
+                     self.k2(dk, (nkv * group.div_ceil(hb)) as u32, n as u32, 256, &[
+                         Arg::Ptr(row(&bb.q, qd, j0)), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::U32((p0 + j0 + 1) as u32),
+                         Arg::Ptr(row(&bb.gate, qd, j0)), Arg::Ptr(row(&bb.ao, qd, j0)), Arg::Ptr(bb.att.ptr),
+@@ -9837,8 +10355,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         Arg::U32(nh as u32), Arg::U32(hb as u32)]);
+                     continue;
+                 }
+-                let rk = if self.kv_q8 { "attention_heads_rows_q8" } else { "attention_heads_rows" };
+-                self.k2(rk, nh as u32, n as u32, 256, &[
++                self.k2(self.kv_fmt.rows_kernel(), nh as u32, n as u32, 256, &[
+                     Arg::Ptr(row(&bb.q, qd, j0)), Arg::Ptr(at.k.ptr), Arg::Ptr(at.v.ptr), Arg::U32((p0 + j0 + 1) as u32),
+                     Arg::Ptr(row(&bb.gate, qd, j0)), Arg::Ptr(row(&bb.ao, qd, j0)), Arg::Ptr(bb.att.ptr),
+                     Arg::U32(self.cap as u32), Arg::U32(nkv as u32), Arg::U32(hd as u32), Arg::U32((nh / nkv) as u32),
+@@ -9942,15 +10459,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                         let v3 = v2 && group <= 12 && att_v3_on();
+                         // the scores on the tensor cores (fp16 inputs, fp32 sums; `SHADOWZERO_ATT_TC=0` keeps the fp32 FMA scores): docs/STATUS.md 2026-11-06 (50)
+                         let tc_mode = att_tc_mode();
+-                        let tc = v3 && tc_mode != 0;
+-                        if self.kv_q8 {
++                        let tc = self.kv_fmt.supports_tc_k() && v3 && tc_mode != 0;
++                        if self.kv_fmt != KvFormat::F32 {
+                             if v3 {
+                                 let mut a = args.to_vec();
+                                 a.push(Arg::U32(group as u32));
+-                                let kernel = if tc { "attention_group_sel_rows_tc_q8" } else { "attention_group_sel_rows_v3_q8" };
+-                                self.k2(kernel, nkv as u32, n as u32, 256, &a);
++                                self.k2(self.kv_fmt.group_sel_v3_kernel(tc), nkv as u32, n as u32, 256, &a);
+                             } else {
+-                                self.k2("attention_heads_sel_rows_q8", nh as u32, n as u32, 256, &args);
++                                self.k2(self.kv_fmt.sel_rows_kernel(), nh as u32, n as u32, 256, &args);
+                             }
+                         } else {
+                             let mut a = args.to_vec();
+@@ -9962,8 +10478,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                             self.k2(kernel, (nkv * group.div_ceil(hb)) as u32, n as u32, 256, &a);
+                         }
+                     } else {
+-                        let sk = if self.kv_q8 { "attention_heads_sel_rows_q8" } else { "attention_heads_sel_rows" };
+-                        self.k2(sk, nh as u32, n as u32, 256, &args);
++                        self.k2(self.kv_fmt.sel_rows_kernel(), nh as u32, n as u32, 256, &args);
+                     }
+                 }
+                 j = e;
+@@ -9976,7 +10491,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             for j in 0..m {
+                 let bb = &self.bb;
+                 let (qg, kk, iq, ao) = (row(&bb.qg, 2 * qd, j), row(&bb.kk, kvd, j), row(&bb.iq, iqd, j), row(&bb.ao, qd, j));
+-                self.attention_mid(l, p0 + j, qg, kk, iq, ao);
++                self.attention_mid(l, slot, p0 + j, qg, kk, iq, ao);
+             }
+         }
+         self.mv_cols(&format!("{p}.attn_output.weight"), self.bb.ao.ptr, qd, self.bb.y.ptr, h, m);
+@@ -9989,7 +10504,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+     /// The router (and the shared expert's gate logit) for the batch's m tokens.
+     fn moe_router_batch(&self, l: usize, m: usize) {
+         // the router and the shared expert's gate logit: one launch
+-        self.multi_cols(l, 1, false, m);
++        self.multi_cols(l, l, 1, false, m);
+     }
+ 
+     /// Whether this pass's MoE is routed and planned on the device (`SHADOWZERO_PREFILL_DEVPLAN=1`): a long prompt's staged pass, plain routing, the tensor-core expert kernels.
+@@ -10026,7 +10541,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+ 
+     /// Routes (`route_topk_rows`) and plans (`plan_scan`, `plan_fill`) layer l's m tokens on the device, into `bb.gtab` in the layout `routed_grouped` reads, with room
+     /// for the most groups a phase can have; the host sends only the per-expert tables (where each expert is, and whether it is resident), which do not depend on the routing.
+-    fn dev_plan(&mut self, l: usize, m: usize, sizes: &[usize], chunk_n: usize) -> GroupedPlan {
++    fn dev_plan(&mut self, l: usize, half_idx: usize, m: usize, sizes: &[usize], chunk_n: usize) -> GroupedPlan {
+         let c = &self.m.cfg;
+         let (k, ne) = (c.n_expert_used, c.n_expert);
+         let g = ne + (m * k).div_ceil(chunk_n);
+@@ -10036,7 +10551,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let w = r1 + 3 * g * rec;
+         let counts = w + m * k * 4;
+         assert!(counts + m * 4 <= self.bb.gtab.bytes, "device plan: {} bytes of tables", counts + m * 4);
+-        let p = l & 1;
++        let p = half_idx & 1;
+         let arena = self.cache.arena.as_ref().unwrap().ptr;
+         let half = self.sp.as_ref().unwrap().base + (p * ne * self.cache.slot_bytes) as u64;
+         let part = [0u64, sizes[0] as u64, (sizes[0] + sizes[1]) as u64];
+@@ -10136,7 +10651,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+ 
+     /// The width-class planner's `dev_plan`: routes layer l's m tokens (`route_topk_rows`) and plans them (`plan_scan_w`, `plan_fill_w`) on the device into `bb.gtab` as `bucket_layout` says;
+     /// the second value is whether any of the layer's experts is resident in the VRAM cache (else phase 0 is empty and is not launched).
+-    fn dev_plan_buckets(&mut self, l: usize, m: usize, sizes: &[usize], infos: &[TensorInfo]) -> (BucketLayout, bool) {
++    fn dev_plan_buckets(&mut self, l: usize, half_idx: usize, m: usize, sizes: &[usize], infos: &[TensorInfo]) -> (BucketLayout, bool) {
+         let c = &self.m.cfg;
+         let (k, ne) = (c.n_expert_used, c.n_expert);
+         let lay = bucket_layout(m, k, ne);
+@@ -10148,7 +10663,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             // sub-chunk 0 already uploaded `dp_eaddr` for layer l and waited on `sp.events[p]`, so all 512 experts of layer l are in VRAM at `dp_eaddr`
+             false
+         } else {
+-            let p = l & 1;
++            let p = half_idx & 1;
+             let arena = self.cache.arena.as_ref().unwrap().ptr;
+             let half = self.sp.as_ref().unwrap().base + (p * ne * self.cache.slot_bytes) as u64;
+             let part = [0u64, sizes[0] as u64, (sizes[0] + sizes[1]) as u64];
+@@ -10311,7 +10826,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         let c = &self.m.cfg;
+         let (h, sff) = (c.hidden, c.shared_ff);
+         let bb = &self.bb;
+-        self.multi_cols(l, 2, false, m);
++        self.multi_cols(l, l, 2, false, m);
+         self.k1("swiglu", m * sff, &[Arg::Ptr(bb.sg.ptr), Arg::Ptr(bb.su.ptr), Arg::Ptr(bb.sa.ptr), Arg::U32((m * sff) as u32)]);
+         self.mv_cols(&format!("blk.{l}.ffn_down_shexp.weight"), bb.sa.ptr, sff, bb.so.ptr, h, m);
+     }
+@@ -10418,7 +10933,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         GroupedPlan { bytes: vec![], phase: [(g, a0 as u64, r0 as u64), (0, 0, 0)], weights: w as u64, counts: counts as u64, chunk_n, max_group: m.min(chunk_n) }
+     }
+ 
+-    fn moe_batch(&mut self, l: usize, m: usize, logs: &mut [Vec<u16>], router_done: bool, ticket: Option<usize>) {
++    fn moe_batch(&mut self, step_idx: usize, l: usize, m: usize, logs: &mut [Vec<u16>], router_done: bool, ticket: Option<usize>) {
+         let meta = self.moe_meta[l].clone();
+         let (h, sff, k, ne) = {
+             let c = &self.m.cfg;
+@@ -10465,13 +10980,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             if self.dev_plan_ok(m, infos) {
+                 {
+                     // the shared expert
+-                    let bb = &self.bb;
+-                    self.multi_cols(l, 2, false, m);
+-                    self.k1("swiglu", m * sff, &[Arg::Ptr(bb.sg.ptr), Arg::Ptr(bb.su.ptr), Arg::Ptr(bb.sa.ptr), Arg::U32((m * sff) as u32)]);
+-                    self.mv_cols(&format!("{p}.ffn_down_shexp.weight"), bb.sa.ptr, sff, bb.so.ptr, h, m);
++                    self.shared_expert_batch(l, m);
+                 }
+-                self.moe_staged(l, m, None, infos, sizes, names);
+-                let _ = (logs, ticket, k, ne);
++                self.moe_staged(step_idx, m, None, infos, sizes, names);
++                let _ = (logs, ticket, k, ne, sff);
+                 return;
+             }
+         }
+@@ -10584,9 +11096,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 self.accept_route(l, &logits, &mut tops);
+             }
+         }
++        let is_prefill = m > MAX_VERIFY || self.in_prefill;
+         for (j, top) in tops.iter().enumerate() {
+             for &(e, _) in top {
+                 self.routing.add(l, e);
++                if is_prefill {
++                    self.cache.record_prompt(l, e);
++                } else {
++                    self.cache.record_decode(l, e);
++                }
+             }
+             if self.route_log.is_some() {
+                 logs[j].push(l as u16);
+@@ -10746,7 +11264,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+         }
+         if self.sp.is_some() && m > MAX_VERIFY && !cpu_pending && (infos[0].ty.exl3().is_none() || exl3_groups_on()) {
+             let t_pre = t_woke.elapsed();
+-            self.moe_staged(l, m, Some(&tops), infos, sizes, names);
++            self.moe_staged(step_idx, m, Some(&tops), infos, sizes, names);
+             if m >= 2048 && stage_time_level() == 1 {
+                 eprintln!("HOST L{l} m={m}: after the logits arrived: conversion {:.1} ms, route+bookkeeping+plan prep {:.1} ms, moe_staged {:.1} ms (GPU has only the shared expert meanwhile)",
+                           t_routed0.as_secs_f64() * 1e3, (t_pre - t_routed0).as_secs_f64() * 1e3, (t_woke.elapsed() - t_pre).as_secs_f64() * 1e3);
+@@ -10856,6 +11374,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             // the group's misses get their slots (cache victims, else scratch) first
+             copying.clear();
+             extra.clear();
++            let mut rem_misses = set.iter().filter(|&&e| !self.cache.map.contains_key(&(l, e))).count();
+             for &e in &set {
+                 if self.cache.map.contains_key(&(l, e)) {
+                     self.cache.hits += 1;
+@@ -10865,6 +11384,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                     continue;
+                 }
+                 self.cache.misses += 1;
++                rem_misses -= 1;
+                 let times = if self.cache.admit_after > 0 {
+                     let n = self.cache.seen.entry((l, e)).or_insert(0);
+                     *n += 1;
+@@ -10876,12 +11396,20 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+                 if cold {
+                     self.cache.scratch_reads += 1;
+                 }
+-                let base = if !cold && self.cache.has_victim(l) {
+-                    let s = self.cache.victim(l);
+-                    self.cache.owner[s] = Some((l, e));
+-                    self.cache.map.insert((l, e), s);
+-                    self.cache.stamp[s] = self.cache.clock;
+-                    arena + self.cache.slot_offset[s]
++                let scratch_left = scratch.1.saturating_sub(extra.len());
++                let free_slots = self.cache.free_evictable_count(l);
++                let allow_scratch = scratch_left > 0 && rem_misses <= free_slots + (scratch_left - 1);
++                let base = if !cold {
++                    if let Some(s) = self.cache.victim_for(l, e, allow_scratch) {
++                        self.cache.owner[s] = Some((l, e));
++                        self.cache.map.insert((l, e), s);
++                        self.cache.stamp[s] = self.cache.clock;
++                        arena + self.cache.slot_offset[s]
++                    } else {
++                        let b = scratch.0 + (extra.len() * self.cache.slot_bytes) as u64;
++                        extra.push((e, b));
++                        b
++                    }
+                 } else {
+                     let b = scratch.0 + (extra.len() * self.cache.slot_bytes) as u64;
+                     extra.push((e, b));
+@@ -10981,10 +11509,11 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+             start = end;
+             vt_lap(&mut vt, 10);
+             if vt.is_some() && start == m {
++                host_spin(&vt);
+                 VT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 vt_report();
+             }
+-        }
++            }
+         self.vpf_finish(l);
+         if pf_l {
+             // this layer's copies are queued: layer l+1's likeliest misses go out behind them, while this layer's copied experts and the next layer's mixer run
+@@ -11427,6 +11956,99 @@ impl<'c, 'm> GpuSession<'c, 'm> {
+ }
+ 
+ impl GpuSession<'_, '_> {
++    /// Decays short/long EMAs every `adapt_every` decode tokens and proactively swaps cold evictable
++    /// VRAM slots with hotter RAM-tier experts (`short_ema >= 1.5 * cold + 2.0`) on `copy_stream`.
++    fn maybe_adapt(&mut self, decode_tokens: usize) {
++        if !self.cache.adapt_on || self.cache.slots == 0 {
++            return;
++        }
++        self.cache.decode_tokens_total += decode_tokens as u64;
++        self.cache.decode_steps += decode_tokens;
++        if self.cache.decode_steps < self.cache.adapt_every {
++            return;
++        }
++        self.cache.decode_steps = 0;
++        self.cache.decay_tick();
++        if self.lent.is_some() || self.pipe_active || self.ram.region.is_none() || self.cache.adapt_swaps_cap == 0 {
++            return;
++        }
++        let swaps = self.cache.plan_adapt_swaps(
++            self.layers.0..self.layers.1,
++            |l, e| self.ram.at.contains_key(&(l, e)),
++            self.cache.adapt_swaps_cap,
++        );
++        if swaps.is_empty() {
++            return;
++        }
++        self.ctx.bind().unwrap();
++        self.adapt_ev.record(None).unwrap();
++        self.ctx.stream_wait_event(Some(&self.copy_stream), &self.adapt_ev).unwrap();
++        let arena = self.cache.arena.as_ref().unwrap().ptr;
++        let region = self.ram.region.as_ref().unwrap();
++        let stream = self.copy_stream.raw();
++        let mut dsts = Vec::with_capacity(swaps.len());
++        let mut srcs = Vec::with_capacity(swaps.len());
++        let mut host_srcs = Vec::with_capacity(swaps.len());
++        let mut lens = Vec::with_capacity(swaps.len());
++        let mut actual = 0u64;
++        for (l, e, s) in swaps {
++            let Some(&off) = self.ram.at.get(&(l, e)) else { continue };
++            let total = self.moe_meta[l].as_ref().map_or_else(
++                || ["gate", "up", "down"].iter().map(|p| self.m.expert_bytes(&format!("blk.{l}.ffn_{p}_exps.weight"))).sum(),
++                |mt| mt.sizes.iter().sum(),
++            );
++            if let Some(&r) = self.ram.ring_by_off.get(&off) {
++                self.ram.ring_ref[r] = true;
++            }
++            if let Some(old) = self.cache.owner[s].take() {
++                self.cache.map.remove(&old);
++            }
++            self.cache.owner[s] = Some((l, e));
++            self.cache.map.insert((l, e), s);
++            self.cache.stamp[s] = self.cache.clock;
++            let src = region.slice(off, total);
++            dsts.push(arena + self.cache.slot_offset[s]);
++            srcs.push(region.dev_addr(off));
++            host_srcs.push(src.as_ptr() as u64);
++            lens.push(total);
++            actual += 1;
++        }
++        if !dsts.is_empty() {
++            self.upload_batch(&mut dsts, &mut srcs, &host_srcs, &mut lens, stream);
++            self.copy_event.record(Some(&self.copy_stream)).unwrap();
++            self.copy_stream.flush();
++            self.ctx.stream_wait_event(None, &self.copy_event).unwrap();
++            self.ram.served += actual;
++            self.expert_uploads += 3 * actual as usize;
++            self.cache.adapt_swaps += actual;
++        }
++    }
++
++    /// Total decode tokens observed by adaptive EMA tracking across this session (and peer if paired).
++    pub fn decode_tokens_total(&self) -> u64 {
++        self.cache.decode_tokens_total.max(self.peer.as_deref().map_or(0, |p| p.decode_tokens_total()))
++    }
++
++    /// Exports the dual-timescale `long_ema` profile across this session and any attached peer stage.
++    pub fn export_profile(&self) -> RoutingProfile {
++        let (nl, ne) = (self.m.cfg.n_layer, self.m.cfg.n_expert);
++        let mut out = RoutingProfile::new(nl, ne);
++        if self.cache.long_ema.len() == nl * ne {
++            let local = RoutingProfile {
++                n_layer: nl,
++                n_expert: ne,
++                decode_tokens: self.cache.decode_tokens_total,
++                long_ema: self.cache.long_ema.clone(),
++            };
++            let _ = out.merge_layers(&local, self.layers.0..self.layers.1);
++        }
++        if let Some(p) = self.peer.as_deref() {
++            let pr = p.export_profile();
++            let _ = out.merge_layers(&pr, p.layers.0..p.layers.1);
++        }
++        out
++    }
++
+     /// Combines routing counts across this session and any peer GPU stages without double-counting `tokens`.
+     pub fn routing_merged(&self) -> RoutingCounts {
+         let mut out = self.routing.clone();
+@@ -11483,6 +12105,17 @@ impl Stepper for GpuSession<'_, '_> {
+         Some(&self.routing)
+     }
+     fn report(&self) -> String {
++        GpuSession::report(self)
++    }
++}
++
++impl<'m, 'c> GpuSession<'m, 'c> {
++    /// Active KV cache quantization format for this session.
++    pub fn kv_format(&self) -> KvFormat {
++        self.kv_fmt
++    }
++
++    pub fn report(&self) -> String {
+         let (slots, bytes, hits, misses) = self.cache_stats();
+         let (ram_exp, ram_bytes, ram_serv, file_serv) = self.ram_tier_stats();
+         let arena_bytes = self.cache.arena_bytes + self.peer.as_ref().map_or(0, |p| p.cache.arena_bytes);
+@@ -11499,11 +12132,18 @@ impl Stepper for GpuSession<'_, '_> {
+         let pdl_on = self.ctx.cc.0 >= 9 && crate::driver::pdl_enabled() && self.ctx.api.cuLaunchKernelEx.is_some();
+         format!("expert cache: {slots} slots x {avg_mib:.2} MiB = {arena_gib:.2} GiB; {hits} hits, {misses} misses ({:.1}% hits); {} slice uploads; kv: {}, hc: {}, head: {}, pdl: {}",
+                 100.0 * hits as f64 / (hits + misses).max(1) as f64, self.expert_uploads + self.peer.as_ref().map_or(0, |p| p.expert_uploads),
+-                if self.kv_q8 { "q8" } else { "f32" },
++                self.kv_fmt.name(),
+                 if self.hc_q8 { "q8" } else { "bf16" },
+                 head_kind,
+                 if pdl_on { "on" } else { "off" })
+             + &(if std::env::var("SHADOWZERO_VRAM_MAP").is_ok() { format!("; vram free now {} MiB", self.mem_info().0 >> 20) } else { String::new() })
++            + &(if self.cache.adapt_on {
++                let swaps = self.cache.adapt_swaps + self.peer.as_ref().map_or(0, |p| p.cache.adapt_swaps);
++                let skips = self.cache.hysteresis_skips + self.peer.as_ref().map_or(0, |p| p.cache.hysteresis_skips);
++                format!("; expert adapt: {swaps} swaps, {skips} hysteresis skips")
++            } else {
++                String::new()
++            })
+             + &(if self.cache.admit_after > 0 { format!("; admit-after {}: {} misses kept out of the cache", self.cache.admit_after, self.cache.scratch_reads) } else { String::new() })
+             + &format!("; RAM tier: {ram_exp} experts, {:.2} GiB pinned (filled in {:.1} s), misses served {ram_serv} from RAM, {file_serv} from the file",
+                        ram_bytes as f64 / (1u64 << 30) as f64, fill_secs)
+@@ -11643,6 +12283,12 @@ mod subchunk_tests {
+ /// the same tokens hold the same rows for the shared positions.
+ #[doc(hidden)]
+ pub fn test_snapshot<'c>(tokens: Vec<u32>) -> Snapshot<'c> {
++    test_snapshot_kv(tokens, 16)
++}
++
++/// `test_snapshot` with the first KV layer's V at `vst` bytes a position (its K takes 16).
++#[doc(hidden)]
++pub fn test_snapshot_kv<'c>(tokens: Vec<u32>, vst: usize) -> Snapshot<'c> {
+     let n = tokens.len();
+     let rows = |seed: u8, count: usize, stride: usize| -> Saved<'c> {
+         Saved::Host((0..count * stride).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed).wrapping_add((i / stride.max(1)) as u8 ^ 0x5a)).collect())
+@@ -11660,7 +12306,7 @@ pub fn test_snapshot<'c>(tokens: Vec<u32>) -> Snapshot<'c> {
+         tokens,
+         delta: vec![Some((Saved::Host(vec![n as u8; 40]), Saved::Host(vec![9; 12]))), None],
+         ple: Saved::Host(vec![3; 24]),
+-        kv: vec![None, Some(layer(10, 16, 8)), Some(SnapKv { raw: Saved::Host(vec![]), blocks: Saved::Host(vec![]), nblocks: 0, ratio: 0, ..layer(20, 8, 0) })],
++        kv: vec![None, Some(SnapKv { v: rows(11, n, vst), ..layer(10, 16, 8) }), Some(SnapKv { raw: Saved::Host(vec![]), blocks: Saved::Host(vec![]), nblocks: 0, ratio: 0, ..layer(20, 8, 0) })],
+         nblocks: vec![0, n / ratio, 0],
+         mtp: Some((Saved::Host(vec![5; 6]), true, Some((rows(40, n, 12), rows(41, n, 12))))),
+         peer: None,
+@@ -11714,6 +12360,25 @@ mod snapshot_disk_tests {
+         assert_eq!(back.kv[1].as_ref().unwrap().nblocks, 203 / 4);
+     }
+ 
++    #[test]
++    fn a_snapshot_whose_v_is_smaller_than_its_k_survives_the_disk_format() {
++        let make = |n: usize| test_snapshot_kv((0..n as u32).map(|i| i * 7 % 1000).collect(), 10);
++        let full = make(203);
++        let (state, _) = full.disk_parts(0).unwrap();
++        let mut b = Snapshot::builder_from_disk(&state, full.tokens.clone()).unwrap();
++        for w in [0usize, 70, 160, 203].windows(2) {
++            let (_, rows) = make(w[1]).disk_parts(w[0]).unwrap();
++            b.add_rows(w[0], w[1], &rows).unwrap();
++        }
++        let back = b.finish().unwrap();
++        assert_eq!(hosts(&back), hosts(&full));
++        let kv = back.kv[1].as_ref().unwrap();
++        assert_eq!((kv.k.len(), kv.v.len()), (203 * 16, 203 * 10));
++        // equal sizes keep the old state layout: one stride, no extra word
++        let (old, _) = snap(203).disk_parts(0).unwrap();
++        assert_eq!(state.len(), old.len() + 8);
++    }
++
+     #[test]
+     fn rows_out_of_order_or_short_are_refused() {
+         let full = snap(50);
+@@ -11886,3 +12551,119 @@ fn ty_lower_static(ty: &shadowzero_model::gguf::GgmlType) -> std::borrow::Cow<'s
+         _ => s.to_lowercase().into(),
+     }
+ }
++
++#[cfg(test)]
++mod expert_cache_tests {
++    use super::*;
++
++    fn mk_cache(adapt_on: bool) -> ExpertCache<'static> {
++        let mut cache = ExpertCache {
++            arena: None,
++            slot_offset: vec![0, 100, 200],
++            layer_range: Vec::from([0..3]),
++            evict_range: Vec::from([1..3]), // slot 0 pinned, slots 1..3 evictable
++            slot_bytes: 100,
++            arena_bytes: 300,
++            used_bytes: 300,
++            slots: 3,
++            map: HashMap::new(),
++            owner: vec![Some((0, 0)), Some((0, 1)), Some((0, 2))],
++            stamp: vec![10, 5, 8],
++            clock: 10,
++            hits: 0,
++            misses: 0,
++            admit_after: 0,
++            seen: HashMap::new(),
++            scratch_reads: 0,
++            adapt_on,
++            n_layer: 1,
++            n_expert: 5,
++            short_ema: vec![0.0; 5],
++            long_ema: vec![0.0; 5],
++            prompt_ema: vec![0.0; 5],
++            steady: 100.0,
++            decode_steps: 0,
++            decode_tokens_total: 0,
++            adapt_every: 8,
++            adapt_swaps_cap: 2,
++            adapt_swaps: 0,
++            hysteresis_skips: 0,
++        };
++        cache.map.insert((0, 0), 0);
++        cache.map.insert((0, 1), 1);
++        cache.map.insert((0, 2), 2);
++        cache
++    }
++
++    #[test]
++    fn dual_timescale_ema_and_prompt_isolation() {
++        let mut cache = mk_cache(true);
++        cache.init_ema(Some(&[10.0, 4.0, 2.0, 0.0, 0.0]));
++        assert!((cache.short_ema.iter().sum::<f32>() - 100.0).abs() < 1e-3);
++        let long_before = cache.long_ema.clone();
++
++        for _ in 0..100 {
++            cache.record_prompt(0, 4);
++        }
++        assert_eq!(cache.long_ema, long_before, "prefill must never pollute long_ema");
++        cache.settle_prefill("");
++        assert!(cache.short_ema[4] > 0.0 && cache.short_ema[4] <= 25.001, "prompt gently blended with 25% cap");
++        assert!(cache.short_ema.iter().sum::<f32>() <= 100.01);
++        assert_eq!(cache.long_ema, long_before);
++
++        cache.record_decode(0, 3);
++        let prev_s = cache.short_ema[3];
++        let prev_l = cache.long_ema[3];
++        cache.decay_tick();
++        assert!((cache.short_ema[3] - prev_s * ADAPT_KEEP).abs() < 1e-5);
++        assert!((cache.long_ema[3] - prev_l * ADAPT_LONG_KEEP).abs() < 1e-5);
++    }
++
++    #[test]
++    fn coldest_victim_hysteresis_and_pin_protection() {
++        let mut cache = mk_cache(true);
++        // slot 0 is pinned with expert 0; slot 1 (exp 1) has high EMA, slot 2 (exp 2) has low EMA despite newer stamp
++        cache.short_ema[1] = 20.0;
++        cache.short_ema[2] = 4.0;
++        cache.short_ema[3] = 5.0; // < 1.5 * 4.0 + 2.0 = 8.0 => rejected by hysteresis when scratch allowed
++        assert_eq!(cache.coldest_victim(0), Some(2));
++        assert_eq!(cache.victim_for(0, 3, true), None);
++        assert_eq!(cache.hysteresis_skips, 1);
++        assert!(cache.map.contains_key(&(0, 2)));
++
++        // Force admission when no scratch is left
++        assert_eq!(cache.victim_for(0, 3, false), Some(2));
++        assert!(!cache.map.contains_key(&(0, 2)));
++        assert!(cache.map.contains_key(&(0, 0)), "pinned slot 0 must never be evicted");
++    }
++
++    #[test]
++    fn plan_adapt_swaps_respects_pinned_ram_and_threshold() {
++        let mut cache = mk_cache(true);
++        cache.short_ema[1] = 10.0;
++        cache.short_ema[2] = 2.0; // threshold = 1.5 * 2 + 2 = 5.0
++        cache.short_ema[3] = 12.0; // in RAM & hot
++        cache.short_ema[4] = 50.0; // not in RAM
++        let swaps = cache.plan_adapt_swaps(0..1, |_l, e| e == 3, 2);
++        assert_eq!(swaps, vec![(0, 3, 2)]);
++
++        let off = mk_cache(false);
++        assert!(off.plan_adapt_swaps(0..1, |_, _| true, 2).is_empty());
++    }
++}
++
++#[cfg(test)]
++mod schedule_tests {
++    use super::*;
++
++    #[test]
++    fn schedule_is_the_stage_layers_in_order() {
++        let (sched, n_slots, slot_phys) = build_schedule(16, 48, 48);
++        assert_eq!(n_slots, 48);
++        assert_eq!(slot_phys, (0..48).collect::<Vec<_>>());
++        assert_eq!(sched.len(), 32);
++        for (i, st) in sched.iter().enumerate() {
++            assert_eq!((st.phys, st.slot), (16 + i, 16 + i));
++        }
++    }
++}

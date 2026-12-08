@@ -1,0 +1,49 @@
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -2689,0 +2690,44 @@
++
++## 303 (2026-12-07) web_fetch reader-proxy ladder for bot-blocked pages (off-switch SHADOWZERO_WEB_READER=0)
++
++**The gap.** `webtools.rs` `http_get` had no fallback: any non-2xx failed the
++tool with `HTTP {c} from {url}`. Sites that refuse automation (Cloudflare,
++bot walls) were simply unreadable, and the probes below showed header tricks
++win nothing on this machine.
++
++**Measured first (probe_sites.ps1 / probe2.ps1, plain curl with our current
++flags - Chrome124 UA, Accept-Language, --compressed):**
++- reddit `www` `/r/linux/comments/` 200, but `.json?limit=5` 403; `old.reddit.com` `.json` 200.
++- nytimes.com 403, discogs.com 403 (Cloudflare "Just a moment").
++- `r.jina.ai/https://www.nytimes.com` 200 with real markdown; same for discogs (full page text).
++- `r.jina.ai` of the reddit `.json` came back 200 but the body said "Target URL returned error 403" - jina itself is blocked there, so the proxy rescued nothing.
++- Playwright Chromium on reddit www: 403 too - the wall is IP/TLS-fingerprint level, not UA.
++- Header spoofing (Chrome131 + full sec-ch-ua/sec-fetch + cookie jar) changed nothing on reddit/nytimes; discogs through it died with curl(61) "Unrecognized content encoding" because our curl 8.23 (Windows Schannel, zlib only) advertises gzip but the proxy answered br/zstd.
++- Legality check (web_search, 2025 guides + hiQ v LinkedIn, 9th Cir 2022): fetching public pages without login/CAPTCHA bypass is generally lawful; we only retry a plain GET through a third-party reader.
++
++**The change (webtools.rs, whole file mine at HEAD):** `curl_fetch` helper
++(the old curl args verbatim, returns body/code/why), `http_get` on top of it
++with the same error messages as before, and `http_get_with_reader`: a block
++(401/403/406/429/503) retries `https://r.jina.ai/<percent-encoded url>` and
++accepts it only when the proxy answers 2xx AND its body does not carry
++"Target URL returned error {code}"; the answer then ends with a note
++"[direct fetch got HTTP {code}; served as markdown through the reader proxy
++...]". A dead host ("000") and every non-block status never reach the proxy;
++`SHADOWZERO_WEB_READER=0` switches the retry off; `web_search` is unchanged
++(DDG answers fine to our plain curl).
++
++**Tests (target-dev, cargo test --release -p shadowzero-serve):** Finished
++19.91 s; 163 tests: 156 passed / 0 failed / 7 ignored in 4.39 s - includes
++the five new webtools tests (bot_block_statuses_are_the_ones_we_retry,
++the_reader_has_an_off_switch, a_dead_host_never_reaches_the_proxy, extended
++only_http_is_fetched, and #[ignore] a_blocked_page_is_rescued_by_the_reader
++which hits discogs live). Doc-tests 0.
++
++**Docs:** USAGE.md gains the SHADOWZERO_WEB_READER row (staged as my hunk
++alone; the file is dirty with other agents' rows).
++
++**Not measured / open:** the ladder is not live on 8081 yet (its exe is the
++12/7 10:07 build, before this edit) - it lands at the next rebuild; the live
++proxy rescue itself is the #[ignore] test, run by hand only; jina is a
++third-party service (rate limits, privacy: the URL leaves this machine).
++OPEN: cap sizing, GGUF branch, turn3 ON3 speculation divergence (unchanged).
++

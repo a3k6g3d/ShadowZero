@@ -1,0 +1,6 @@
+diff --git a/docs/USAGE.md b/docs/USAGE.md
+index be1a6df..1400a3f 100644
+--- a/docs/USAGE.md
++++ b/docs/USAGE.md
+@@ -156,0 +159 @@ Defaults are right for normal use; these are for measurement and diagnosis.
++| `SHADOWZERO_WEB_READER=0` | `web_fetch` stops retrying a bot-blocked page (`HTTP 401/403/406/429/503`) through the reader proxy `https://r.jina.ai/<url>`, which answers clean markdown for sites that refuse our plain curl (STATUS 303; measured: nytimes.com and discogs.com 403 direct, 200 through the reader; reddit's `www` `.json` stays 403 even through it). Default on; `web_search` and direct 2xx fetches never touch the proxy, and the answer says when a page came through it |

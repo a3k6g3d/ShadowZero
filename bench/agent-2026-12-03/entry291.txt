@@ -1,0 +1,36 @@
+### 291 · 2026-12-05 · research: DeepSeek Engram vs our PLE — same idea, four transferable levers
+
+Researched Engram (arXiv 2601.07372 / ACL 2026 long 226; deepseek-ai/Engram Apache-2.0; module
+"DSE" in the ACL version): conditional memory as a second sparsity axis next to MoE — hashed
+N-gram embeddings (XOR of token x odd-multiplier, per-head PRIME moduli, layer-specific seeds)
+looked up O(1), fused into the hidden state by contextualized gating + depthwise causal ShortConv
++ multi-branch (mHC) integration. Deterministic addressing lets the whole table live in HOST DRAM
+with async prefetch overlapping the earlier blocks (paper deploys a 100B-param table in the SECOND
+transformer block, host-resident, ~5-10% overhead; hash ~10 ns, host->device ~10 us). U-shaped
+capacity-allocation law: optimal share ~15-25% of capacity to the memory table, rest to MoE.
+Engram-27B beats iso-param/iso-FLOPs MoE (BBH +5.0, NIAH 84.2->97.0). vLLM ships Engram support.
+
+OUR PLE IS THE SAME IDEA ALREADY: text_config ple_layer_ids [2] -> used at 0-indexed layer 1 =
+the SECOND block, exactly Engram's slot; XOR token x multiplier hash over 2g+3g, row =
+rem_euclid(mixed, head_vocab)+head_offsets, 8 heads/order (16 total), dim 2560; contextualized
+gate (dot(projected E, residual) -> sigmoid x value*E) + silu(depthwise causal conv1d k4 d3) +
+hc_* hyper-connections; CPU-side hashing + host->GPU prefetch worker overlapping block 1 + device
+decoded-row cache (262,144 rows, 284). Gating/conv/multi-branch/prefetch/16-head collision
+redundancy all match their defaults — no gap there.
+
+Transferable levers, ranked: (1) HOT-TIER PERSISTENCE — their hierarchy is device working set /
+host DRAM full table / DISK for rare rows; ours is device rows / RAM cache 262k / cold 24.4 GB
+safetensors at ~180 MB/s device-random (283). Idea: evicted rows written as decoded 640-B entries
+to a flat NVMe cache file (<=250 MB) that stays OS-cached — the 24.4 GB file can never stay hot
+next to the 40 GB model on 64 GB RAM, which is the +-6-8 s bimodality of 284/290 and the
+1.7-2.3 s/turn gather of 290 turns 3-6. (2) TOKENIZER COMPRESSION — they normalize+dedup tokens
+before hashing (NFKC->NFD->strip accents->lower->whitespace collapse; V3 vocab -> 30-40%) shrinking
+the hash space; we hash raw IDs into 20M non-prime slots (divisible by 128) so systematic
+collisions are possible — MEASURE our collision rate first; runtime normalization without
+requantization is risky (table trained on raw tokenizer). (3) A SECOND SLOT (their demo layer_ids
+[1,15]) — not actionable for mixD18, weights exist only at layer 2. (4) THE 15-25% LAW AS AN
+AUDIT — our table is ~38% of nominal capacity (51.2B vs ~83B rest), above their optimum band:
+suggests mix experiments (ngram bits vs expert bits) and a PLE-ablation knowledge eval.
+
+Full write-up with sources: vault note [[Engram research vs our PLE]]. NOT measured: our
+collision rate, the decoded-row disk cache, a PLE-ablation eval — all open.

@@ -1,0 +1,37 @@
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -2193,0 +2194,16 @@
++
++(284): PLE row cache default raised 65,536 -> 262,144 rows; repeat-prompt steady state measured -42% (one server load, 8 identical 9.5k prompts, A-B-B-A x2)
++
++The STATUS 283 probe found the outside-loop idle in the PLE row join: a 9.5k prompt re-reads ~103k unique n-gram rows (2.1 GB) because the 65,536-row FIFO cache holds only ~42 MB of decoded rows and thrashes, and the device's random-read ceiling is ~180 MB/s (rand283d.exe: 16/32/64 threads all ~180 MB/s, flat across queue depth; sequential of the same 24.4 GB file 1893 MB/s) so more read threads cannot help. Partial reads and coalescing were ruled out first: ngram_row (exl3.rs:475-495) is a ring bitstream that needs the whole 20,482-byte row for every output, and ple_rows (forward.rs:1332-1352) are trigram hashes rem_euclid(ple_vocab)+ple_offsets = scattered. So the lever is RAM, not the disk.
++
++Measurement method (the user's choice, to keep it clean): ONE server load per session, eight identical 9.5k prompts back-to-back with no reload between reps, so the OS file-cache state is identical inside a session and only the in-process PleCache differs. The cap is read from a OnceLock at first fill, so the server restarts between sessions only. Arms A-B-B-A x2: A = default cap 65,536, B = SHADOWZERO_PLE_CACHE_ROWS=262144. Wrapper bench/agent-2026-12-03/ple_rep282.ps1-equivalent ple_rep284.ps1 ran as scheduled task ShadowPleRep284 (8081 parked per session, resumed and verified ready at 15:45:02, free RAM 14.1 GiB at the end); client ple_rep_client.py wrote target\bench\plerep284-{tag}.jsonl; analyze284.py grouped them.
++
++Numbers (prompt_ms, same 9538-token prompt): steady state = reps 4-7 per session:
++  A (cap 65,536): 14,586 / 8,824 / 14,834 / 16,352 ms -> grand mean 13,649 ms
++  B (cap 262,144):  8,070 / 7,623 /  8,465 /  7,391 ms -> grand mean  7,887 ms  = -42.2%
++  cold (rep 0): A 18,429 vs B 18,178 ms = tie (cold is dominated by device reads, as expected)
++The distribution matters as much as the mean: B is tight 7.3-8.5 s in every session, while A swings 8.8-16.4 s depending on whether the OS file cache happens to still hold the 24.4 GB n-gram table after the server load. The big cache holds the rows in our own RAM (~168 MB at 160 f32/row) regardless of the OS cache, so the variance goes away. Output hashes are the same set seen in earlier runs (9b85c2e8 / 4c4562eb), i.e. the known GPU nondeterminism, not a cache-caused change; prompt token counts identical in all 8 sessions.
++
++Decision: the default cap is now 262,144 (forward.rs:336, comment 326-334 records these numbers). SHADOWZERO_PLE_CACHE_ROWS still sets any other value; SHADOWZERO_PLE_FIFO=0 (stop-inserting-when-full) is unchanged. 168 MB fits inside every RAM cap we run under (44 GiB cap, ~14-20 GiB free). cargo test --release -p shadowzero-model in target-dev: all pass (39 lib + every integration test, 0 failed) after the change.
++
++NOT MEASURED / OPEN: not measured live on 8081 (the running exe serves the old page; no target\release rebuild while 8081 runs). Not measured: multi-turn chat where the history grows (the cache should help more there, untested), and the cap's effect on a 15k prompt or on a RAM-tight run (free RAM below ~4 GiB). OPEN from 283 still: the missing ticket for the last sub-chunk (4 tickets enqueued vs 5 exec sub-chunks: enqueue uses chunk_sz=min(batch_max,p_rows) at session.rs 8715/8761-8766, exec uses self.rows at 9073) leaves ~1.4 s inline on the main thread on a COLD first pass; the cap fixes repeats, not the first pass.
+index 21fe51c..fb36138 100644
+--- a/crates/shadowzero-model/src/forward.rs
++++ b/crates/shadowzero-model/src/forward.rs
+@@ -328,8 +328,12 @@ impl PleCache {
+         // tickets, fills the cache, and pushes out the chunk the join is about to use (the probe saw a chunk's
+         // ticket finish with no wait, yet its rows had to be re-read inline on the main thread, 1.38 s).  A
+         // larger cache keeps a whole prompt (and the history re-fed by the next turn) in RAM at ~0.7 kB a row.
++        // STATUS 284 measured the default 262,144: eight identical 9.5k prompts on one server load, steady-state
++        // (reps 4-7) 7,887 ms with the big cache vs 13,649 ms with 65,536 (-42%), and the big cache holds a tight
++        // 7.4-8.5 s every session while the small one swings 8.8-16.4 s depending on whether the OS file cache
++        // happens to hold the 24.4 GB n-gram table.  262,144 rows x 160 f32 = ~168 MB, inside every RAM cap.
+         static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+-        let cap = *CAP.get_or_init(|| std::env::var("SHADOWZERO_PLE_CACHE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(65536));
++        let cap = *CAP.get_or_init(|| std::env::var("SHADOWZERO_PLE_CACHE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(262144));
+         if self.map.contains_key(&row) {
+             return;
+         }

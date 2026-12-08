@@ -1,0 +1,25 @@
+[2026-12-05 21:27] 290. MULTI-TURN GROWTH A/B ON THE CAP FLIP - probe shows the thrash gone, wall bimodal-inconclusive.
+One fresh target\release server (the live 20:53 build, so 284+285 code in both arms) per session, then ONE chat of
+6 turns with a growing history: turn 0 = the 9,538-token document, turns 1-5 each append a 4,000-char excerpt
+question (history ~9.5k -> ~17.5k tokens; the server's prefix cache makes prompt_n per turn only the ~1.3-1.6k new
+tokens, but PLE re-walks the WHOLE prefix every turn - 91M elems scanned by turn 5). Arms A-B-B-A x2 wall + PA/PB
+probe (SHADOWZERO_PLE_TIME=1): A = SHADOWZERO_PLE_CACHE_ROWS=65536 (old cap), B = unset (new default 262144).
+Scheduled task ShadowPleTurn290, 21:0x-21:27:09, 8081 parked per session and resumed healthy (busy:false).
+WALL: chat total prompt_ms (sum of 6 turns) A [53248, 99411, 70292, 81829] mean 76,195 ms vs B [109151, 55318,
+131136, 59070] mean 88,669 = +16.4% - the same bimodal split as 285 (fast mode ~53-70 s, slow mode ~82-131 s, mode
+set by the OS page-cache state of the 24.4 GB ngram file, not the arm). Per-turn means (4 reps): turn0 20,195 vs
+22,222; turns 1-5 A ~11.0-11.3 s vs B ~13.0-13.7 s. The fast-mode pairs nearly tie (A 6.99-8.09 vs B 7.32-8.15 s
+per incremental turn) - when the file is page-cached the old cap's re-reads are cheap too, so the cap only bites
+when the file is cold. INCONCLUSIVE on wall: the mechanistic saving sits under the +-6-8 s/turn file-cache swing.
+MECHANISM (PA8 old cap vs PB9 new cap, PLE_STATS cumulative): over the whole 6-turn chat the old cap read 150,389
+rows from file vs 98,090 with the new cap (-34.8%). From turn 3 on the old cap thrashes EVERY turn: gather 1,708 /
+1,904 / 2,086 / 2,255 ms + inline prefetch 1,539 / 1,653 / 1,766 / 1,853 ms + single-row reads 134-325 ms per turn
+(~3.5-4.5 s/turn of pure eviction churn); the new cap collapses all of it to gather 24-148 ms, inline 0, single 0.
+Turn 0's 58,986 rows fit under the old 65,536 cap - eviction starts at turn 2 when the chat passes ~65k unique
+rows, which is why single-prompt tests (284) and this one see the effect at different depths. One 1,355 ms join
+wait on PB9 seq5 (one slow sub, worker debt). Decode joins 2-8 ms both.
+NOT MEASURED: a chat long enough that the NEW cap itself thrashes (>262k unique rows ~ 25+ such turns), 15k-token
+prompts, RAM-tight runs, live 8081 multi-turn use. OPEN: keep the 24.4 GB ngram file OS-page-cached (the +-6-8 s
+swing now dominates everything else measured on the cold path).
+Files: bench/agent-2026-12-03/ple_turn_client.py, ple_turn290.ps1, start_turn290.ps1, analyze290.py; results
+target\bench\pleturn290-{A0,A3,A4,A7,B1,B2,B5,B6,PA8,PB9}.jsonl (60 records), pleturn290-srv-8/9.txt.err probes.

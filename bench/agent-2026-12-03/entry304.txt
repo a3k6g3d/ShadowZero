@@ -1,0 +1,37 @@
+## 304 (2026-12-07) phone steering: a message sent while the PC is busy interrupts the step, like typing on the PC
+
+The phone's busy path queued instead of steering: the remote `send` handler
+(`ui.rs`, work lines 7262-7271) pushed onto `sendQueue` while `isGenerating ||
+stepBusy` and acked `queued: true`, so `ChatModel.kt:158` printed "The PC is
+still answering; your message is queued" - while typing on the PC page itself
+(`sendMessage` 5412) interrupts the current step and sends it immediately
+(`interruptAndSend`). The phone queue then waited for the whole reply, and
+after a stop for the Resume button too: two waits the PC never asks for.
+
+Changed (both ends, so the ack says what actually happened):
+
+- `ui.rs` (remote `send`, busy in the same chat): merge into `interruptPending`
+  (`{text, atts}` - the cancelable "Sending next" card already renders it),
+  `renderQueue()`, then `currentAbortController.abort()`: the same steering
+  path a typed steer takes. An empty continue does not steer (the run it asks
+  for is the one going, and an empty entry would stall the queue). The ack is
+  now `{session, steering: !!(text || atts.length)}`; busy in another chat is
+  still refused rather than interrupting work the phone cannot see.
+- `ChatModel.kt` (the `send` ack): `steering` true -> "The PC is stopping its
+  current step; your message goes next." else the old queued line.
+  `lib.rs:1570` passes the ack body through unchanged, so `steering` reaches
+  the phone with no server change beyond the page string.
+
+Measured: `node --check` on the extracted page script (work `ui.rs` lines
+1973..8365 -> `bench/agent-2026-12-03/page_check.js`) exit 0; `cargo build
+--release -p shadowzero-serve` in `target-dev` Finished in 46.44 s (the page
+is a `&str`, so that is as far as the JS gets checked in Rust).
+
+Not measured: the phone itself - no APK was built and no device was run, and
+the steering ack is not on 8081 until the next rebuild (the live exe 12:31:26
+predates this commit). The queue-drain after a remote Stop (`remoteStopGo`),
+the xhigh->high mapping and the paused-queue reset are another agent's hunks
+and are NOT in this commit.
+
+Open: rebuild 8081 to make steering live; build the APK when the phone is
+next plugged in.

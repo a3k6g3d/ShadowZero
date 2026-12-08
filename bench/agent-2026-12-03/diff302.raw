@@ -1,0 +1,251 @@
+diff --git a/crates/shadowzero-serve/src/orchestrator.rs b/crates/shadowzero-serve/src/orchestrator.rs
+index bb0da77..a1ba496 100644
+--- a/crates/shadowzero-serve/src/orchestrator.rs
++++ b/crates/shadowzero-serve/src/orchestrator.rs
+@@ -136,0 +137,42 @@ fn clip_to(s: String, max: usize) -> String {
++/// Greps one file for the `grep` tool: hits go in `matches`; a file at or over `MAX_FILE_SIZE`, or one that is not valid UTF-8,
++/// is recorded in `skipped` instead of being passed over in silence (STATUS 302: silence read as "no occurrences found").
++fn grep_one_file(
++    path: &Path,
++    needle: &str,
++    re: Option<&regex::Regex>,
++    ignore_case: bool,
++    max_results: usize,
++    matches: &mut Vec<String>,
++    skipped: &mut Vec<String>,
++) {
++    if let Ok(meta) = path.metadata() {
++        if meta.len() >= MAX_FILE_SIZE {
++            skipped.push(format!("{} ({} MB)", path.display(), meta.len() / 1_048_576));
++            return;
++        }
++    }
++    match std::fs::read_to_string(path) {
++        Ok(content) => {
++            for (line_idx, line) in content.lines().enumerate() {
++                let matched = (if ignore_case {
++                    line.to_lowercase().contains(needle)
++                } else {
++                    line.contains(needle)
++                }) || re.is_some_and(|r| r.is_match(line));
++                if matched {
++                    matches.push(format!(
++                        "{}:{}: {}",
++                        path.display(),
++                        line_idx + 1,
++                        line.trim()
++                    ));
++                    if matches.len() >= max_results {
++                        return;
++                    }
++                }
++            }
++        }
++        Err(_) => skipped.push(path.display().to_string()),
++    }
++}
++
+@@ -997,0 +1040 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
++            let mut skipped: Vec<String> = Vec::new();
+@@ -999,0 +1043,15 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
++            // a `path` that names one file directly is searched as that file: read_dir on a file fails,
++            // and the walk below would then visit nothing at all (STATUS 302: a silent "no occurrences")
++            let root_path = PathBuf::from(root);
++            if root_path.is_file() {
++                grep_one_file(
++                    &root_path,
++                    &needle,
++                    re.as_ref(),
++                    ignore_case,
++                    max_results,
++                    &mut matches,
++                    &mut skipped,
++                );
++            }
++
+@@ -1014,24 +1072,10 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
+-                        } else if let Ok(meta) = path.metadata() {
+-                            if meta.len() < MAX_FILE_SIZE {
+-                                if let Ok(content) = std::fs::read_to_string(&path) {
+-                                    for (line_idx, line) in content.lines().enumerate() {
+-                                        let matched =
+-                                            (if ignore_case {
+-                                                line.to_lowercase().contains(&needle)
+-                                            } else {
+-                                                line.contains(&needle)
+-                                            }) || re.as_ref().is_some_and(|r| r.is_match(line));
+-                                        if matched {
+-                                            matches.push(format!(
+-                                                "{}:{}: {}",
+-                                                path.display(),
+-                                                line_idx + 1,
+-                                                line.trim()
+-                                            ));
+-                                            if matches.len() >= max_results {
+-                                                break;
+-                                            }
+-                                        }
+-                                    }
+-                                }
+-                            }
++                        } else {
++                            grep_one_file(
++                                &path,
++                                &needle,
++                                re.as_ref(),
++                                ignore_case,
++                                max_results,
++                                &mut matches,
++                                &mut skipped,
++                            );
+@@ -1048,0 +1093,26 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
++            // a miss is only a miss when nothing was skipped: say which files were passed over
++            let skip_note = if skipped.is_empty() {
++                String::new()
++            } else {
++                let shown = skipped
++                    .iter()
++                    .take(8)
++                    .cloned()
++                    .collect::<Vec<_>>()
++                    .join("\n");
++                let more = if skipped.len() > 8 {
++                    format!("\n... and {} more", skipped.len() - 8)
++                } else {
++                    String::new()
++                };
++                format!(
++                    "\n[skipped {} file(s): too big (>= {} MB) or not valid UTF-8:{}{more}]",
++                    skipped.len(),
++                    MAX_FILE_SIZE / 1_048_576,
++                    if shown.is_empty() { " " } else { "\n" },
++                )
++                .replace(": \n", ": ")
++                + &shown
++            };
++            let out = |base: String| format!("{base}{skip_note}");
++
+@@ -1052 +1122 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
+-                    output: format!("no occurrences found for '{pattern}'"),
++                    output: out(format!("no occurrences found for '{pattern}'")),
+@@ -1059 +1129 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
+-                    output: tail_clip(matches.join("\n")),
++                    output: tail_clip(out(matches.join("\n"))),
+@@ -1127,0 +1198,25 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
++                    // not found as written: try again ignoring dashes, quotes, odd spaces,
++                    // line ends and a uniform indentation shift (a single match only)
++                    let mut note = String::new();
++                    let mut hint = None;
++                    let replacement = match replacement {
++                        Some(u) => Some(u),
++                        None => match crate::fuzzy_edit::locate(&content, old_text, new_text) {
++                            crate::fuzzy_edit::Located::One { start, end, new_text: fitted, note: n } => {
++                                note = n;
++                                Some(format!("{}{}{}", &content[..start], fitted, &content[end..]))
++                            }
++                            crate::fuzzy_edit::Located::Many(count) => {
++                                return ToolResult {
++                                    name: inv.name.clone(),
++                                    output: format!("error: 'oldText' matches {count} places in {path_str} (ignoring differences in dashes, quotes and indentation); provide more surrounding context to disambiguate"),
++                                    is_error: true,
++                                    images: vec![],
++                                };
++                            }
++                            crate::fuzzy_edit::Located::Missing { hint: h } => {
++                                hint = h;
++                                None
++                            }
++                        },
++                    };
+@@ -1131 +1226,4 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
+-                            output: format!("error: 'oldText' was not found in {path_str}"),
++                            output: match hint {
++                                Some(h) => format!("error: 'oldText' was not found in {path_str}; {h}"),
++                                None => format!("error: 'oldText' was not found in {path_str} (read the file again: it may have changed since you read it)"),
++                            },
+@@ -1147 +1245 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
+-                                        format!("successfully edited {path_str}"),
++                                        format!("successfully edited {path_str}{note}"),
+@@ -2437,0 +2536,46 @@ five
++    #[test]
++    fn grep_searches_a_single_file_and_reports_what_it_skipped() {
++        // STATUS 302: a path naming one file used to be silently passed over ("no occurrences found"),
++        // and files too big or not valid UTF-8 vanished without a word. Both are fixed and tested here.
++        let dir = std::env::temp_dir().join(format!("shadow-grep-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let one = dir.join("needle.txt");
++        std::fs::write(&one, "top\nthe needlehit line\nbottom\n").unwrap();
++        // path = a single file: the file itself is searched
++        let res = execute_tool(&ToolInvocation {
++            name: "grep".into(),
++            arguments: json!({"pattern": "needlehit", "path": one.to_string_lossy()}),
++        });
++        assert!(
++            res.output.contains("needle.txt:2: the needlehit line"),
++            "{}",
++            res.output
++        );
++        assert!(!res.output.contains("skipped"), "{}", res.output);
++        // a folder run: hits still come back, and the files passed over are named
++        std::fs::write(dir.join("hit.txt"), "a needlehit here\n").unwrap();
++        std::fs::write(dir.join("big.bin"), vec![b'a'; (MAX_FILE_SIZE + 1) as usize]).unwrap();
++        std::fs::write(dir.join("bad.bin"), [0xffu8, 0xfe, 0x00, 0x41]).unwrap();
++        let res = execute_tool(&ToolInvocation {
++            name: "grep".into(),
++            arguments: json!({"pattern": "needlehit", "path": dir.to_string_lossy()}),
++        });
++        assert!(res.output.contains("hit.txt:1: a needlehit here"), "{}", res.output);
++        assert!(res.output.contains("[skipped 2 file(s)"), "{}", res.output);
++        assert!(res.output.contains("big.bin (9 MB)"), "{}", res.output);
++        assert!(res.output.contains("bad.bin"), "{}", res.output);
++        // a miss is only a miss when nothing was skipped: here the miss says which files were passed over
++        let res = execute_tool(&ToolInvocation {
++            name: "grep".into(),
++            arguments: json!({"pattern": "not-in-the-small-files", "path": dir.to_string_lossy()}),
++        });
++        assert!(
++            res.output.starts_with("no occurrences found"),
++            "{}",
++            res.output
++        );
++        assert!(res.output.contains("[skipped 2 file(s)"), "{}", res.output);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+@@ -2666,0 +2811,35 @@ five
++
++    #[test]
++    fn edit_file_forgives_dashes_and_indentation_and_shows_the_closest_lines_when_it_cannot() {
++        let dir = std::env::temp_dir().join(format!("shadow_edit_fuzzy_{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let f = dir.join("guide.txt");
++        let path = f.to_str().unwrap();
++        let edit = |old: &str, new: &str| {
++            execute_tool(&ToolInvocation {
++                name: "edit_file".into(),
++                arguments: json!({"path": path, "oldText": old, "newText": new}),
++            })
++        };
++
++        // a hyphen for the file's em dash
++        std::fs::write(&f, "one\nthe stack \u{2014} remove it\nthree\n").unwrap();
++        let r = edit("the stack - remove it", "the stack is gone");
++        assert!(!r.is_error, "{}", r.output);
++        assert!(r.output.contains("matched after ignoring"), "{}", r.output);
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\nthe stack is gone\nthree\n");
++
++        // an indentation one space off keeps the file's indentation
++        std::fs::write(&f, "def f():\n         x = 1\n         y = 2\n").unwrap();
++        let r = edit("        x = 1\n        y = 2", "        x = 5\n        y = 2");
++        assert!(!r.is_error, "{}", r.output);
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "def f():\n         x = 5\n         y = 2\n");
++
++        // a changed word cannot be guessed: the error shows where the text is now
++        let r = edit("         x = 5\n         y = 3", "z");
++        assert!(r.is_error);
++        assert!(r.output.contains("lines 2-3") && r.output.contains("y = 2"), "{}", r.output);
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "def f():\n         x = 5\n         y = 2\n");
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }

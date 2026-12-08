@@ -1,0 +1,38 @@
+[2026-12-05 #292] Engram infrastructure follow-up: tools/grab.py + vLLM's official Engram/PLE
+serving docs + ACL 2026 PDF. New tool tools/grab.py (python 3.11 + pypdf/requests/bs4/lxml):
+fetches PDFs to text and JS-blocked HTML with browser headers; --grep/--start/--max/--cache
+(cache target\bench\grab-cache, 24 h). It read what web_fetch could not: the vLLM Engram
+feature docs (docs.vllm.ai/en/latest/features/engram/, 14,263 chars) and the ACL 2026 Long
+PDF (aclanthology.org/2026.acl-long.226.pdf, 66,438 chars, 23 pages; module named DSE there;
+grep: host offload "inference overhead (< 3%)", tiering "GPU HBM, CPU DRAM, and even NVMe
+SSDs", host->HBM fetch async overlapping earlier layers; no hit-rate numbers).
+VLLM SERVES BOTH FLAVORS (DeepseekV41ForCausalLM engram_layer_ids AND Qwen4Exp/Qwen4Moe
+ple_layer_ids - "same mechanism, called PLE"; docs even name Qwen3.8-Flash-Next-FP8):
+(a) cpu_offload default TRUE: tables in PINNED HOST MEMORY, Triton kernel reads rows direct
+via UVA, prefetch on side stream overlaps preceding layers, freed HBM goes to KV;
+(b) disk_offload: no host/GPU table copy at all - each step reads its rows from safetensors
+via preadv into fixed device buffers (CUDA-graph safe), rows stay checkpoint-format and are
+decoded ON GPU, RECENT ROWS SERVED FROM THE OS PAGE CACHE; doc explicitly says "for a fast
+first request, read the PLE shard files once after the server has started" = production
+validation of our STATUS 290 keep-hot idea; costs: a read waits for the previous step, every
+TP rank reads its own rows;
+(c) their tables are FP8 (256-B rows) or MXFP4 (128-B rows + 8 scale bytes) - V4.1-Flash:
+2 Engram layers x ~384M rows = ~200 GB FP8 / ~104 GB MXFP4;
+(d) tokenizer compression is REQUIRED for their hash (multipliers derive from the compressed
+vocab; must match engram_compressed_vocab_size);
+(e) gating detail matches ours (per-branch wkv projection + shared value, sigmoid over
+normalized dot(branch hidden, key), residual add, non-ngram positions masked);
+(f) DP sharing: one /dev/shm copy per node, heads sharded over TP x DP, peer_group splits
+rows across engines (nvlink EGM / rdma).
+INFRA FINDING FOR US: our readpool.rs reads the ngram file with FILE_FLAG_NO_BUFFERING |
+FILE_FLAG_OVERLAPPED (readpool.rs:9,210-211,349) - it BYPASSES the OS page cache entirely,
+which is why our cold/warm bimodality (STATUS 284/290, +-6-8 s/turn) comes from other
+handles' cache state and our own reads never warm anything. vLLM's disk_offload leans ON the
+page cache instead. Three concrete levers, all unmeasured: (1) pre-touch the 24.4 GB ngram
+file once after server start (or drop NO_BUFFERING for ngram reads) so the first cold pass
+is warm - cheapest, matches vLLM's own recipe; (2) decoded-row hot tier for evicted PleCache
+rows (640-B decoded entries, ~250 MB, OS-cached) - kills the 1.7-2.3 s/turn gather from
+STATUS 290; (3) UVA pinned-host direct reads (their cpu_offload mode) - our worker already
+reads into pinned staging, so this is close to what we do, but without a table copy.
+NOT MEASURED: any of the three levers; our collision rate; a PLE-ablation eval. Full write-up
+updated: vault [[Engram research vs our PLE]].

@@ -1,0 +1,376 @@
+diff --git a/crates/shadowzero-serve/src/ui.rs b/crates/shadowzero-serve/src/ui.rs
+index 3c5ed4f..38ca843 100644
+--- a/crates/shadowzero-serve/src/ui.rs
++++ b/crates/shadowzero-serve/src/ui.rs
+@@ -204,6 +204,10 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
+     .att-chip button { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 0.9rem; }
+     .att-chip button:hover { color: var(--danger); }
+     .bubble .att-note { margin-top: 0.4rem; font-size: 0.78rem; color: var(--text-muted); }
++    .user-quote { margin: 0 0 0.45rem; padding: 0.15rem 0 0.15rem 0.7rem; border-left: 3px solid var(--accent); color: var(--text-muted); font-size: 0.9rem; max-height: 9.5rem; overflow: auto; }
++    #quote-btn { position: fixed; z-index: 60; background: var(--accent); color: var(--on-accent, #fff); border: none; border-radius: 9999px; padding: 0.3rem 0.8rem; font-size: 0.8rem; font-weight: 600; cursor: pointer; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
++    #quote-btn:hover { background: var(--accent-hover); }
++    #quote-btn[hidden] { display: none; }
+     body.dragging #input-pane { outline: 2px dashed var(--accent, #6366f1); outline-offset: -4px; }
+     .msg-meta { margin-top: 0.55rem; font-size: 0.73rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+     .pill.action { cursor: pointer; }
+@@ -1811,17 +1815,6 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+                 </div>
+                 <div class="item-check">✓</div>
+               </div>
+-
+-              <div class="dropdown-item" data-effort="xhigh" onclick="selectEffort('xhigh')">
+-                <div class="item-left">
+-                  <div class="item-icon">🔥</div>
+-                  <div class="item-info">
+-                    <div class="item-title">X-High (Maximum)</div>
+-                    <div class="item-desc">Exhaustive rigor, validates all assumptions</div>
+-                  </div>
+-                </div>
+-                <div class="item-check">✓</div>
+-              </div>
+             </div>
+ 
+             <!-- Capability pills: PC Control stays here (it is used from the chat); Windows Tools moved to Settings,
+@@ -1980,7 +1973,9 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+     // State
+     let currentView = 'chat';
+     let currentEffort = localStorage.getItem('shadow_effort') || 'medium';
+-    if (!['off', 'low', 'medium', 'high', 'xhigh'].includes(currentEffort)) currentEffort = 'medium';
++    // X-High is gone from the menu (STATUS 265: it waited as long as High, about 30 s on hard tasks, and was no better on average); a saved one becomes High
++    if (currentEffort === 'xhigh') { currentEffort = 'high'; localStorage.setItem('shadow_effort', 'high'); }
++    if (!['off', 'low', 'medium', 'high'].includes(currentEffort)) currentEffort = 'medium';
+     let toolsEnabled = localStorage.getItem('shadow_tools_enabled') !== 'false';
+     // The persona is the part the user edits (who ShadowZero is, how it talks); ENGINE_RULES is how its tools and its small context window work: owned by the app, updated with it, added
+     // after the persona when tools are on.  LEGACY_PERSONA is the one-piece default of before STATUS 122 (kept to recognise a saved copy of it and to run the old arm of the A-B test).
+@@ -2448,7 +2443,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+         { l: 'Toggle the finish pass', d: 'the closing answer after the tool steps', r: () => setFinishOn(!finishOn) },
+         { l: 'Toggle memory', d: 'what the assistant remembers about you', r: () => setMemoryOn(!memoryOn) }
+       ];
+-      for (const lv of ['off', 'low', 'medium', 'high', 'xhigh']) cmds.push({ l: 'Thinking: ' + lv, d: 'how much the model reasons before answering', r: () => selectEffort(lv) });
++      for (const lv of ['off', 'low', 'medium', 'high']) cmds.push({ l: 'Thinking: ' + lv, d: 'how much the model reasons before answering', r: () => selectEffort(lv) });
+       return cmds;
+     }
+ 
+@@ -2557,7 +2552,8 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+         'Keep the plan, the decisions and the facts you will need (file, line numbers, exact text to change). Change them in place: append adds a line, ' +
+         'replace with with changes one piece of text, remove deletes one piece of text; text replaces all of them (a rewrite that would drop much of them is ' +
+         'refused unless force is true); restore brings back the notes as they were before the last change; with nothing they are returned. At most ' + NOTES_MAX +
+-        ' characters: keep them short (the plan, the decisions, [[links]] to vault notes) and put anything longer in the notes vault with note_write.',
++        ' characters: keep them short (the plan, the decisions, [[links]] to vault notes) and put anything longer in the notes vault with note_write. ' +
++        'When the vault is on and a change would pass the limit, the part that does not fit is moved there for you (the oldest blocks, or the last ones of a rewrite) and a link is left in the notes.',
+       input_schema: { type: 'object', properties: {
+         append: { type: 'string', description: 'Text to add at the end of the notes' },
+         replace: { type: 'string', description: 'Exact text in the notes to change (it must appear once); give the new text in with' },
+@@ -2591,10 +2587,12 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+           (n ? '(add more of the line around it).' : '(read them with notes and copy the text exactly).');
+       };
+       let next;
++      let mode = 'head';   // which end goes to the vault when the result is too long: a growing note loses its oldest lines, a rewrite its last ones
+       const hasNonEmpty = k => typeof args[k] === 'string' && args[k].trim().length > 0;
+       if (yes(args.restore)) {
+         if (!prev) return { error: 'error: there is no earlier version of the notes to restore.' };
+         next = norm(prev);
++        mode = 'restore';
+       } else if (hasNonEmpty('replace') || (typeof args.replace === 'string' && !hasNonEmpty('remove') && typeof args.text !== 'string' && !hasNonEmpty('append'))) {
+         const bad = once(args.replace, 'replace');
+         if (bad) return { error: bad };
+@@ -2605,6 +2603,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+         next = old.replace(args.remove, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+       } else if (typeof args.text === 'string') {
+         next = args.text;
++        mode = 'tail';
+         // a rewrite that loses much of the notes is the way they were lost (STATUS 228): it goes through only when the model says so
+         const kept = new Set(next.split('\n').map(l => l.trim()).filter(Boolean));
+         const lost = old.split('\n').map(l => l.trim()).filter(l => l && !kept.has(l) && !next.includes(l));
+@@ -2619,9 +2618,38 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+       } else {
+         return { output: old ? `Your notes (${old.length} characters):\n${old}` : 'Your notes are empty.' };
+       }
+-      if (next.length > max) return { overflow: next.length };
++      if (next.length > max) return { overflow: next.length, next, mode };
+       return { next, output: `Notes saved (${next.length} of ${max} characters).` + (yes(args.restore) ? ' The notes before the last change are back.' : '') };
+     }
++    // Notes that would pass the limit (STATUS 267): with the vault on, the part that does not fit moves to a vault note instead of the save being refused
++    // (a refusal cost the model three more steps, and it often wrote the notes shorter and lost facts).  The pure part: which blocks go.  fromEnd: a rewrite
++    // (text) loses its last blocks, anything that grows the notes loses the oldest.  The notes then keep 70% of the limit, so the next few additions fit;
++    // blocks are a heading to the next one or a blank line (a block over a quarter of the limit is cut into lines); a link line to the vault note stays.
++    function notesSplit(text, max, fromEnd, name) {
++      const marker = `(More of these notes are in the vault: [[${name}]])`;
++      const lines = String(text).split('\n').filter(l => l.trim() !== marker);
++      let units = [], cur = [];
++      const flush = () => { if (cur.length) { units.push(cur); cur = []; } };
++      for (const l of lines) {
++        if (/^#{1,4}\s/.test(l)) flush();
++        cur.push(l);
++        if (l.trim() === '') flush();
++      }
++      flush();
++      units = units.flatMap(u => u.join('\n').length > max / 4 ? u.map(l => [l]) : [u]);
++      const strs = units.map(u => u.join('\n'));
++      const target = Math.floor(max * 0.7) - marker.length - 1;
++      let from = 0, to = strs.length;   // the units kept are strs[from..to)
++      const size = () => strs.slice(from, to).reduce((n, s) => n + s.length + 1, 0);
++      while (size() > target && to - from > 1) { if (fromEnd) to--; else from++; }
++      if (to - from === 1 && size() > max - marker.length - 1) { if (fromEnd) to = from; else from = to; }   // the one block left is itself too long
++      const trim = s => s.replace(/^\n+|\n+$/g, '');
++      const movedUnits = fromEnd ? strs.slice(to) : strs.slice(0, from);
++      const moved = trim(movedUnits.join('\n'));
++      if (!moved) return null;
++      const kept = trim(strs.slice(from, to).join('\n'));
++      return { kept: fromEnd ? (kept ? kept + '\n' : '') + marker : marker + (kept ? '\n' + kept : ''), moved, count: movedUnits.filter(s => s.trim()).length, marker };
++    }
+     // ---- Project memory (STATUS 203): rules, decisions and facts that hold for every chat of a project, kept with the project (projects.json `memory`), put in the
+     // system prompt of each of its chats and changed by the model with project_memory or by the user in the project's Edit dialog.  A chat keeps the copy it started
+     // with (like frozenMemory), so a change mid-chat does not change the start of the prompt and make the server read the whole conversation again.
+@@ -3111,7 +3139,10 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+       const a = args || {};
+       const r = notesChange(scratchpad, a, notesPrev, NOTES_MAX);
+       if (r.error) return { name: 'notes', output: r.error, is_error: true };
+-      if (r.overflow) return { name: 'notes', output: notesOverflow(r.overflow, scratchpad.length, typeof a.append === 'string' && typeof a.text !== 'string', hasVault()), is_error: true };
++      const isAppend = typeof a.append === 'string' && typeof a.text !== 'string';
++      // with the vault the part that does not fit goes there (spillNotes, async: executeLocalTool finishes it); a restore that is too long, or no vault, is refused as before
++      if (r.overflow && hasVault() && r.mode !== 'restore' && r.next) return { name: 'notes', spill: { next: r.next, mode: r.mode, wouldBe: r.overflow, now: scratchpad.length, isAppend }, is_error: false };
++      if (r.overflow) return { name: 'notes', output: notesOverflow(r.overflow, scratchpad.length, isAppend, hasVault()), is_error: true };
+       if (r.next === undefined) return { name: 'notes', output: r.output, is_error: false };
+       if (r.next !== scratchpad) { notesPrev = scratchpad; scratchpad = r.next; }
+       renderNotes();
+@@ -3129,6 +3160,30 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+         ? head + ' Put the details in a vault note instead (note_write path="..." text="..."; it can be as long as you need and stays across chats), then keep only the plan and a [[link]] to that note here: send the shortened notes with text.'
+         : head + ' Shorten them (keep the facts you still need) and send them again with text.';
+     }
++    // the notes would pass the limit and the vault is on: the blocks that do not fit are appended to a vault note of this chat, "Notes overflow - <title> <id>" (in the chat's project
++    // folder; the id tail makes the name the chat's own, since a bare name is looked up in every folder and an append would otherwise land in another project's note), the notes keep
++    // the rest and a link line, and the model is told exactly what moved.  If the vault write fails nothing changes and the refusal is the old one.
++    async function spillNotes(r, signal) {
++      const sp = r.spill, when = new Date(), p2 = n => String(n).padStart(2, '0');
++      let title = '';
++      try { title = String(chatTitle(history) || '').replace(/\s+/g, ' ').trim().slice(0, 60); } catch (_) {}
++      const slug = title.replace(/[^\p{L}\p{N} _()-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40).trim() || 'chat';
++      const idTail = String(currentChatId || '').replace(/[^A-Za-z0-9]/g, '').slice(-4);
++      const name = `Notes overflow - ${slug}${idTail ? ' ' + idTail : ''}`;
++      const refuse = why => ({ name: 'notes', output: notesOverflow(sp.wouldBe, sp.now, sp.isAppend, true) + (why ? ` (Moving the overflow to the vault failed: ${why})` : ''), is_error: true });
++      const plan = notesSplit(sp.next, NOTES_MAX, sp.mode === 'tail', name);
++      if (!plan) return refuse('');
++      const stamp = `${when.getFullYear()}-${p2(when.getMonth() + 1)}-${p2(when.getDate())} ${p2(when.getHours())}:${p2(when.getMinutes())}`;
++      const w = await executeLocalToolRemote('note_write', { path: name, mode: 'append', text: `\n## ${stamp}${title ? ' - ' + title : ''} (moved from the pinned notes)\n${plan.moved}\n` }, signal);
++      if (!w || w.is_error || w.aborted) return refuse(String((w && w.output) || 'no answer').slice(0, 160));
++      notesPrev = scratchpad;
++      scratchpad = plan.kept;
++      renderNotes();
++      saveCurrent();
++      return { name: 'notes', is_error: false, output: `Notes saved (${plan.kept.length} of ${NOTES_MAX} characters). The change would have made them ${sp.wouldBe} characters, so ${plan.moved.length} characters ` +
++        `(the ${sp.mode === 'tail' ? 'last' : 'oldest'} ${plan.count} block${plan.count === 1 ? '' : 's'}) moved to the vault note [[${name}]]; a link line to it is in the notes. Nothing was lost: ` +
++        `read it back with note_read path="${name}" or find it with note_search. Keep the pinned notes to the plan, the decisions and the facts you need now.` };
++    }
+     // the notes at the end of the last message (inside the tool response when it is one): only the tail of the prompt changes when the notes do
+     function withNotes(msgs) {
+       if (!scratchpad.trim() || !msgs.length) return msgs;
+@@ -3455,8 +3510,7 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+         off: 'Thinking: Off',
+         low: 'Thinking: Low',
+         medium: 'Thinking: Medium',
+-        high: 'Thinking: High',
+-        xhigh: 'Thinking: X-High'
++        high: 'Thinking: High'
+       };
+       thinkingLabel.textContent = labels[currentEffort] || 'Thinking: Medium';
+ 
+@@ -3541,6 +3595,92 @@ canvas.spark { width: 100%; height: 64px; display: block; }
+       }[m]));
+     }
+ 
++    // A user message's leading "> ..." lines are a quote (the Quote button writes them): drawn as quote blocks above the message.
++    // A ">" further down the text stays as typed.
++    function userHtml(text) {
++      const lines = String(text).split('\n');
++      const out = [];
++      let quote = null;
++      const flush = () => {
++        if (quote) out.push('<blockquote class="user-quote">' + escapeHtml(quote.join('\n')).replace(/\n/g, '<br>') + '</blockquote>');
++        quote = null;
++      };
++      let i = 0;
++      for (; i < lines.length; i++) {
++        if (lines[i].startsWith('>')) (quote = quote || []).push(lines[i].replace(/^> ?/, ''));
++        else if (lines[i].trim() === '' && (quote || out.length)) flush();
++        else break;
++      }
++      flush();
++      return out.join('') + escapeHtml(lines.slice(i).join('\n')).replace(/\n/g, '<br>');
++    }
++
++    // Quote: select text in a message and a small button appears by the selection; it puts the text in the box as a "> " quote
++    // above what you type (so Retry, the queue and the saved chat carry it as plain text, and the model reads it as a quote).
++    function quoteIntoInput(raw) {
++      const q = String(raw || '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4000);
++      if (!q) return;
++      const block = q.split('\n').map(l => l ? '> ' + l : '>').join('\n');
++      const lines = inputEl.value.split('\n');
++      let end = 0;
++      for (let i = 0; i < lines.length; i++) {            // quotes already at the top stay above the new one
++        if (lines[i].startsWith('>')) end = i + 1;
++        else if (lines[i].trim() !== '') break;
++      }
++      const head = lines.slice(0, end).join('\n');
++      const rest = lines.slice(end).join('\n').replace(/^\n+/, '');
++      inputEl.value = (head ? head + '\n\n' : '') + block + '\n\n' + rest;
++      inputEl.dispatchEvent(new Event('input'));
++      inputEl.focus({ preventScroll: true });
++      inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
++      inputEl.scrollTop = inputEl.scrollHeight;
++    }
++    const quoteBtn = document.createElement('button');
++    quoteBtn.type = 'button';
++    quoteBtn.id = 'quote-btn';
++    quoteBtn.hidden = true;
++    quoteBtn.textContent = '❝ Quote';
++    quoteBtn.title = 'Quote the selected text in your next message';
++    document.body.appendChild(quoteBtn);
++    let quoteText = '';
++    function selectedMessageText() {
++      const sel = window.getSelection();
++      if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
++      const range = sel.getRangeAt(0);
++      const inBubble = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return el && el.closest ? el.closest('#messages .bubble') : null; };
++      if (!inBubble(range.startContainer) || !inBubble(range.endContainer)) return null;   // only text inside messages
++      // the labels of buttons inside the selection (Copy, Retry...) are not part of what was said
++      const labels = new Set([...range.cloneContents().querySelectorAll('button')].map(b => b.textContent.trim()).filter(Boolean));
++      const text = sel.toString().split('\n').filter(l => !labels.has(l.trim())).join('\n').trim();
++      return text ? { text, rect: range.getBoundingClientRect() } : null;
++    }
++    function placeQuoteBtn() {
++      const s = selectedMessageText();
++      if (!s) { quoteBtn.hidden = true; return; }
++      quoteText = s.text;
++      quoteBtn.hidden = false;
++      const w = quoteBtn.offsetWidth, h = quoteBtn.offsetHeight;
++      const x = Math.min(Math.max(8, s.rect.left + s.rect.width / 2 - w / 2), window.innerWidth - w - 8);
++      const above = s.rect.top - h - 8;
++      quoteBtn.style.left = x + 'px';
++      quoteBtn.style.top = (above < 8 ? s.rect.bottom + 8 : above) + 'px';
++    }
++    document.addEventListener('pointerup', e => { if (!quoteBtn.contains(e.target)) setTimeout(placeQuoteBtn, 0); });
++    document.addEventListener('keyup', e => { if (e.shiftKey || (e.key && e.key.startsWith('Arrow'))) placeQuoteBtn(); });
++    document.addEventListener('selectionchange', () => {
++      if (quoteBtn.hidden) return;
++      const sel = window.getSelection();
++      if (!sel || sel.isCollapsed) quoteBtn.hidden = true;
++    });
++    messagesEl.addEventListener('scroll', () => { if (!quoteBtn.hidden) placeQuoteBtn(); }, { passive: true });
++    quoteBtn.addEventListener('mousedown', e => e.preventDefault());   // a click keeps the selection until it is used
++    quoteBtn.addEventListener('click', () => {
++      quoteIntoInput(quoteText);
++      quoteBtn.hidden = true;
++      const sel = window.getSelection();
++      if (sel) sel.removeAllRanges();
++    });
++
+     function copyCodeBlock(btn) {
+       const codeEl = btn.nextElementSibling;
+       const text = codeEl ? (codeEl.innerText || codeEl.textContent || '') : '';
+@@ -4576,7 +4716,7 @@ void main() {
+       return { name: 'recall', output: hits.length ? hits.join('\n') + '\n(read one with recall message=N, start=, end=)' : '', is_error: false, hits: hits.length };
+     }
+     async function executeLocalTool(name, args, signal) {
+-      if (name === 'notes') return runNotesTool(args);
++      if (name === 'notes') { const r = runNotesTool(args); return r.spill ? spillNotes(r, signal) : r; }
+       if (name === 'project_memory') return runProjectMemoryTool(args);
+       if (name === 'extract') return runExtractTool(args, signal);
+       if (name === 'collapse') return runCollapseTool(args);
+@@ -5283,6 +5423,10 @@ void main() {
+ 
+       isGenerating = true;
+       stepBusy = true;
++      // a new run ends an earlier pause: left set, the queue stayed paused through every later reply and was never sent (STATUS 302)
++      queuePaused = false;
++      remoteStopGo = false;
++      renderQueue();
+       // the last run's closing line goes: left up it read as this run's, and a left "Generation stopped by user" made a finished run show as stopped (STATUS 250)
+       if (/^(Completed in|Stopped after|Stopping current step|Generation stopped|Interrupted to send|Failed - )/.test(timingInfo.textContent)) timingInfo.textContent = '';
+       sendBtn.textContent = 'Send now';
+@@ -5306,7 +5450,7 @@ void main() {
+       // User Bubble
+       const userRow = document.createElement('div');
+       userRow.className = 'msg-row user';
+-      userRow.innerHTML = `<div class="avatar">U</div><div class="bubble">${escapeHtml(text).replace(/\n/g, '<br>')}${sentFiles.length ? `<div class="att-note">${sentFiles.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : ''}${USER_ACTIONS}</div>`;
++      userRow.innerHTML = `<div class="avatar">U</div><div class="bubble">${userHtml(text)}${sentFiles.length ? `<div class="att-note">${sentFiles.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : ''}${USER_ACTIONS}</div>`;
+       userRow.dataset.h = String(history.length - 1);
+       messagesEl.appendChild(userRow);
+       markNewestUser();
+@@ -6876,7 +7020,7 @@ void main() {
+         const pics = Array.isArray(m.content) ? m.content.filter(p => p.type === 'image_url') : [];
+         const names = [...txt.matchAll(/^File: (.+)$/gm)].map(x => x[1]);
+         const shown = names.length ? txt.slice(txt.lastIndexOf('```') + 3).trim() : txt;
+-        row.innerHTML = `<div class="avatar">U</div><div class="bubble">${escapeHtml(shown).replace(/\n/g, '<br>')}` +
++        row.innerHTML = `<div class="avatar">U</div><div class="bubble">${userHtml(shown)}` +
+           pics.map(p => `<div class="att-note"><img src="${p.image_url.url}" style="max-height:120px;border-radius:0.4rem"></div>`).join('') +
+           (names.length ? `<div class="att-note">${names.map(n => '📎 ' + escapeHtml(n)).join(' &nbsp; ')}</div>` : '') + USER_ACTIONS + '</div>';
+         if (all === history) row.dataset.h = String(idx);
+@@ -7103,7 +7247,10 @@ void main() {
+         body: JSON.stringify(Object.assign({ req: ev.req, ok }, extra || {})) }).catch(() => {});
+       try {
+         if (ev.action === 'stop') {
+-          if (ev.session && ev.session === currentChatId && (isGenerating || stepBusy)) stopGeneration();
++          if (ev.session && ev.session === currentChatId && (isGenerating || stepBusy)) {
++            remoteStopGo = true; // a Stop from the phone goes on to what the phone queued (it has no Resume); one pressed here pauses
++            stopGeneration();
++          }
+           return ack(true, { session: ev.session });
+         }
+         if (ev.action !== 'send') return ack(false, { error: 'unknown request' });
+@@ -7113,12 +7260,18 @@ void main() {
+             .map((u, i) => ({ name: 'picture ' + (i + 1), image: u, text: '' })));
+         const text = typeof ev.text === 'string' ? ev.text : '';
+         if (isGenerating || stepBusy) {
+-          // busy in the same chat: queued, sent when the reply ends (what typing here does);
++          // busy in the same chat: steer, exactly like typing here (5412): the current step is
++          // stopped and the message goes next; a cancelable "Sending next" card already shows it
+           // busy in another chat: refused rather than interrupting work the phone cannot see
+           if (ev.session && ev.session === currentChatId) {
+-            sendQueue.push({ text, atts });
+-            renderQueue();
+-            return ack(true, { session: currentChatId, queued: true });
++            // (an empty "continue" does not steer: the run it asks for is the one going, and an empty entry would stall the queue)
++            if (text || atts.length) {
++              if (interruptPending) { interruptPending.text = [interruptPending.text, text].filter(Boolean).join('\n'); interruptPending.atts.push(...atts); }
++              else interruptPending = { text, atts };
++              renderQueue();
++              if (currentAbortController) currentAbortController.abort();
++            }
++            return ack(true, { session: currentChatId, steering: !!(text || atts.length) });
+           }
+           return ack(false, { error: 'The PC is busy with another chat right now. Try again when it finishes.' });
+         }
+@@ -7131,7 +7284,15 @@ void main() {
+           await openChat(ev.session, { keepView: true });
+           if (currentChatId !== ev.session) return ack(false, { error: 'That chat could not be opened on the PC.' });
+         }
+-        if (typeof ev.effort === 'string' && ['off', 'low', 'medium', 'high', 'xhigh'].includes(ev.effort) && ev.effort !== currentEffort) selectEffort(ev.effort);
++        // a phone still offering X-High (the Android app is older than this menu) gets High on the PC, which no longer has it
++        const wantEffort = ev.effort === 'xhigh' ? 'high' : ev.effort;
++        if (typeof wantEffort === 'string' && ['off', 'low', 'medium', 'high'].includes(wantEffort) && wantEffort !== currentEffort) selectEffort(wantEffort);
++        // messages still waiting here (a paused queue; the phone has no Resume): the new one joins the end and the oldest goes now
++        if (sendQueue.length && (text || atts.length)) {
++          sendQueue.push({ text, atts });
++          ack(true, { session: currentChatId, queued: true });
++          return runQueue(true);
++        }
+         attachments.splice(0, attachments.length, ...atts);
+         renderTray();
+         inputEl.value = text;
+@@ -8069,6 +8230,7 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
+     // ---- queued messages: typed while a reply is being written, sent in order when it ends (each one needs the one before it answered)
+     const sendQueue = [];
+     let queuePaused = false;
++    let remoteStopGo = false;
+     function interruptAndSend(text) {
+       const atts = attachments.splice(0, attachments.length);
+       if (interruptPending) {
+@@ -8119,6 +8281,7 @@ Keep everything from an earlier snapshot that still holds. At most ${SNAPSHOT_MA
+     function resumeQueue() { queuePaused = false; if (!isGenerating) runQueue(true); else renderQueue(); }
+     // after a reply: the next queued message, unless the reply was stopped or failed (then the queue waits for Resume)
+     function runQueue(force) {
++      if (remoteStopGo) { force = true; remoteStopGo = false; }
+       if (!sendQueue.length || isGenerating) { renderQueue(); return; }
+       const t = timingInfo.textContent || '';
+       if (!force && (queuePaused || t.startsWith('Generation stopped') || t.startsWith('Failed'))) { queuePaused = true; renderQueue(); return; }

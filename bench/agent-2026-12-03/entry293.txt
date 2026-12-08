@@ -1,0 +1,45 @@
+
+## 2026-12-06 - 293. Ngram file pre-touch A/B: full 24.4 GiB warm = noise; last-12 GiB warm = -24.9% (n=2, tight)
+
+- Correction to 292's premise: the readpool DEFAULT path is BUFFERED (readpool.rs 40-61,
+  File::open per worker + forward::read_at; the page cache serves repeats); the
+  FILE_FLAG_NO_BUFFERING DirectIoPool is opt-in only (SHADOWZERO_DIRECT_IO=1, 64-77,
+  343-351). Ngram reads therefore DO populate and consult the OS cache - the 284/290
+  bimodality is exactly the cache state of the 24.438 GiB ngram_embedding.safetensors.
+- Test = external pre-touch, vLLM's own Engram/PLE recipe ("read the PLE shard files once
+  after the server has started", docs.vllm.ai/en/latest/features/engram/, STATUS 292).
+  A = fresh capped load -> cold 9,538-tok prompt (STATUS.md[20000:48000], temp 0, 24 tok);
+  B = same load, warm293.py reads the file first, then the identical prompt. Same
+  target-dev exe both arms, A-B-B-A, one server load per session, port 8091 --ctx 65536
+  via tools/run_capped.ps1 44/3, 8081 parked per session and resumed at the end.
+- Full-warm run (ShadowPleWarm293, 8 sessions, wrapperdone 09:20:09, hash ce1d5f5e
+  identical in all): A cold prompt_ms mean 25,074 (21,575/30,456/22,750/25,515) vs B
+  warm-24.4GiB mean 23,062 (22,489/21,679/27,018/21,061) = -8.0% = inside the +-8%
+  wall-noise band: INCONCLUSIVE. pred_ms 1,409 vs 1,473 (+4.4%, noise). The warm read
+  itself: 24.44 GiB in 20.7-22.5 s (~1.16 GiB/s); free RAM after it swung 11.3-33.4 GiB
+  - the whole file cannot stay resident on this 64 GiB PC.
+- Tail-warm run (ShadowPleWarmTail293, B arm = last 12 GiB only, what CAN stay resident):
+  sessions 0-3 LOST to port 8091 (os error 10048 - a stray server from session A0's
+  retry held the port through the retries; harness bug, logged). 4 valid sessions:
+  A cold 15,699.8 / 15,829.8 mean 15,765 vs B warm-12GiB 11,790.3 / 11,880.2 mean
+  11,835 = -24.9%; both arms tight within themselves (~1% spread), beyond the noise
+  band, but n=2 per arm only. pred_ms 416/447 vs 463/423 - no decode penalty. Tail read:
+  12.00 GiB in 11.0 s.
+- Why the TAIL helps, hypothesis (not instrumented): trigram rows are scattered over the
+  whole file by hash, so a 12 GiB warm covers roughly half of random row reads; halving
+  the first prompt's file-read time fits the measured -25%.
+- Cost/benefit NOT measured end-to-end: the pre-touch itself costs ~11 s once, so for a
+  single one-shot request it is a net LOSS; the win is for later requests and later
+  server loads (the OS file cache survives the server process exiting) - untested.
+- 8081 note: this run's final resume failed once (09:49:30) with "cuMemHostAlloc of
+  1073741824 bytes at offset 17179869184 of 24239392768 failed (208)" - free RAM was
+  0.0 GiB at that moment (tail warm + parked-but-resident 8081 + server). 8081 came
+  back healthy on its own: health 200, state ready, busy false, decode 60.7 tok/s
+  verified 11:0x (server restarted 11:01:02).
+- Files: bench/agent-2026-12-03/warm293.py (--tail N variant), ple_warm293.ps1,
+  ple_warmtail293.ps1, queue_tail293.ps1, analyze293a.py, analyze293b.py; results
+  target\bench\pleab285-W{A,B}{0..3}.jsonl (8), pleab285-T{A,B}{4,5,6,7}.jsonl (4);
+  logs target\bench\plewarm293-run.log, plewarmtail293-run.log. All three scheduled
+  tasks deleted. OPEN: re-run tail-warm 4+4 with the port-clash fixed (wait for 8091
+  free between sessions); instrument the row-hit rate to confirm the half-coverage
+  hypothesis; measure the multi-turn + across-restart benefit, which is the real prize.

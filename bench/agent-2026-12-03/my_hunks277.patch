@@ -1,0 +1,139 @@
+diff --git a/crates/shadowzero-serve/src/engine.rs b/crates/shadowzero-serve/src/engine.rs
+index 2a09c66..75d837f 100644
+--- a/crates/shadowzero-serve/src/engine.rs
++++ b/crates/shadowzero-serve/src/engine.rs
+@@ -2398,0 +2438,16 @@ fn fit_context(
++    // STATUS 277: carry file state across folds (Pi keeps <read-files>/<modified-files> lists across
++    // compactions; our fold kept only tool NAMES, so after a fold the agent could not say which files
++    // it had read or edited). Paths come from the folded turns' tool-call arguments and outlive the
++    // 12-bullet cap that drops the bullets naming them. Bounded FIFO (12 each), no LLM. Off: SHADOWZERO_FOLD_FILES=0.
++    let fold_files_on = !std::env::var("SHADOWZERO_FOLD_FILES").map(|v| v.trim() == "0").unwrap_or(false);
++    let mut fold_read: Vec<String> = Vec::new();
++    let mut fold_mod: Vec<String> = Vec::new();
++    let mut fold_touch = |list: &mut Vec<String>, p: &str| {
++        if let Some(i) = list.iter().position(|x| x == p) {
++            list.remove(i);
++        }
++        list.push(p.to_string());
++        if list.len() > 12 {
++            list.remove(0);
++        }
++    };
+diff --git a/crates/shadowzero-serve/src/engine.rs b/crates/shadowzero-serve/src/engine.rs
+index 2a09c66..75d837f 100644
+--- a/crates/shadowzero-serve/src/engine.rs
++++ b/crates/shadowzero-serve/src/engine.rs
+@@ -2438,0 +2494,15 @@ fn fit_context(
++                        // STATUS 277: harvest the `path` argument of file-touching calls into the
++                        // carried lists (grep/glob take a folder not a file, note_*/memory_* are not
++                        // workspace files, cmd has no path - all left out).
++                        if fold_files_on {
++                            if let Some((_, p)) = tc.arguments.iter().find(|(k, _)| k == "path") {
++                                let p = p.trim();
++                                if !p.is_empty() {
++                                    match tc.name.as_str() {
++                                        "edit_file" | "write_file" | "replace_lines" => fold_touch(&mut fold_mod, p),
++                                        "read_file" => fold_touch(&mut fold_read, p),
++                                        _ => {}
++                                    }
++                                }
++                            }
++                        }
+diff --git a/crates/shadowzero-serve/src/engine.rs b/crates/shadowzero-serve/src/engine.rs
+index 2a09c66..75d837f 100644
+--- a/crates/shadowzero-serve/src/engine.rs
++++ b/crates/shadowzero-serve/src/engine.rs
+@@ -2470,0 +2541,11 @@ fn fit_context(
++                // STATUS 277: the carried file lists sit above the bullets so they survive even when
++                // the 12-bullet cap drops the turns that named them (the paths themselves are short).
++                let mut files_note = String::new();
++                if fold_files_on && !(fold_read.is_empty() && fold_mod.is_empty()) {
++                    if !fold_read.is_empty() {
++                        files_note.push_str(&format!("Files read: {}\n", fold_read.join(", ")));
++                    }
++                    if !fold_mod.is_empty() {
++                        files_note.push_str(&format!("Files modified: {}\n", fold_mod.join(", ")));
++                    }
++                }
+diff --git a/crates/shadowzero-serve/src/engine.rs b/crates/shadowzero-serve/src/engine.rs
+index 2a09c66..75d837f 100644
+--- a/crates/shadowzero-serve/src/engine.rs
++++ b/crates/shadowzero-serve/src/engine.rs
+@@ -2472 +2553 @@ fn fit_context(
+-                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{}\n\n[Current message]\n{raw_user}",
++                    "[Earlier conversation summary — {compacted_turns} earlier turn(s) compacted to fit context window]\n{files_note}{}\n\n[Current message]\n{raw_user}",
+diff --git a/crates/shadowzero-serve/src/engine.rs b/crates/shadowzero-serve/src/engine.rs
+index 2a09c66..75d837f 100644
+--- a/crates/shadowzero-serve/src/engine.rs
++++ b/crates/shadowzero-serve/src/engine.rs
+@@ -4571,0 +4693,57 @@ OUTPUT{k} {}
++    #[test]
++    fn fit_context_fold_carries_file_lists_and_off_switch() {
++        let opts = Options::default();
++        let mut msgs = vec![Message::new(Role::System, "You are ShadowZero.")];
++        // 8 turn groups: each = user + assistant with a read_file, an edit_file and a cmd call + a tool result
++        for i in 0..8 {
++            msgs.push(Message::new(Role::User, &format!("TASK{i}: do the thing with file {i}")));
++            let mut a = Message::new(Role::Assistant, "working on it");
++            a.tool_calls = vec![
++                shadowzero_model::chat::ToolCall {
++                    name: "read_file".into(),
++                    arguments: vec![("path".into(), format!("crates/f{i}.rs"))],
++                },
++                shadowzero_model::chat::ToolCall {
++                    name: "edit_file".into(),
++                    arguments: vec![
++                        ("path".into(), format!("crates/g{i}.rs")),
++                        ("oldText".into(), "x".into()),
++                    ],
++                },
++                shadowzero_model::chat::ToolCall {
++                    name: "cmd".into(),
++                    arguments: vec![("command".into(), "dir".into())],
++                },
++            ];
++            msgs.push(a);
++            msgs.push(Message::new(Role::Tool, &format!("{}", "y ".repeat(450))));
++        }
++        let cap = 3600;
++        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
++            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
++        })
++        .unwrap();
++        assert!(compacted > 0, "the fold must have run");
++        let summary = fit
++            .iter()
++            .find(|m| m.content.starts_with("[Earlier conversation summary"))
++            .expect("rolling summary must be injected");
++        // STATUS 277: the carried lists name every path the folded turns touched
++        assert!(summary.content.contains("Files read: crates/f0.rs"), "{}", summary.content);
++        assert!(summary.content.contains("Files modified: crates/g0.rs"), "{}", summary.content);
++        // the off switch (SHADOWZERO_FOLD_FILES=0) leaves the lists out, everything else unchanged
++        std::env::set_var("SHADOWZERO_FOLD_FILES", "0");
++        let (off, _, _) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, &mut |m, _| {
++            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
++        })
++        .unwrap();
++        std::env::remove_var("SHADOWZERO_FOLD_FILES");
++        let off_summary = off
++            .iter()
++            .find(|m| m.content.starts_with("[Earlier conversation summary"))
++            .expect("rolling summary still injected with the switch off");
++        assert!(!off_summary.content.contains("Files read:"), "{}", off_summary.content);
++        assert!(!off_summary.content.contains("Files modified:"), "{}", off_summary.content);
++        assert!(off_summary.content.contains("Turn 1"), "bullets must stay with the switch off");
++    }
++
+
+diff --git a/docs/USAGE.md b/docs/USAGE.md
+index 7686571..aaedd77 100644
+--- a/docs/USAGE.md
++++ b/docs/USAGE.md
+@@ -150,0 +153 @@ Defaults are right for normal use; these are for measurement and diagnosis.
++| `SHADOWZERO_FOLD_FILES=0` | `shadowzero serve` stops carrying the file paths the folded-away turns touched (`read_file` reads, `edit_file`/`write_file`/`replace_lines` writes, newest first, 12 each) into the rolling summary's `Files read:`/`Files modified:` lines when old turns are compacted (STATUS 277); the bullets and everything else are unchanged (default on) |
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -2180,0 +2181,2 @@
++
++- **2026-12-03 (277): File state carried across folds (borrow from Pi, [[Agent runtime borrow ideas]] #3).** When `fit_context` folds the oldest turns into the rolling summary (Stage 2), the summary kept only the tool *names*, so after a fold the agent could not say which files it had read or edited and re-read them. Pi's compaction keeps `<read-files>`/`<modified-files>` lists across compaction for exactly this. Now the folded turns' tool-call `path` arguments are harvested (`read_file` reads; `edit_file`/`write_file`/`replace_lines` writes; grep/glob/note_*/cmd left out) into two bounded FIFO lists (12 each, newest last) injected as `Files read:` / `Files modified:` lines **above** the bullets in the summary header, so they survive even when the 12-bullet cap drops the turns that named them (engine.rs 2438-2453 lists+`fold_touch`, 2491-2509 harvest in the fold's Assistant arm, 2541-2555 injection). Mechanical, no LLM call. Off switch `SHADOWZERO_FOLD_FILES=0` (default on; with it off the summary is byte-identical to before). New test `fit_context_fold_carries_file_lists_and_off_switch` (engine.rs 4693-4750) asserts the paths appear in the summary and vanish with the switch off while the bullets stay; `CARGO_TARGET_DIR=target-dev cargo test --release -p shadowzero-serve --lib` = **150 passed, 0 failed** (the existing fold test passes unchanged). USAGE.md documents the switch. **Not measured live**: the running exe serves the old page and holds the release lock; the lists only show up in chats long enough to fold (this chat folds at ~60k tokens). Open: whether 12 paths is the right cap, and whether `search`/`grep` folder paths should join the list.
