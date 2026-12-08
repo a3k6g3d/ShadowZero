@@ -1,0 +1,22 @@
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -2800,0 +2801,18 @@
++### 312 — 2026-12-08: RAM-tier residency A/B on the bench server (`--ram-tier-gib 0` vs `16`) — the pinned RAM tier is worth +15% decode on the fair pair, +47% against a cold file cache
++
++The lever 311 pointed at (tier residency, not eviction order) tested directly. Wrapper `bench/agent-2026-12-08/route_ab312.ps1` (scheduled task ShadowRoute312, deleted after), four arms each on a FRESH capped server (run_capped -CapGiB 44 -FloorGiB 2, `--ctx 65536 --ram-floor-gib 3`, target-dev exe stamp 12/7 17:48), interleaved A(tier 0) B(tier 16) A B, client `tools/kv_ram_client.py 8091 60000 2` twice per arm (same traffic as 311: 2x ~20k-token prompts + 4 short), 8081 parked and re-parked before every client run, `/v1/status` tiers logged per arm, 8091 parked before /shutdown. wrapperdone 10:47:58, all four servers exit 0.
++
++| arm | tier | VRAM-slot hits | misses served | file wait/step | decode (status) |
++|---|---|---|---|---|---|
++| A0 | 0 | 88.3% | 0 RAM / 282,262 file | 625.1 ms | 34.7 tok/s |
++| B16 | 16 GiB, 11,277 experts pinned, filled 16.7 s | 88.6% | 144,820 RAM / 139,283 file | 242.5 ms | 50.9 tok/s |
++| A1 | 0 | 88.4% | 0 RAM / 283,219 file | 407.2 ms | 42.6 tok/s |
++| B2 | 16 GiB, same 11,277 pinned | 88.9% | 145,882 RAM / 139,041 file | 283.7 ms | 49.0 tok/s |
++
++Pair deltas: A0→B16 +46.8% decode; A1→B2 +15.1%. Mean A 38.6 vs B 49.9 = +29.3%. The honest number is the second pair: A1 ran after three arms had warmed the OS file cache, so A0's 34.7 is inflated-loss (cold cache); the +15% A1→B2 pair is the tier's real gain, and it matches the live server's own choice (auto-sizing gives 8081 a 19–22.5 GiB tier, main.rs:957 tier_for_available, 45 GiB cap; the 45-GiB measurement in main.rs's comment said -23% on a 3k prompt, no loss on 15k or decode — consistent with what we see: prompts are NOT faster with the tier, decode is).
++
++Mechanism visible in the counters: with the tier, file misses drop ~half (283k→139k) and host file wait per step falls 407→284 ms (625→243 cold); verify passes speed up 48.6→44.3 ms (file part 16.7→10.7 ms). Host time in kernel launches goes UP with the tier (68→89 ms/step, pinned copies issued) but decode still wins. VRAM-slot hit rate barely moves (88.4→88.9%) — the tier feeds the slots better, it does not make them hit more. Client-side decode matched: A0 28-30 tok/s, B16 45-47, A1 43-47, B2 43-45; prompt tok/s unchanged-to-worse with the tier (A warm 416-476, B 449-773 — noise-dominated, no prompt win claimed).
++
++Offline prior-pinned sizing sim (`bench/agent-2026-12-08/cache_sim312.py`, route311 trace + `profiles/routing-code-agent.shrc` SHRC prior, target/bench/cache_sim312.txt): pinning top-count experts INSIDE the 3,291 VRAM slots SHRINKS hits — frac 0.12 = 65.5%, 0.25 = 63.7%, 0.50 = 58.9%, 1.00 = 29.5% vs all-LRU 66.9%. So a prior-pinned set belongs in the RAM tier (where it costs nothing from the LRU), which is exactly the live layout; pinning inside VRAM is a cost. Fixed StopIteration in the sim's victim pick (transient miss when every LRU entry belongs to the current token — served transiently, as the engine copies it for that token).
++
++Not measured / caveats: single machine state, one traffic mix; B arms' 16 GiB is below the live auto tier (19-22.5 GiB) so the real production gap to no-tier may be larger than +15% but was not swept; RAM pressure during the run made the LIVE 8081's pinned allocator print CUDA 208 refusals (cuMemHostAlloc 1 GiB at 2.2-2.5 GiB available vs its 3.5 GiB floor, pinned.rs headroom) while the bench server held RAM — the launcher restarted 8081 at 10:59 and its tier refilled healthy (16,384 experts, 22.57 GiB pinned in 20.0 s, misses 430,527 from RAM, 0 from the file, ready/idle since); the bench itself never hit the FloorGiB kill (min available stayed above 2). Conclusion: keep the auto tier default; the knob `--ram-tier-gib` works as designed; no code change.
