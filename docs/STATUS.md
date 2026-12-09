@@ -3053,3 +3053,34 @@ NOT measured: steady decode/prefill on this build (no A-B-B-A pair against the
 12-07 exe); web_search through the running server end-to-end. Open: the two
 flaky engine tests (fold m6770-era, a_thinking_reply_is_left_room 320 gate) -
 both pass alone and on re-run; not root-caused.
+## 322 - 2026-12-09 11:40 - Downloaded and verified an uncensored Qwen4 EXL3 pack for a future second model (no loader work yet)
+User asked about fine-tuning and uncensoring our model family. A fine-tune on this PC is
+infeasible (Unsloth's own recipe for this family peaks 82.8 GiB VRAM on a 96 GB card,
+needs the 115 GiB BF16 checkpoint; our whole PC has 28 GiB VRAM / 64 GB RAM), and no
+free GPU tier (Colab/Kaggle/Lightning free = 16-24 GB T4/L4 class) covers it - so the
+cheapest uncensored step is a published quantization. Downloaded
+catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw (Apache-2.0) to
+J:\Models\Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw: 20 files, 31,504,755,124 B
+(29.34 GiB) in 614 s at 48.9 MiB/s via tools/run-capable scheduled task
+(bench\agent-2026-12-09\dl_qwen4_wrapper.ps1 -> dl_qwen4_uncensored.py,
+log target\bench\dl_qwen4_uncensored.log; task ShadowQwen4DL deleted after).
+Contents: 3 EXL3 shards (8,289,478,385 + 8,589,047,401 + 3,993,429,741 B),
+ngram_embedding.safetensors 10,560,262,040 B, quantization_config.json 40,520,046 B,
+tokenizer.json 13,305,274 B, tiktoken.model 4,827,458 B, chat_template.jinja 11,670 B,
+config.json 4,809 B + the HF helper scripts. Card claims: 4.08 bpw (experts 4-bit,
+trunk/head 6-bit, MTP 4-bit), 0/30 hard refusals vs 30/30 stock (20 soft deflections),
+19.8 GB VRAM @ 8k ctx on one 24 GB card at 80 t/s prose with -ngr; the author measured
+no KL parity. VERIFIED 20/20 files against the hashes the download cache recorded
+(verify_qwen4_final.ps1 + verify_qwen4_blob.ps1, bench\agent-2026-12-09\): the 8 LFS
+files match their SHA256 content hashes (all 4 weight files, index, quant config,
+tokenizer, tiktoken), the 12 regular files match their git blob SHA1
+(sha1 of "blob {size}\0" + bytes) - bad=0. Sizes match the repo tree exactly;
+0 .incomplete files. J: free 242,219,520,000 B after.
+NOT done: ShadowZero cannot load this pack yet - the loader knows only the qwen35next
+default / qwen4exp writer keys (forward.rs:72-77, exl3_model.rs:316) and chat.rs:216
+only has the Qwen3.5 template; this pack is Qwen4MoeForConditionalGeneration with a
+tiktoken tokenizer, a ngram/engram table and a different chat template. Neither
+exllamav3 (needs a CUDA torch; this PC has torch 2.11.0+cpu) nor our loader was run
+on it. NOT measured: quality, speed, or whether it fits our RAM envelope here.
+Open: decide whether teaching the loader this arch is worth it, or whether the pack
+stays as a reference download.
