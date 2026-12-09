@@ -2988,3 +2988,39 @@ NOT measured: web_search through the live ladder (the search rung is exercised
 by unit tests only, DDG still answers 200 direct); a cold-start decode number
 on the new exe was not taken (status shows 24.8 tok/s warm-up right after
 load, not a steady measurement).
+## 320 — 2026-12-09 — the default persona now carries the reporting discipline
+Two sentences added to DEFAULT_PERSONA (crates/shadowzero-serve/src/ui.rs:1983),
+from what this project's evidence log keeps needing:
+- "when you report work, separate what you actually did and measured from what
+  you left undone or untested, and give numbers instead of adjectives" — the
+  same rule every STATUS entry is written under (measured numbers, what was not
+  measured, losses as plainly as wins) and every finish call must follow;
+- "When you use information from the web, name the page it came from" — today
+  "cite the page" lives only in ENGINE_RULES (ui.rs:1984), which is sent WITH
+  tools on, so a tools-off answer had no citation rule; one line in the persona
+  makes it hold either way.
+The rest of the default is untouched (role adoption, markdown, the user's
+language, think-briefly). ENGINE_RULES and MEDIA_HINT unchanged.
+Cost: the persona plus the tool list is about 960 tokens, roughly 11 s at prompt
+speed (comment near ui.rs:4765); these two sentences add about 45 tokens, so an
+estimated half a second of prompt time per tools-on request. That estimate is
+NOT measured — no fresh prompt timing was taken, and no persona A/B on reply
+quality was run (the STATUS 122 A/B harness could do it, not used here).
+Scope of the change: DEFAULT_PERSONA applies to a NEW persona or a Reset to
+default; a saved custom persona in localStorage wins, and the migration block
+(ui.rs:1987-1998) rewrites legacy copies. The live 8081 window shows the new
+default only after a rebuild plus restart, and only for users who never saved a
+persona. No restart was done for this change.
+Staging: ui.rs carries 23 hunks from other agents (effort menu, KV-quant rows,
+spark canvas, persona modal, notes-overflow, 3-D viewer) — staged ONLY my hunk
+@@ -1988 +1983 @@ (the one-line DEFAULT_PERSONA replacement); the other hunks
+stay in the worktree untouched. docs/STATUS.md is a pure add.
+Gate: cargo test --release -p shadowzero-serve --lib in target-dev (the
+persona lives inside the INDEX_HTML raw string, so compiling the test binary
+is the real check): first run 159 pass 1 FAIL -
+engine::tests::a_thinking_reply_is_left_room_for_its_thinking; the test passed
+run alone and the FULL suite then passed 160 / 0 fail / 9 ignored on a re-run,
+so that failure was flaky in the same shape as the STATUS 319 fold test (two
+flaky engine tests now on record, neither reproduced twice). Not run: the JS in
+a browser (no headless check of the persona modal), no model load, no
+prompt-speed measurement.
