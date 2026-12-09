@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
@@ -35,6 +35,9 @@ struct Config {
     stop_on_quit: bool,
     close_to_tray: bool,
     load_timeout_minutes: u64,
+    /// Extra model folders/files the tray "Model" menu can switch to (in
+    /// addition to the ones found next to the current model).
+    models: Vec<String>,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
             // closing the window quits (and stops the server it started, which holds tens of GiB of pinned RAM); `"closeToTray": true` in desktop.json hides it to the tray instead
             close_to_tray: false,
             load_timeout_minutes: 5,
+            models: Vec::new(),
         }
     }
 }
@@ -60,6 +64,10 @@ impl Default for Config {
 struct State {
     cfg: Config,
     cfg_path: PathBuf,
+    /// The model the server is (re)started with; the tray Model menu and the
+    /// switch_model command change it and restart the server with it.
+    model: Mutex<String>,
+    models: Mutex<Vec<String>>,
     child: Mutex<Option<Child>>,
     started_by_us: AtomicBool,
     quitting: AtomicBool,
@@ -210,8 +218,9 @@ fn start_server(state: &State) {
         log(state, "shadowzero.exe not found");
         return;
     };
-    if !std::path::Path::new(&state.cfg.model_path).exists() {
-        log(state, &format!("model does not exist: {}", state.cfg.model_path));
+    let model = state.model.lock().unwrap().clone();
+    if !std::path::Path::new(&model).exists() {
+        log(state, &format!("model does not exist: {}", model));
         return;
     }
 
@@ -233,7 +242,7 @@ fn start_server(state: &State) {
         Err(_) => Stdio::null(),
     };
 
-    let mut args = vec!["serve".to_string(), state.cfg.model_path.clone()];
+    let mut args = vec!["serve".to_string(), state.model.lock().unwrap().clone()];
     for flag in state.cfg.extra_flags.split_whitespace() {
         args.push(flag.to_string());
     }
@@ -356,6 +365,91 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+/// The models the tray menu offers: the current one first, then any listed
+/// in desktop.json under "models", then every model folder or .gguf found
+/// next to the current model (a folder holding config.json or a
+/// .safetensors.index.json, or a *.gguf file).
+fn model_entries(cfg: &Config, current: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: &str| {
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    };
+    add(current);
+    for m in &cfg.models {
+        if !m.is_empty() {
+            add(m);
+        }
+    }
+    if let Some(dir) = PathBuf::from(current).parent() {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut found: Vec<String> = Vec::new();
+            for e in rd.flatten() {
+                let p = e.path();
+                let is_model = if p.is_dir() {
+                    p.join("config.json").exists() || has_shard_index(&p)
+                } else {
+                    p.extension().map(|x| x.eq_ignore_ascii_case("gguf")).unwrap_or(false)
+                };
+                if is_model {
+                    found.push(p.to_string_lossy().to_string());
+                }
+            }
+            found.sort();
+            for f in found {
+                add(&f);
+            }
+        }
+    }
+    out
+}
+
+fn has_shard_index(dir: &PathBuf) -> bool {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.ends_with(".safetensors.index.json") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Point the launcher at another model: stop the server it started, save the
+/// choice in desktop.json (so the next launch uses it too) and start again,
+/// which shows the loading page until the new model is ready.
+#[tauri::command]
+fn switch_model(app: AppHandle, index: usize) {
+    do_switch_model(&app, index)
+}
+
+fn do_switch_model(app: &AppHandle, index: usize) {
+    let state = app.state::<State>();
+    let chosen = {
+        let models = state.models.lock().unwrap();
+        models.get(index).cloned()
+    };
+    let Some(chosen) = chosen else { return };
+    if chosen == state.model.lock().unwrap().as_str() {
+        return;
+    }
+    log(&state, &format!("switching model to {chosen}"));
+    stop_server(&state);
+    *state.model.lock().unwrap() = chosen.clone();
+    if let Ok(text) = std::fs::read_to_string(&state.cfg_path) {
+        if let Ok(mut v) = text.trim_start_matches('\u{feff}').parse::<serde_json::Value>() {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("modelPath".into(), serde_json::Value::String(chosen.clone()));
+                let _ = std::fs::write(&state.cfg_path, serde_json::to_string_pretty(&v).unwrap_or_default());
+            }
+        }
+    }
+    set_tip(app, "ShadowZero: switching model");
+    open_chat(app);
+}
+
 /// Headless: `shadowzero-ui.exe --headless` (the "ShadowZero (server only)" Start menu entry). No window and no chat page: it starts the same server
 /// (same desktop.json, port 8081 by default), keeps the tray icon (tooltip = server state; menu = open the chat in the browser, restart, log, quit),
 /// and stops the server on Quit. For pointing another harness (Hermes, pi, ...) at http://127.0.0.1:8081/v1.
@@ -380,6 +474,8 @@ fn main() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
         .manage(State {
+            model: Mutex::new(cfg.model_path.clone()),
+            models: Mutex::new(model_entries(&cfg, &cfg.model_path)),
             cfg,
             cfg_path,
             child: Mutex::new(None),
@@ -387,7 +483,7 @@ fn main() {
             quitting: AtomicBool::new(false),
             generation: AtomicU64::new(0),
         })
-        .invoke_handler(tauri::generate_handler![retry, open_log, quit_app])
+        .invoke_handler(tauri::generate_handler![retry, open_log, quit_app, switch_model])
         .setup(move |app| {
             let handle = app.handle().clone();
             let allowed = origin.clone();
@@ -419,8 +515,24 @@ fn main() {
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&show, &restart, &sep1, &log_item, &settings, &sep2, &quit])?;
+            // The "Change Model" submenu: one entry per discovered model,
+            // the current one marked with a dot.
+            let entries = app.state::<State>().models.lock().unwrap().clone();
+            let current = app.state::<State>().model.lock().unwrap().clone();
+            log(&app.state::<State>(), &format!("Change Model menu: {} entries; current {}", entries.len(), current));
+            let mut model_items = Vec::new();
+            for (i, m) in entries.iter().enumerate() {
+                let stem = PathBuf::from(m).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| m.clone());
+                let label = if m == &current { format!("• {stem}") } else { stem };
+                model_items.push(MenuItem::with_id(app, format!("model::{i}"), label, true, None::<&str>)?);
+            }
+            if model_items.is_empty() {
+                model_items.push(MenuItem::with_id(app, "model::none", "(no models found)", false, None::<&str>)?);
+            }
+            let model_refs: Vec<&dyn IsMenuItem<_>> = model_items.iter().map(|m| m as &dyn IsMenuItem<_>).collect();
+            let model_menu = Submenu::with_items(app, "Change Model", true, &model_refs)?;
 
+            let menu = Menu::with_items(app, &[&show, &restart, &sep1, &model_menu, &log_item, &settings, &sep2, &quit])?;
             let mut tray = TrayIconBuilder::with_id("shadowzero")
                 .tooltip(if headless { "ShadowZero server (no window)" } else { "ShadowZero" })
                 .menu(&menu)
@@ -436,6 +548,11 @@ fn main() {
                             }
                             open_chat(&app);
                         });
+                    }
+                    id if id.starts_with("model::") => {
+                        let idx = id["model::".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                        let app = app.clone();
+                        std::thread::spawn(move || switch_model(app, idx));
                     }
                     "log" => {
                         let state = app.state::<State>();
