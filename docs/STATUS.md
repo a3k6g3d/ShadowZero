@@ -3024,3 +3024,32 @@ so that failure was flaky in the same shape as the STATUS 319 fold test (two
 flaky engine tests now on record, neither reproduced twice). Not run: the JS in
 a browser (no headless check of the persona modal), no model load, no
 prompt-speed measurement.
+## 321 (2026-12-09, morning) - the live 8081 now runs the 318/320 code; restart record
+The 319 restart built the ladder + GitHub file-list recovery (318) into
+target\release, but the persona change (320) landed after it. Restarted 09:34 so
+the live server carries both. Record (target\bench\restart320.log):
+- Gate before touching target\release: full workspace build in target-dev
+  Finished 21.39 s; cargo test --release -p shadowzero-serve --lib 160 pass
+  0 fail 9 ignored; -p shadowzero-model --lib 40/0; -p shadowzero-cuda --lib
+  24/0. Ran as scheduled task ShadowRestart320 (created, run, DELETED).
+- Stopped launcher 25380 and the server via POST /shutdown; free RAM 50.8 GiB.
+- Default-target cargo build --release Finished 0.57 s (tree already fresh):
+  shadowzero.exe stamp 12/9/2026 09:29:35, 11,368,960 B; shadowzero-ui.exe
+  unchanged 12/5 20:00, 9,815,552 B (not rebuilt - launcher untouched).
+- Launcher pid 24148 started 09:34:59; /health 200 at 09:35:59; /v1/status
+  ready busy:false 09:36:10: load_s 54.5, n_ctx 65536, model
+  Lygodactylus-Qwen3.8-Flash-Next (mixD18), RAM tier 16,384 experts
+  22.57 GiB pinned filled 24.9 s, VRAM 12,549 slots x 1.51 MiB = 18.53 GiB,
+  1,513,860 hits / 58 misses = 100.0%, 0 experts from file, available_ram
+  23.1 GiB. Server pid 24612.
+- The 24.95 tok/s decode in that status line is the warm-up figure, NOT a
+  steady measurement - no A/B was run against the previous exe.
+- Verified from this chat after the task deleted itself: /health 200, and the
+  served page contains both new persona sentences ("give numbers instead of
+  adjectives", "name the page it came from"). The 318 end-to-end fetch test
+  (d3dkmddt -> d3dkmdt recovery) was verified on the 319 build; the ladder,
+  recovery and persona are all in this build (HEAD 2080bdb pushed).
+NOT measured: steady decode/prefill on this build (no A-B-B-A pair against the
+12-07 exe); web_search through the running server end-to-end. Open: the two
+flaky engine tests (fold m6770-era, a_thinking_reply_is_left_room 320 gate) -
+both pass alone and on re-run; not root-caused.
