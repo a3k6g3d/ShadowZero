@@ -2953,3 +2953,38 @@ measured: end-to-end through the live 8081 server, which still runs the 12-07
 exe (neither the 316 ladder default nor this rung is in it yet); no restart was
 done for this. `USAGE.md` rows for both rungs and the `web_fetch` tool
 description in `orchestrator.rs` now say what the ladder does.
+## 319 — 2026-12-09 — the web ladder runs live: release rebuilt, 8081 restarted on it, verified end to end
+The reboot at 07:59 was Windows Update, not us: TrustedInstaller initiated a
+planned RESTART at 03:17 ("Operating System: Upgrade (Planned)", 0x80020003)
+after MoUsoCoreWorker logged "Service pack (Planned)"; the Insider Quality
+Update 26320.10137 installed at 08:01; Kernel-Boot 1074 says the last shutdown
+succeeded; no minidump, no MEMORY.DMP, zero WHEA events. (why_reboot318{,b}.ps1,
+bench\agent-2026-12-08\)
+Gate before touching the live exe: full workspace builds clean in target-dev
+(41.7 s); lib tests -p shadowzero-serve 160/0 (9 ignored), -p shadowzero-model
+40/0, -p shadowzero-cuda 24/0. One engine fold test failed in the first batch
+run and passed alone and on the re-run: flaky, not a build fault.
+Restart (restart318.ps1, task ShadowRestart318, deleted after): launcher
+stopped first, POST /shutdown, both procs gone, then cargo build --release in
+the DEFAULT target dir (31.5 s, exit 0) — shadowzero.exe stamp 12/9 08:29,
+11,368,960 B (was 12/7 13:25). The launcher respawned the server with the
+unchanged desktop.json flags; health 200 after 75 s, ready: RAM tier 16,384
+experts 22.57 GiB filled 26.0 s, VRAM 12,549 slots 18.53 GiB 100.0% hits
+(1,554,497/1,554,555), 0 file misses, free RAM 21.9 GiB. server pid 18384,
+launcher pid 932. This exe carries STATUS 316 (ladder default for fetch AND
+search) and 318 (GitHub file-list recovery).
+End to end through the live server, from inside this chat (my own web_fetch):
+the screenshot's wrong URL
+raw.githubusercontent.com/MicrosoftDocs/windows-driver-docs-ddi/staging/wdk-ddi-src/content/d3dkmddt/ne-d3dkmddt-_d3dkmddt_monitor_source_mode_preference.md
+now answers
+"MicrosoftDocs/windows-driver-docs-ddi's file list has no such file; the closest names are
+.../HEAD/wdk-ddi-src/content/d3dkmdt/ns-d3dkmdt-_d3dkmdt_monitor_source_mode.md,
+.../ne-d3dkmdt-_d3dkmdt_mode_preference.md, .../ne-d3dkmdt-_d3dkmdt_vidpn_source_mode_type.md
+- fetch one of those"
+and fetching the offered .../HEAD/wdk-ddi-src/content/d3dkmdt/ne-d3dkmdt-_d3dkmdt_mode_preference.md
+returns the real page (2,858 chars). The recovery rung works on the live
+server, not only in the ignored tests.
+NOT measured: web_search through the live ladder (the search rung is exercised
+by unit tests only, DDG still answers 200 direct); a cold-start decode number
+on the new exe was not taken (status shows 24.8 tok/s warm-up right after
+load, not a steady measurement).
