@@ -10,7 +10,7 @@ function grab(name) {
   for (; k < ui.length; k++) { if (ui[k] === '{') d++; else if (ui[k] === '}') { d--; if (d === 0) break; } }
   return ui.slice(i, k + 1);
 }
-const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'notesChange', 'notesSplit', 'spillNotes', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessagesH', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'unclosedNextParam', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools', 'chatTitle', 'saveCurrent'];
+const names = ['finishHasDecline', 'finishCardHtml', 'finishJsonArray', 'finishLooseLine', 'pairAddressesHtml', 'hasVault', 'notesOverflow', 'finishItemText', 'finishItems', 'parseFinish', 'readOnlyStreak', 'treadmillNote', 'cleanToolTags', 'strayToolReply', 'notesChange', 'notesSplit', 'spillNotes', 'runNotesTool', 'withNotes', 'recallMessages', 'buildContextMessagesH', 'buildContextMessages', 'findToolCallSpans', 'parseToolCallsFromText', 'unclosedNextParam', 'hasMalformedToolCall', 'stripToolCalls', 'messageText', 'unwrapToolResponse', 'latestDecodeSpeed', 'formatCtxUsage', 'classifyEmptyStop', 'unfinishedTurnNudge', 'parseSessionsList', 'shouldAutoRollover', 'buildRolloverPrompt', 'renderMediaCardsHtml', 'toolKind', 'toolStep', 'toolDetailHtml', 'toolCardHtml', 'toolGroupText', 'toolGroupHtml', 'executeLocalTool', 'executeLocalToolRemote', 'sortChatsNewestFirst', 'partitionProjectChats', 'archiveOlderKeepCount', 'resolveInitialRestore', 'filterRequestTools', 'chatTitle', 'saveCurrent'];
 function grabConst(name) {
   const i = ui.indexOf('const ' + name + ' =');
   if (i < 0) throw new Error('no ' + name);
@@ -65,7 +65,7 @@ const factory = new Function('state', `
   const liveClient = 'page-test';   // x-shadow-client header id (ui.rs 6364)
   const foldTurns = () => {}, pinFromHistory = () => {};   // page-side adopt hooks (ui.rs 4588, 3412)
   ${src}
-  return { finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, notesSplit, spillNotes, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, saveCurrent, getHistory: () => history, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; }, getChats: () => chats, getChatId: () => currentChatId, setChatId: v => { currentChatId = v; }, setEpoch: v => { chatEpoch = v; }, setBusy: (g, b) => { isGenerating = g; stepBusy = b; } };
+  return { cleanToolTags, strayToolReply, finishHasDecline, finishCardHtml, finishJsonArray, finishLooseLine, pairAddressesHtml, hasVault, notesOverflow, notesSplit, spillNotes, toolStep, toolKind, toolGroupText, setTools: v => { availableTools = v; }, finishItemText, finishItems, parseFinish, readOnlyStreak, treadmillNote, runNotesTool, withNotes, recallMessages, buildContextMessages, parseToolCallsFromText, stripToolCalls, latestDecodeSpeed, formatCtxUsage, classifyEmptyStop, unfinishedTurnNudge, parseSessionsList, shouldAutoRollover, buildRolloverPrompt, renderMediaCardsHtml, toolGroupHtml, executeLocalTool, executeLocalToolRemote, sortChatsNewestFirst, partitionProjectChats, archiveOlderKeepCount, resolveInitialRestore, filterRequestTools, saveCurrent, getHistory: () => history, getNotes: () => scratchpad, setNotes: v => { scratchpad = v; }, getChats: () => chats, getChatId: () => currentChatId, setChatId: v => { currentChatId = v; }, setEpoch: v => { chatEpoch = v; }, setBusy: (g, b) => { isGenerating = g; stepBusy = b; } };
 `);
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok:  ', m); };
@@ -452,6 +452,35 @@ ok(ui.includes('id="pc-control-banner" role="status" aria-live="polite" hidden')
 
   console.log(fails ? `${fails} FAILED` : 'all passed');
   process.exit(fails ? 1 : 0);
+  // a tool call without its opening tags (STATUS 330): made-up text in the shapes seen in a saved chat
+  {
+    const run = { toolsEnabled: true, finishActive: false, loopTurns: 3, cutOff: false, autoNudges: 0 };
+    const kind = raw => tm.unfinishedTurnNudge(raw, raw, run)?.kind || null;
+    const head = '[Your notes so far - pinned, never shortened; change them with the notes tool]\n(More of these notes are in the vault: [[Overflow 1]])\n';
+    const body = '<parameter name="append">\nfact one\n</parameter>\n</function>';
+    const s1 = 'Checking the next thing:\n' + head + body, s2 = s1 + '\n</tool_call>';
+    ok(kind(s1) === 'missing_open_tags' && kind(s2) === 'missing_open_tags', 'a notes call without its opening tags is retried, with or without </tool_call>');
+    ok(tm.strayToolReply(s2) === 'Checking the next thing:\nfact one', 'its tags, the copied header and the vault line come out; the words stay');
+    ok(kind('Saving.\n<parameter=append>\nfact\n</parameter>\n</function>\n</tool_call>') === 'missing_open_tags', 'the page\'s own tag style without <function= is retried too');
+    ok(kind('The format ends like this:\n```\n</function>\n</tool_call>\n```') === null, 'closing tags inside a code fence are not a broken call');
+    ok(kind('Close it with `</tool_call>` and that is all.') === null, 'a tag named in a sentence is not a broken call');
+    ok(tm.strayToolReply('<tool_call>\n<function=notes>\n<parameter=append>\nx\n</parameter>\n</function>\n</tool_call>') === null, 'a well-formed call is left alone');
+    const twice = tm.parseToolCallsFromText('<tool_call>\n<function=notes>\n<parameter=append>\n<parameter name="append">\nfact two\n</parameter>\n</function>\n</tool_call>');
+    ok(twice.length === 1 && twice[0].arguments.append === 'fact two', 'a tag written twice in two styles is not saved as note text');
+    const xml = tm.parseToolCallsFromText('<tool_call>\n<function=write_file>\n<parameter=content>\n<parameter name="speed">\n3\n</parameter>\n</function>\n</tool_call>');
+    ok(xml.length === 1 && xml[0].arguments.content.startsWith('<parameter name="speed">'), 'a file that starts with an unrelated <parameter name=...> line keeps it');
+    ok(tm.cleanToolTags('(link line)\n<parameter text>\nkept\n<parameter name="append">\nmore\n```\n<parameter=x>\n```') === '(link line)\nkept\nmore\n```\n<parameter=x>\n```', 'tag-only lines leave the notes, fenced ones stay');
+    const before = tm.getNotes();
+    tm.setNotes('<parameter text>\nold fact');
+    const pinned = tm.withNotes([{ role: 'user', content: 'q' }])[0].content;
+    ok(!pinned.includes('<parameter') && pinned.includes('old fact'), 'the pinned notes are sent without stray tags');
+    tm.runNotesTool({ append: '<parameter name="append">\nnew fact\n</parameter>' });
+    ok(tm.getNotes() === 'old fact\nnew fact', 'saving a note drops stray tags, the stored ones too');
+    tm.setNotes(before);
+    const hist = [{ role: 'user', content: 'go' }, { role: 'assistant', content: s2 }, { role: 'user', content: 'continue' }];
+    const sent = tm.buildContextMessages(hist);
+    ok(sent[1].content === 'Checking the next thing:\nfact one' && hist[1].content === s2, 'a saved broken call is resent cleaned; the saved chat is not changed');
+  }
   console.log(fails ? `${fails} FAILED` : 'all passed');
   process.exit(fails ? 1 : 0);
 })();

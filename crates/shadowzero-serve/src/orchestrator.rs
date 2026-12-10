@@ -1195,10 +1195,38 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
                     } else {
                         None
                     };
+                    // not found as written: try again ignoring dashes, quotes, odd spaces,
+                    // line ends and a uniform indentation shift (a single match only)
+                    let mut note = String::new();
+                    let mut hint = None;
+                    let replacement = match replacement {
+                        Some(u) => Some(u),
+                        None => match crate::fuzzy_edit::locate(&content, old_text, new_text) {
+                            crate::fuzzy_edit::Located::One { start, end, new_text: fitted, note: n } => {
+                                note = n;
+                                Some(format!("{}{}{}", &content[..start], fitted, &content[end..]))
+                            }
+                            crate::fuzzy_edit::Located::Many(count) => {
+                                return ToolResult {
+                                    name: inv.name.clone(),
+                                    output: format!("error: 'oldText' matches {count} places in {path_str} (ignoring differences in dashes, quotes and indentation); provide more surrounding context to disambiguate"),
+                                    is_error: true,
+                                    images: vec![],
+                                };
+                            }
+                            crate::fuzzy_edit::Located::Missing { hint: h } => {
+                                hint = h;
+                                None
+                            }
+                        },
+                    };
                     match replacement {
                         None => ToolResult {
                             name: inv.name.clone(),
-                            output: format!("error: 'oldText' was not found in {path_str}"),
+                            output: match hint {
+                                Some(h) => format!("error: 'oldText' was not found in {path_str}; {h}"),
+                                None => format!("error: 'oldText' was not found in {path_str} (read the file again: it may have changed since you read it)"),
+                            },
                             is_error: true,
                             images: vec![],
                         },
@@ -1214,7 +1242,7 @@ fn execute_tool_inner(inv: &ToolInvocation, cancel: &AtomicBool) -> ToolResult {
                                 ToolResult {
                                     name: inv.name.clone(),
                                     output: append_post_edit_check(
-                                        format!("successfully edited {path_str}"),
+                                        format!("successfully edited {path_str}{note}"),
                                         p,
                                         &updated,
                                         cancel,
@@ -2506,34 +2534,6 @@ five
     }
 
     #[test]
-    fn executes_read_and_cmd() {
-        let inv_cmd = ToolInvocation {
-            name: "cmd".into(),
-            arguments: json!({"command": "Write-Output 'shadow-test-ok'"}),
-        };
-        let res_cmd = execute_tool(&inv_cmd);
-        assert!(!res_cmd.is_error);
-        assert!(res_cmd.output.contains("shadow-test-ok"));
-
-        let inv_read = ToolInvocation {
-            name: "read_file".into(),
-            arguments: json!({"path": "Cargo.toml", "start": 1, "end": 5}),
-        };
-        let res_read = execute_tool(&inv_read);
-        assert!(!res_read.is_error);
-        assert!(res_read.output.contains("workspace"));
-    }
-
-    #[test]
-    fn cmd_times_out_when_deadline_exceeded() {
-        let started = Instant::now();
-        let inv = ToolInvocation {
-            name: "cmd".into(),
-            arguments: json!({
-                "command": "Write-Output 'before-timeout'; Start-Sleep -Seconds 20",
-                "timeout_secs": 1
-            }),
-    #[test]
     fn grep_searches_a_single_file_and_reports_what_it_skipped() {
         // STATUS 302: a path naming one file used to be silently passed over ("no occurrences found"),
         // and files too big or not valid UTF-8 vanished without a word. Both are fixed and tested here.
@@ -2579,6 +2579,34 @@ five
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn executes_read_and_cmd() {
+        let inv_cmd = ToolInvocation {
+            name: "cmd".into(),
+            arguments: json!({"command": "Write-Output 'shadow-test-ok'"}),
+        };
+        let res_cmd = execute_tool(&inv_cmd);
+        assert!(!res_cmd.is_error);
+        assert!(res_cmd.output.contains("shadow-test-ok"));
+
+        let inv_read = ToolInvocation {
+            name: "read_file".into(),
+            arguments: json!({"path": "Cargo.toml", "start": 1, "end": 5}),
+        };
+        let res_read = execute_tool(&inv_read);
+        assert!(!res_read.is_error);
+        assert!(res_read.output.contains("workspace"));
+    }
+
+    #[test]
+    fn cmd_times_out_when_deadline_exceeded() {
+        let started = Instant::now();
+        let inv = ToolInvocation {
+            name: "cmd".into(),
+            arguments: json!({
+                "command": "Write-Output 'before-timeout'; Start-Sleep -Seconds 20",
+                "timeout_secs": 1
+            }),
         };
         let res = execute_tool(&inv);
         assert!(res.is_error, "expected timeout error, got: {}", res.output);
@@ -2777,6 +2805,41 @@ five
         });
         assert!(!res.is_error, "expected CRLF fallback edit to succeed: {}", res.output);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "A\r\nB\r\nc\r\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_forgives_dashes_and_indentation_and_shows_the_closest_lines_when_it_cannot() {
+        let dir = std::env::temp_dir().join(format!("shadow_edit_fuzzy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("guide.txt");
+        let path = f.to_str().unwrap();
+        let edit = |old: &str, new: &str| {
+            execute_tool(&ToolInvocation {
+                name: "edit_file".into(),
+                arguments: json!({"path": path, "oldText": old, "newText": new}),
+            })
+        };
+
+        // a hyphen for the file's em dash
+        std::fs::write(&f, "one\nthe stack \u{2014} remove it\nthree\n").unwrap();
+        let r = edit("the stack - remove it", "the stack is gone");
+        assert!(!r.is_error, "{}", r.output);
+        assert!(r.output.contains("matched after ignoring"), "{}", r.output);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\nthe stack is gone\nthree\n");
+
+        // an indentation one space off keeps the file's indentation
+        std::fs::write(&f, "def f():\n         x = 1\n         y = 2\n").unwrap();
+        let r = edit("        x = 1\n        y = 2", "        x = 5\n        y = 2");
+        assert!(!r.is_error, "{}", r.output);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "def f():\n         x = 5\n         y = 2\n");
+
+        // a changed word cannot be guessed: the error shows where the text is now
+        let r = edit("         x = 5\n         y = 3", "z");
+        assert!(r.is_error);
+        assert!(r.output.contains("lines 2-3") && r.output.contains("y = 2"), "{}", r.output);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "def f():\n         x = 5\n         y = 2\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,6 +10,7 @@ pub mod convdisk;
 pub mod cpuinfo;
 pub mod engine;
 pub mod events;
+pub mod fuzzy_edit;
 pub mod gpu_apps;
 pub mod mcp;
 pub mod memory;
