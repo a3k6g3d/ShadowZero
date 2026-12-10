@@ -83,9 +83,9 @@ xychart-beta
 ### What Makes It Fast
 
 - **CUDA-Graphed DFlash 2 Block Speculation + Lossless Rejection Sampling:** Single-pass 5-layer block-diffusion drafting (`~2.2–2.8 ms`/round) paired with exact `min(1, p/q)` rejection verification (`SHADOWZERO_SPEC_SAMPLE=1`), a 4-way trigram `SuffixDrafter`, single-transfer `draft_pack` D2H downloads, `SurvivalCalibrator` (DSpine-inspired adaptive chain length with monotone PAVA cost curves), and opt-in EV-gated root-fork verification trees (`SHADOWZERO_DF_TREE=1`, `SHADOWZERO_DF_TREE_MARGIN=0.005`) with lossless 2-branch SpecInfer resampling.
-- **Tight Quantized State & Sparse Head Rescoring:** Packed per-32 `Q8_KV` cache, packed `Q8` hyper-connections (`hc8`), a 2-bit `Q2_P` `lm_head` proxy + sparse EXL3 rescore (`2.16x–2.35x` `lm_head + top-K` speedup), and an opt-in Cauchy-Schwarz certified exact `Q8_P` proxy (`SHADOWZERO_HEAD_CERT=1` / `SHADOWZERO_HEAD_PROXY=cert`) guaranteeing bit-exact argmax/top-K parity across `--exact` and fast modes.
+- **Tight Quantized State & Sparse Head Rescoring:** Packed per-32 `Q8_KV` cache (plus opt-in WHT-32 norm-corrected TurboQuant KV modes `--kv-quant q8-turbo4|q8-turbo3|turbo4|turbo4-3|turbo3` with Tensor Core `Q8` keys for `q8-turbo*`), packed `Q8` hyper-connections (`hc8`), a 2-bit `Q2_P` `lm_head` proxy + sparse EXL3 rescore (`2.16x–2.35x` `lm_head + top-K` speedup), and an opt-in Cauchy-Schwarz certified exact `Q8_P` proxy (`SHADOWZERO_HEAD_CERT=1` / `SHADOWZERO_HEAD_PROXY=cert`) guaranteeing bit-exact argmax/top-K parity across `--exact` and fast modes.
 - **Blackwell + Split-GPU Hardware Tuning:** Programmatic Dependent Launch (`PDL`), warp-register FP32 MoE routing (`23.12x` at `m=2048`), batched `cuMemcpyBatchAsync` DMA, **12.40x** faster graphed state-only rollback replay (`0.99 -> 0.06 ms/pass`), and asymmetric dual-card layer splits placing `0..16` on the 16 GiB 5060 Ti.
-- **Data-Driven Placement & Gates:** Hot-expert placement (`profiles/routing-code-agent.shrc`), an A/B Shannon bits-per-char regression gate ([`tools/shannon_gate.py`](tools/shannon_gate.py)), and `SHADOWZERO_STEER` residual tracing/steering kept strictly opt-in unless calibrated edits pass both BPC and behavioral checks.
+- **Data-Driven & Adaptive Placement + Gates:** Hot-expert placement (`profiles/routing-code-agent.shrc`, plus opt-in dual-timescale `SHRP` expert adaptation `--expert-adapt` / `--auto-profile`), an A/B Shannon bits-per-char regression gate ([`tools/shannon_gate.py`](tools/shannon_gate.py)), a full-vocab logit KLD gate (`shadowzero ppl --kld-out` / `--kld-check` + [`tools/kld_compare.py`](tools/kld_compare.py)), and `SHADOWZERO_STEER` residual tracing/steering kept strictly opt-in unless calibrated edits pass both BPC and behavioral checks.
 
 <details>
 <summary>More benchmark charts (v0.1.37–v0.1.69 progression, prompt scaling, dual-GPU split sweeps)</summary>
@@ -129,7 +129,7 @@ shadowzero serve path/to/model --gpus 0        # single GPU, fastest defaults (a
 shadowzero serve path/to/model --gpus 0,1      # dual GPU, auto-splits layers across both cards
 ```
 
-That opens the web chat UI at `http://127.0.0.1:8081/` (live Dashboard at `/#dash`) and serves OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
+That opens the web chat UI at `http://127.0.0.1:8081/` (live Dashboard at `/#dash`) and serves OpenAI Chat Completions (`/v1/chat/completions`, with `grammar`, `response_format` `json_object`/`json_schema`, and `logit_bias`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`).
 
 What every flag and environment switch does is in [docs/USAGE.md](docs/USAGE.md). ShadowZero keeps at least 4 GiB of system RAM free by default when sizing the pinned host expert tier, so on smaller machines pass `--ram-tier-gib` explicitly.
 
@@ -156,7 +156,7 @@ Standalone, zero-dependency examples live in [`examples/`](examples/README.md):
 | [docs/ARCH.md](docs/ARCH.md) | Model math and layer structure from weights and reference |
 | [docs/RESEARCH_WEIGHT_EDITING.md](docs/RESEARCH_WEIGHT_EDITING.md) | Direct weight/fact editing synthesis (`larql-cert`, `wsp-kit`, steering/BPC gates) |
 | [docs/SHADOW_PLAN.md](docs/SHADOW_PLAN.md), [docs/HANDOFF.md](docs/HANDOFF.md) | Architecture plan and engineering handoff notes |
-| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` through `v0.1.89`) |
+| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` through `v0.1.104`) |
 
 ## Repository Layout
 

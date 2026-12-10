@@ -27,6 +27,10 @@ pub struct Request {
     pub cache_prompt: bool,
     /// What the request asked for in sampling (`sampler::Sampling`); empty = greedy.
     pub sampling: crate::sampler::Sampling,
+    /// Optional compiled GBNF grammar / JSON schema constraint.
+    pub grammar: Option<Arc<crate::grammar::Grammar>>,
+    /// Optional per-token or per-text logit biases (`[-100, 100]`).
+    pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub tx: tokio::sync::mpsc::UnboundedSender<Event>,
 }
 
@@ -224,7 +228,6 @@ struct PrefixCache<'c> {
     /// the same snapshots as files (the model's drive): they outlive a restart and the RAM holds only their token lists; `convs` is then just the freshest few
     disk: Option<crate::convdisk::ConvDisk>,
     /// the tokens of the freshest snapshot in `convs` that is not on disk yet: an agent chat takes one a tool call, so a snapshot is written when its conversation is left
-    /// (the next request does not start with these tokens) or after 30 s of quiet, not every turn
     pending: Option<Vec<u32>>,
     /// STATUS 279 (SHADOWZERO_FOLD_MERGE, opt-in): the merged rolling summary of the oldest folded
     /// turns — (hash of the folded groups it covers, how many groups, the merged text). Produced by a
@@ -287,11 +290,30 @@ pub struct Config {
     /// Speculative decoding (`--spec K`): up to K tokens drafted by prompt lookup, checked in one `step_batch`
     /// (0: off).
     pub spec: usize,
+    /// Optional path where the online dual-timescale `SHRP` profile is saved periodically and on park/exit.
+    pub auto_profile: Option<PathBuf>,
+}
+
+fn save_auto_profile(cfg: &Config, sess: &GpuSession<'_, '_>) {
+    let Some(path) = cfg.auto_profile.as_ref() else { return };
+    if sess.decode_tokens_total() < 32 {
+        return;
+    }
+    let prof = sess.export_profile();
+    if let Err(e) = prof.save_atomic(path) {
+        eprintln!("shadowzero serve: auto-profile {}: {e}", path.display());
+    }
+}
+
+fn kv_per_pos_bytes(c: &shadowzero_model::forward::Config, kv_fmt: shadowzero_cuda::session::KvFormat) -> f64 {
+    let (kr, vr) = kv_fmt.row_bytes(c.n_kv_head, c.head_dim);
+    let n_attn = (0..c.n_layer).filter(|&l| c.is_attention(l)).count() as f64;
+    n_attn * (kr + vr + c.idx_dim * 4) as f64 * 1.05
 }
 
 /// How many of the model's last layers the second card can hold with every expert resident, as a split point: its VRAM less ~3 GiB (the head, the buffers, the
 /// driver's share) and the KV window of its attention layers, over ~1.04 GiB a layer (experts and the layer's dense weights).
-pub fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q8: bool) -> usize {
+pub fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_fmt: shadowzero_cuda::session::KvFormat) -> usize {
     let c = &model.cfg;
     let gib = (1u64 << 30) as f64;
     let vram = vram as f64 - extra_gib * gib;
@@ -299,7 +321,7 @@ pub fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q
     let per = |l: usize| -> f64 {
         ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().filter_map(|r| model.g.tensor(&format!("blk.{l}.{r}.weight")).map(|t| t.nbytes() as f64)).sum::<f64>() + 80.0 * 1024.0 * 1024.0
     };
-    let kv_per_pos = if kv_q8 { 22.0 * 1024.0 } else { 57.0 * 1024.0 };
+    let kv_per_pos = kv_per_pos_bytes(c, kv_fmt);
     let kv_per_layer = n_ctx as f64 * kv_per_pos / c.n_layer as f64;
     let mut room = vram as f64 - 3.0 * gib;
     let mut n_peer = 0;
@@ -316,14 +338,14 @@ pub fn auto_split(model: &Model, vram: usize, n_ctx: usize, extra_gib: f64, kv_q
 
 /// How many of the model's first layers (`0..split`) a resident first-stage card (e.g. the 16 GiB RTX 5060 Ti when the faster RTX 5070 runs the tail + head + DFlash)
 /// can hold with every expert resident plus ~2.1 GiB (scaled for additional `--slots`) reserved for dense scratch, KV window, and 2,048-row prompt batch buffers.
-pub fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_q8: bool, slots: usize) -> usize {
+pub fn auto_split_first(model: &Model, vram: usize, n_ctx: usize, kv_fmt: shadowzero_cuda::session::KvFormat, slots: usize) -> usize {
     let c = &model.cfg;
     let gib = (1u64 << 30) as f64;
     let n_slots = slots.max(1) as f64;
     let per = |l: usize| -> f64 {
         ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().filter_map(|r| model.g.tensor(&format!("blk.{l}.{r}.weight")).map(|t| t.nbytes() as f64)).sum::<f64>() + 80.0 * 1024.0 * 1024.0
     };
-    let kv_per_pos = if kv_q8 { 22.0 * 1024.0 } else { 57.0 * 1024.0 };
+    let kv_per_pos = kv_per_pos_bytes(c, kv_fmt);
     let kv_per_layer = (n_ctx as f64 * kv_per_pos / c.n_layer as f64) * n_slots;
     let mut room = vram as f64 - (2.1 + 0.35 * (n_slots - 1.0)) * gib;
     let mut n_first = 0;
@@ -489,12 +511,12 @@ fn run_cycle(
             let (c_a, ord_a, c_b, ord_b) = if swap { (c1, pair.ordinal, &ctx, cfg.gpu) } else { (&ctx, cfg.gpu, c1, pair.ordinal) };
             let drafter = cfg.tiers.dflash_dir.is_some();
             let first_resident = c_a.sms < c_b.sms || pair.split.is_some_and(|s| s <= n / 2);
-            let kv_q8 = shadowzero_cuda::session::kv_q8_enabled(model.cfg.head_dim, cfg.tiers.tensor_prompt);
+            let kv_fmt = shadowzero_cuda::session::kv_format_enabled(model.cfg.head_dim, cfg.tiers.tensor_prompt, cfg.tiers.kv_quant);
             let split = pair.split.unwrap_or_else(|| {
                 if first_resident {
-                    auto_split_first(&model, c_a.total_mem, cfg.n_ctx, kv_q8, cfg.tiers.slots)
+                    auto_split_first(&model, c_a.total_mem, cfg.n_ctx, kv_fmt, cfg.tiers.slots)
                 } else {
-                    auto_split(&model, c_b.total_mem, cfg.n_ctx, if drafter { 1.5 } else { 0.0 }, kv_q8)
+                    auto_split(&model, c_b.total_mem, cfg.n_ctx, if drafter { 1.5 } else { 0.0 }, kv_fmt)
                 }
             }).clamp(1, n - 1);
             eprintln!("shadowzero serve: two cards: layers 0..{split} on GPU {ord_a} ({}, {:.1} GiB), layers {split}..{n} on GPU {ord_b} ({}, {:.1} GiB)",
@@ -538,8 +560,8 @@ fn run_cycle(
     let im_end = tok.id("<|im_end|>");
     let think_end = tok.id("</think>").or_else(|| tok.id("<|/thought|>"));
     let stops: Vec<u32> = [tok.eos, im_end].into_iter().flatten().collect();
+    let tok_bytes = Arc::new(crate::grammar::TokenBytes::from_tokenizer(&tok));
     {
-        use shadowzero_model::forward::Stepper;
         let (v_free, v_total) = sess.mem_info();
         let (slots, _, hits, misses) = sess.cache_stats();
         let (ram_exp, ram_bytes, ram_serv, file_serv) = sess.ram_tier_stats();
@@ -575,7 +597,8 @@ fn run_cycle(
     }
     // conversation slots on a pair: one worker a slot, the stages shared (`run_slots`)
     if cfg.tiers.slots > 1 && cfg.pair.is_some() {
-        let parked = run_slots(cfg, rx, status, pending_req, &mut sess, &arch, &tok, &stops, think_end)?;
+        let parked = run_slots(cfg, rx, status, pending_req, &mut sess, &arch, &tok, &tok_bytes, &stops, think_end)?;
+        save_auto_profile(cfg, &sess);
         if let Some(reply) = parked {
             drop(sess);
             drop((ctx1, ctx, model));
@@ -586,12 +609,17 @@ fn run_cycle(
         return Ok(None);
     }
     let mut last_logits: Vec<f32> = Vec::new();
+    let disk = if cfg.pair.is_some() {
+        None
+    } else {
+        crate::convdisk::ConvDisk::open_for_kv(&cfg.model, sess.kv_format().name())
+    };
     let mut prefix = PrefixCache {
         snap: None,
         prev: vec![],
         convs: vec![],
         // a pair's snapshots are two (not written to a file yet), and a single session's cannot restore a pair
-        disk: if cfg.pair.is_some() { None } else { crate::convdisk::ConvDisk::open(&cfg.model) },
+        disk,
         pending: None,
         merge: None,
     };
@@ -610,12 +638,16 @@ fn run_cycle(
                     spill(&mut prefix);
                     continue;
                 }
-                Err(_) => return Ok(None),
+                Err(_) => {
+                    save_auto_profile(cfg, &sess);
+                    return Ok(None);
+                }
             }
         };
         let req = match cmd {
             Cmd::Chat(req) => req,
             Cmd::Park(reply) => {
+                save_auto_profile(cfg, &sess);
                 drop(sess);
                 drop((pics, prefix, last_logits));
                 drop((ctx1, ctx, model));
@@ -632,7 +664,7 @@ fn run_cycle(
         // a panic inside one answer (an assumption of the cache broken by some state) must not kill the engine thread and leave every later request waiting
         // for ever: it becomes that request's error, and the session starts clean
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            answer(&arch, &req, &tok, &mut SessApi::Direct(&mut sess), &mut last_logits, &stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
+            answer(&arch, &req, &tok, &tok_bytes, &mut SessApi::Direct(&mut sess), &mut last_logits, &stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
         })).unwrap_or_else(|p| {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             eprintln!("shadowzero serve: the engine hit an internal error ({msg}); the session was reset");
@@ -649,6 +681,7 @@ fn run_cycle(
         let mut s = status.lock().unwrap();
         s.busy = false;
         s.finished += 1;
+        let finished_n = s.finished;
         s.session_tokens = sess.tokens().len();
         {
             use shadowzero_model::forward::Stepper;
@@ -657,6 +690,9 @@ fn run_cycle(
             // (a placement profile for `--placement`)
             if let (Ok(path), Some(rc)) = (std::env::var("SHADOWZERO_RECORD_ROUTING"), sess.routing()) {
                 let _ = std::fs::write(path, rc.to_bytes());
+            }
+            if finished_n.is_multiple_of(50) {
+                save_auto_profile(cfg, &sess);
             }
             if std::env::var("SHADOWZERO_REPORT").is_ok_and(|v| v == "1") {
                 eprintln!("shadowzero serve: after this answer: {}", s.report);
@@ -802,6 +838,7 @@ fn slot_worker<'c, 'm>(
     status: &Mutex<Status>,
     arch: &str,
     tok: &Tokenizer,
+    tok_bytes: &Arc<crate::grammar::TokenBytes>,
     stops: &[u32],
     think_end: Option<u32>,
 ) {
@@ -819,7 +856,7 @@ fn slot_worker<'c, 'm>(
             Err(_) => return,
         };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            answer(arch, &req, tok, &mut sess, &mut last_logits, stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
+            answer(arch, &req, tok, tok_bytes, &mut sess, &mut last_logits, stops, think_end, &mut prefix, cfg.spec, &mut pics, &cfg.model)
         }))
         .unwrap_or_else(|p| {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -853,6 +890,7 @@ fn run_slots<'c, 'm>(
     sess: &mut GpuSession<'c, 'm>,
     arch: &str,
     tok: &Tokenizer,
+    tok_bytes: &Arc<crate::grammar::TokenBytes>,
     stops: &[u32],
     think_end: Option<u32>,
 ) -> Result<Option<std::sync::mpsc::Sender<Result<(), String>>>, String> {
@@ -872,7 +910,7 @@ fn run_slots<'c, 'm>(
             let (pair, done) = (&pair, done_tx.clone());
             std::thread::Builder::new()
                 .name(format!("shadow-slot-{slot}"))
-                .spawn_scoped(sc, move || slot_worker(slot, pair, wrx, done, cfg, status, arch, tok, stops, think_end))
+                .spawn_scoped(sc, move || slot_worker(slot, pair, wrx, done, cfg, status, arch, tok, tok_bytes, stops, think_end))
                 .expect("slot worker thread");
         }
         drop(done_tx);
@@ -2874,6 +2912,7 @@ fn answer<'c>(
     arch: &str,
     req: &Request,
     tok: &Tokenizer,
+    tok_bytes: &Arc<crate::grammar::TokenBytes>,
     sess: &mut SessApi<'_, 'c, '_>,
     last_logits: &mut Vec<f32>,
     stops: &[u32],
@@ -2884,6 +2923,13 @@ fn answer<'c>(
     model: &std::path::Path,
 ) -> Result<Stats, String> {
     let t_answer = Instant::now();
+    let mut constraint = crate::grammar::Constraint::new(
+        &req.logit_bias,
+        req.grammar.clone(),
+        tok,
+        Arc::clone(tok_bytes),
+    )?;
+    let mut masked_logits: Vec<f32> = Vec::new();
     // with conversation slots the prompt phase (it lends the expert cache) holds both stages; the decode loop below takes one stage at a time (`slotsess.rs`)
     sess.begin_exclusive();
     // a picture's encoder helper needs ~1.8 GiB above the RAM floor; the big RAM tier (up to 45 GiB) can leave less than that free, and a refused picture is worse than a smaller tier:
@@ -3307,7 +3353,7 @@ fn answer<'c>(
     let surv_mode = SurvivalMode::from_env();
     let surv_sampled = sampler.is_some();
     let spec_sample_on = !std::env::var("SHADOWZERO_SPEC_SAMPLE").is_ok_and(|v| v == "0");
-    let tree_mode = has_df && surv_mode != SurvivalMode::Off && df_tree_on() && sess.tree_verify_available(2);
+    let tree_mode = constraint.is_none() && has_df && surv_mode != SurvivalMode::Off && df_tree_on() && sess.tree_verify_available(2);
     let tree_margin = df_tree_margin();
     let (mut tree_rounds, mut tree_branch_hits, mut tree_branch_toks) = (0usize, 0usize, 0usize);
     let surv_cap: usize = std::env::var("SHADOWZERO_DF_SURVIVAL_CAP")
@@ -3328,8 +3374,8 @@ fn answer<'c>(
     let df_min_p: f32 = sess.drafter_min_p().unwrap_or(0.0);
     let mut spec_t = [0f64; 3]; // seconds drafting, checking, rolling back
     // a verify pass hands over each row's 64 largest logits (the device sorts them) instead of the 1 MiB vocabulary a row: the draw or the argmax is the same (STATUS 159);
-    // `SHADOWZERO_TOPK_LOGITS=0` off; not with a penalty or a top-k above 64 (`Sampler::top_ok`)
-    let top_ok = !std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") && sampler.as_ref().is_none_or(|s| s.top_ok());
+    // `SHADOWZERO_TOPK_LOGITS=0` off; not with a penalty, a constraint, or a top-k above 64 (`Sampler::top_ok`)
+    let top_ok = constraint.is_none() && !std::env::var("SHADOWZERO_TOPK_LOGITS").is_ok_and(|v| v == "0") && sampler.as_ref().is_none_or(|s| s.top_ok());
     let top_mode = spec > 0 && top_ok;
     let cert_step_top = top_ok && sess.has_cert_head_proxy();
     let top_need_k: usize = match sampler.as_ref() {
@@ -3399,6 +3445,9 @@ fn answer<'c>(
             let mut gone = false;
             for &t in &closer {
                 n += 1;
+                if let Some(c) = constraint.as_mut() {
+                    c.accept(t);
+                }
                 if !em.push(tok, t, think_end, &req.tx) {
                     gone = true;
                     break;
@@ -3421,6 +3470,15 @@ fn answer<'c>(
         let next = if let Some(tok_id) = forced_next.take() {
             last_top = None;
             tok_id
+        } else if let Some(ref c) = constraint {
+            last_top = None;
+            masked_logits.clear();
+            masked_logits.extend_from_slice(last_logits);
+            c.mask(&mut masked_logits);
+            match sampler.as_mut() {
+                Some(sm) => sm.sample(&masked_logits, n, &gen),
+                None => argmax(&masked_logits),
+            }
         } else {
             match (last_top.take(), sampler.as_mut()) {
                 (Some(top), Some(sm)) => sm.sample_top(&top, n),
@@ -3440,6 +3498,9 @@ fn answer<'c>(
                 let mut gone = false;
                 for &t in &closer {
                     n += 1;
+                    if let Some(c) = constraint.as_mut() {
+                        c.accept(t);
+                    }
                     if !em.push(tok, t, think_end, &req.tx) {
                         gone = true;
                         break;
@@ -3463,6 +3524,9 @@ fn answer<'c>(
             break;
         }
         n += 1;
+        if let Some(c) = constraint.as_mut() {
+            c.accept(next);
+        }
         if sampler.is_some() {
             gen.push(next);
         }
@@ -3977,7 +4041,18 @@ fn answer<'c>(
             for (i, &d) in draft.iter().enumerate() {
                 spec_pos[i.min(7)].0 += 1;
                 let stop_d = tok.is_eog(d) || stops.contains(&d);
-                if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
+                if let Some(ref c) = constraint {
+                    masked_logits.clear();
+                    masked_logits.extend_from_slice(&outs[i]);
+                    c.mask(&mut masked_logits);
+                    let want = match sampler.as_mut() {
+                        Some(sm) => sm.sample(&masked_logits, n, &gen),
+                        None => argmax(&masked_logits),
+                    };
+                    if want != d || stop_d {
+                        break;
+                    }
+                } else if let (Some(sm), Some((ref dc, ref dq))) = (sampler.as_mut(), neural_dist.as_ref()) {
                     if i < dc.len() && i < dq.len() {
                         let verified = match outs_top.get(i) {
                             Some(top) => sm.verify_draft_top(top, d, &dc[i], &dq[i], n),
@@ -4017,6 +4092,9 @@ fn answer<'c>(
                     }
                 }
                 n += 1;
+                if let Some(c) = constraint.as_mut() {
+                    c.accept(d);
+                }
                 if sampler.is_some() {
                     gen.push(d);
                 }

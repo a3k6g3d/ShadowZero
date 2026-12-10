@@ -765,8 +765,17 @@ pub(crate) async fn handle_responses(req: Request<Incoming>, app: Arc<App>) -> R
     } else {
         None
     };
-    let parsed = match parse_responses(&body, prev.as_deref()) {
+    let mut parsed = match parse_responses(&body, prev.as_deref()) {
         Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    let (grammar, logit_bias) = match crate::parse_request_constraints(
+        std::str::from_utf8(&bytes).ok(),
+        &body,
+        &mut parsed.opts,
+        true,
+    ) {
+        Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
     let cache_prompt = body
@@ -793,6 +802,8 @@ pub(crate) async fn handle_responses(req: Request<Incoming>, app: Arc<App>) -> R
             images: parsed.images,
             cache_prompt,
             sampling,
+            grammar,
+            logit_bias,
             tx,
         }))
         .is_err()

@@ -5170,6 +5170,1261 @@ extern "C" __global__ void attention_group_dense_rows_tree_tc_q8(const float* q,
     att_dense_body_q8<true, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
 }
 
+// ------------------------------------------------------------------------------------ TurboQuant KV (WHT-32 + S^31 Lloyd-Max 3/4-bit)
+static __device__ __constant__ float TQ_S1[32] = {
+    -1.0f,  1.0f,  1.0f, -1.0f, -1.0f,  1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,  1.0f,  1.0f,  1.0f,  1.0f,  1.0f,
+     1.0f, -1.0f,  1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f, -1.0f, -1.0f, -1.0f,
+};
+static __device__ __constant__ float TQ_S2[32] = {
+     1.0f,  1.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f, -1.0f, -1.0f, -1.0f,  1.0f, -1.0f, -1.0f, -1.0f,
+     1.0f,  1.0f, -1.0f, -1.0f,  1.0f, -1.0f,  1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,  1.0f,
+};
+// Exact Lloyd-Max centroids & midpoints for uniform S^{31} coordinates (Beta marginal (1 - x^2)^{14.5}).
+static __device__ __constant__ float TQ_C3[8] = {
+    -0.366548f, -0.232756f, -0.131989f, -0.042944f, 0.042944f, 0.131989f, 0.232756f, 0.366548f,
+};
+static __device__ __constant__ float TQ_M3[7] = {
+    -0.299652f, -0.182373f, -0.087466f, 0.0f, 0.087466f, 0.182373f, 0.299652f,
+};
+static __device__ __constant__ float TQ_C4[16] = {
+    -0.454316f, -0.351008f, -0.277744f, -0.217359f, -0.163975f, -0.114750f, -0.067998f, -0.022538f,
+     0.022538f,  0.067998f,  0.114750f,  0.163975f,  0.217359f,  0.277744f,  0.351008f,  0.454316f,
+};
+static __device__ __constant__ float TQ_M4[15] = {
+    -0.402662f, -0.314376f, -0.247551f, -0.190667f, -0.139362f, -0.091374f, -0.045268f, 0.0f,
+     0.045268f,  0.091374f,  0.139362f,  0.190667f,  0.247551f,  0.314376f,  0.402662f,
+};
+
+// BITS == 8 denotes the plain Q8_KV layout (keys of the q8-turbo* modes: unrotated, per-32 fp16 scales).
+template <int BITS>
+static __device__ __forceinline__ unsigned int kv_tq_head_bytes(unsigned int hd) {
+    if constexpr (BITS == 8) return kv_q8_head_bytes(hd);
+    const unsigned int data = (BITS == 4) ? (hd >> 1) : ((hd * 3u) >> 3);
+    return data + (((hd >> 5) * 2u + 15u) & ~15u);
+}
+
+template <int BITS>
+static __device__ __forceinline__ unsigned int kv_tq_data_bytes(unsigned int hd) {
+    if constexpr (BITS == 8) return hd;
+    return (BITS == 4) ? (hd >> 1) : ((hd * 3u) >> 3);
+}
+
+static __device__ __forceinline__ void tq_wht32_warp(float* s, unsigned int lane, bool inv) {
+    const float* first_s  = inv ? TQ_S2 : TQ_S1;
+    const float* second_s = inv ? TQ_S1 : TQ_S2;
+    float x = s[lane] * first_s[lane];
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const float ox = __shfl_xor_sync(0xffffffffu, x, mask);
+        const float sg = (lane & mask) ? -1.0f : 1.0f;
+        x = sg * x + ox;
+    }
+    s[lane] = x * (0.1767766952966369f * second_s[lane]);
+}
+
+extern "C" __global__ void tq_wht_rows(const float* src, float* dst, unsigned int cols, unsigned int inv) {
+    __shared__ __align__(16) float buf[512];
+    const u64 row = blockIdx.x;
+    const float* s = src + row * cols;
+    float* d = dst + row * cols;
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+    for (unsigned int off = 0; off < cols; off += 512u) {
+        const unsigned int chunk = min(512u, cols - off);
+        for (unsigned int i = threadIdx.x; i < chunk; i += blockDim.x) buf[i] = s[off + i];
+        __syncthreads();
+        const unsigned int ng = chunk >> 5;
+        for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(buf + grp * 32u, lane, inv != 0u);
+        __syncthreads();
+        for (unsigned int i = threadIdx.x; i < chunk; i += blockDim.x) d[off + i] = buf[i];
+        __syncthreads();
+    }
+}
+
+static __device__ __forceinline__ u32 tq_quant4(float x) {
+    int lo = 0, hi = 15;
+    if (x > TQ_M4[7]) lo = 8; else hi = 7;
+    int mid = (lo + hi) >> 1;
+    if (x > TQ_M4[mid]) lo = mid + 1; else hi = mid;
+    mid = (lo + hi) >> 1;
+    if (x > TQ_M4[mid]) lo = mid + 1; else hi = mid;
+    mid = (lo + hi) >> 1;
+    return (u32) ((x > TQ_M4[mid]) ? (mid + 1) : mid);
+}
+
+static __device__ __forceinline__ u32 tq_quant3(float x) {
+    int lo = 0, hi = 7;
+    if (x > TQ_M3[3]) lo = 4; else hi = 3;
+    int mid = (lo + hi) >> 1;
+    if (x > TQ_M3[mid]) lo = mid + 1; else hi = mid;
+    mid = (lo + hi) >> 1;
+    return (u32) ((x > TQ_M3[mid]) ? (mid + 1) : mid);
+}
+
+// Quantizes an already WHT-32 rotated shared head `src[0..hd)` into TurboQuant 3- or 4-bit layout.
+template <int BITS>
+static __device__ __forceinline__ void kv_quant_head_tq(const float* src, u8* dst, unsigned int hd) {
+    __shared__ float s_lut[16];
+    if constexpr (BITS == 4) {
+        if (threadIdx.x < 16u) s_lut[threadIdx.x] = TQ_C4[threadIdx.x];
+    } else {
+        if (threadIdx.x < 8u) s_lut[threadIdx.x] = TQ_C3[threadIdx.x];
+    }
+    __syncthreads();
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+    const unsigned int ng = hd >> 5;
+    const unsigned int data_bytes = kv_tq_data_bytes<BITS>(hd);
+    u16* sc = (u16*) (dst + data_bytes);
+    for (unsigned int grp = warp; grp < ng; grp += nwarps) {
+        const float v = src[grp * 32u + lane];
+        float ss = v * v;
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, mask);
+        const float norm = sqrtf(ss);
+        const float inv_n = norm > 0.0f ? (1.0f / norm) : 0.0f;
+        float cc = 0.0f;
+        if constexpr (BITS == 4) {
+            const u32 c = tq_quant4(v * inv_n);
+            const float cv = s_lut[c];
+            cc = cv * cv;
+            const u32 c_hi = __shfl_xor_sync(0xffffffffu, c, 1);
+            if ((lane & 1u) == 0u) dst[grp * 16u + (lane >> 1)] = (u8) (c | (c_hi << 4));
+        } else {
+            const u32 c = tq_quant3(v * inv_n);
+            const float cv = s_lut[c];
+            cc = cv * cv;
+            const u32 sub = lane & 7u, sb = lane >> 3;
+            u32 packed = c << (sub * 3u);
+            packed |= __shfl_xor_sync(0xffffffffu, packed, 1);
+            packed |= __shfl_xor_sync(0xffffffffu, packed, 2);
+            packed |= __shfl_xor_sync(0xffffffffu, packed, 4);
+            if (sub == 0u) {
+                u8* pb = dst + grp * 12u + sb * 3u;
+                pb[0] = (u8) (packed & 0xffu);
+                pb[1] = (u8) ((packed >> 8) & 0xffu);
+                pb[2] = (u8) ((packed >> 16) & 0xffu);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) cc += __shfl_xor_sync(0xffffffffu, cc, mask);
+        const float scale = (norm > 0.0f && cc > 0.0f) ? norm * rsqrtf(cc) : 0.0f;
+        if (lane == 0u) sc[grp] = f32_to_f16(scale);
+    }
+    const unsigned int total_u16 = (kv_tq_head_bytes<BITS>(hd) - data_bytes) >> 1;
+    for (unsigned int u = ng + threadIdx.x; u < total_u16; u += blockDim.x) sc[u] = 0;
+}
+
+template <int BITS>
+static __device__ __forceinline__ void kv_quant_tq_rows_body(const float* src, u8* dst, unsigned int pos0,
+                                                             unsigned int nkv, unsigned int hd, unsigned int rows) {
+    __shared__ __align__(16) float vrot[512];
+    const unsigned int kh = blockIdx.x, j = blockIdx.y;
+    if (kh >= nkv || j >= rows) return;
+    const unsigned int hs = kv_tq_head_bytes<BITS>(hd), rs = nkv * hs;
+    const float* sp = src + ((u64) j * nkv + kh) * hd;
+    u8* dp = dst + (u64) (pos0 + j) * rs + (u64) kh * hs;
+    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) vrot[i] = sp[i];
+    __syncthreads();
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5, ng = hd >> 5;
+    for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(vrot + grp * 32u, lane, false);
+    __syncthreads();
+    kv_quant_head_tq<BITS>(vrot, dp, hd);
+}
+
+extern "C" __global__ void kv_quant_tq4_rows(const float* src, u8* dst, unsigned int pos0, unsigned int nkv,
+                                              unsigned int hd, unsigned int rows) {
+    kv_quant_tq_rows_body<4>(src, dst, pos0, nkv, hd, rows);
+}
+
+extern "C" __global__ void kv_quant_tq3_rows(const float* src, u8* dst, unsigned int pos0, unsigned int nkv,
+                                              unsigned int hd, unsigned int rows) {
+    kv_quant_tq_rows_body<3>(src, dst, pos0, nkv, hd, rows);
+}
+
+template <bool FAST, int KBITS>
+static __device__ __forceinline__ void head_norm_rope_qgk_one_tq(const float* qg, float* q, float* gate, const float* wq,
+                                                                 const float* kk, u8* kc_row, const float* wk,
+                                                                 unsigned int nh, unsigned int d, float eps,
+                                                                 unsigned int pos, unsigned int rope_dims, float theta,
+                                                                 unsigned int b) {
+    __shared__ __align__(16) float tmp[512];
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5, ng = d >> 5;
+    if (b < nh) {
+        const float* x = qg + (u64) b * 2 * d;
+        float* y = q + (u64) b * d;
+        float* g = gate + (u64) b * d;
+        for (unsigned int i = threadIdx.x; i < d; i += blockDim.x) g[i] = x[d + i];
+        if (FAST) {
+            rmsnorm_one_f(x, wq, y, d, eps);
+            __syncthreads();
+            rope_one_t(y, pos, rope_dims);
+        } else {
+            rmsnorm_one(x, wq, y, d, eps);
+            __syncthreads();
+            rope_one(y, pos, rope_dims, theta);
+        }
+        __syncthreads();
+        for (unsigned int i = threadIdx.x; i < d; i += blockDim.x) tmp[i] = y[i];
+        __syncthreads();
+        for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(tmp + grp * 32u, lane, false);
+        __syncthreads();
+        for (unsigned int i = threadIdx.x; i < d; i += blockDim.x) y[i] = tmp[i];
+    } else {
+        const unsigned int kh = b - nh;
+        const float* x = kk + (u64) kh * d;
+        if (FAST) {
+            rmsnorm_one_f(x, wk, tmp, d, eps);
+            __syncthreads();
+            rope_one_t(tmp, pos, rope_dims);
+        } else {
+            rmsnorm_one(x, wk, tmp, d, eps);
+            __syncthreads();
+            rope_one(tmp, pos, rope_dims, theta);
+        }
+        __syncthreads();
+        for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(tmp + grp * 32u, lane, false);
+        __syncthreads();
+        kv_quant_head_tq<KBITS>(tmp, kc_row + (u64) kh * kv_tq_head_bytes<KBITS>(d), d);
+    }
+}
+
+extern "C" __global__ void head_norm_rope_qgk_rows_tq4(const float* qg, float* q, float* gate, const float* wq,
+                                                       const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                       unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                       unsigned int rope_dims, float theta) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<4>(d);
+    head_norm_rope_qgk_one_tq<false, 4>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                        kc + (pos0 + j) * rs, wk, nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_ftq4(const float* qg, float* q, float* gate, const float* wq,
+                                                        const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                        unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                        unsigned int rope_dims, float theta) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<4>(d);
+    head_norm_rope_qgk_one_tq<true, 4>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                       kc + (pos0 + j) * rs, wk, nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_tq4(const float* qg, float* q, float* gate, const float* wq,
+                                                            const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                            unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                            unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<4>(d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_tq<false, 4>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                        kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_ftq4(const float* qg, float* q, float* gate, const float* wq,
+                                                             const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                             unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                             unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<4>(d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_tq<true, 4>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                       kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+
+extern "C" __global__ void head_norm_rope_qgk_rows_tq3(const float* qg, float* q, float* gate, const float* wq,
+                                                       const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                       unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                       unsigned int rope_dims, float theta) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<3>(d);
+    head_norm_rope_qgk_one_tq<false, 3>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                        kc + (pos0 + j) * rs, wk, nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_ftq3(const float* qg, float* q, float* gate, const float* wq,
+                                                        const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                        unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                        unsigned int rope_dims, float theta) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<3>(d);
+    head_norm_rope_qgk_one_tq<true, 3>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                       kc + (pos0 + j) * rs, wk, nh, d, eps, pos0 + (unsigned int) j, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_tq3(const float* qg, float* q, float* gate, const float* wq,
+                                                            const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                            unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                            unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<3>(d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_tq<false, 3>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                        kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+extern "C" __global__ void head_norm_rope_qgk_rows_tree_ftq3(const float* qg, float* q, float* gate, const float* wq,
+                                                             const float* kk, u8* kc, const float* wk, unsigned int nh,
+                                                             unsigned int nkv, unsigned int d, float eps, unsigned int pos0,
+                                                             unsigned int rope_dims, float theta, unsigned int depths_packed) {
+    const u64 j = blockIdx.y, qd = (u64) nh * d, kd = (u64) nkv * d, rs = (u64) nkv * kv_tq_head_bytes<3>(d);
+    const unsigned int pos = pos0 + tree_depth(depths_packed, (unsigned int) j);
+    head_norm_rope_qgk_one_tq<true, 3>(qg + j * 2 * qd, q + j * qd, gate + j * qd, wq, kk + j * kd,
+                                       kc + (pos0 + j) * rs, wk, nh, d, eps, pos, rope_dims, theta, blockIdx.x);
+}
+
+// One 32-element group of a Q8_KV key row against q (unrotated): sum_i q[i] * k8[i], times the group's fp16 scale.
+static __device__ __forceinline__ float tq_kdot_q8_g32(const float* qp, const u8* kb, const u16* ks, unsigned int g32) {
+    const uint4* k4 = (const uint4*) (kb + g32 * 32u);
+    const float* q = qp + g32 * 32u;
+    const uint4 a = k4[0], b = k4[1];
+    const float gp = dot4_q8(q, a.x) + dot4_q8(q + 4, a.y) + dot4_q8(q + 8, a.z) + dot4_q8(q + 12, a.w)
+                   + dot4_q8(q + 16, b.x) + dot4_q8(q + 20, b.y) + dot4_q8(q + 24, b.z) + dot4_q8(q + 28, b.w);
+    return gp * f16_to_f32(ks[g32]);
+}
+
+static __device__ __forceinline__ float dot8_tq4(const float* qp, u32 packed, const float* lut) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (unsigned int k = 0; k < 8u; ++k)
+        acc = fmaf(qp[k], lut[(packed >> (k * 4u)) & 0xfu], acc);
+    return acc;
+}
+
+static __device__ __forceinline__ float dot32_tq3(const float* qp, const u32* w3, const float* lut) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (unsigned int k = 0; k < 32u; ++k) {
+        const unsigned int bit = k * 3u;
+        const unsigned int wi = bit >> 5;
+        const unsigned int sh = bit & 31u;
+        u32 code = w3[wi] >> sh;
+        if (sh > 29u) code |= (w3[wi + 1u] << (32u - sh));
+        acc = fmaf(qp[k], lut[code & 7u], acc);
+    }
+    return acc;
+}
+
+template <int BITS>
+static __device__ __forceinline__ float tq_elem(const u8* buf, unsigned int j, const float* lut) {
+    if constexpr (BITS == 4) {
+        const u8 b = buf[j >> 1];
+        return lut[(j & 1u) ? (b >> 4) : (b & 0xfu)];
+    } else {
+        const u8* p = buf + (j >> 3) * 3u;
+        const u32 w = (u32) p[0] | ((u32) p[1] << 8) | ((u32) p[2] << 16);
+        return lut[(w >> ((j & 7u) * 3u)) & 7u];
+    }
+}
+
+template <int BITS>
+static __device__ __forceinline__ float4 tq_elem4(const u8* buf, unsigned int j4, float sc, const float* lut) {
+    if constexpr (BITS == 4) {
+        const u16 w = (u16) buf[j4 >> 1] | ((u16) buf[(j4 >> 1) + 1u] << 8);
+        return make_float4(lut[w & 0xfu] * sc, lut[(w >> 4) & 0xfu] * sc,
+                           lut[(w >> 8) & 0xfu] * sc, lut[(w >> 12) & 0xfu] * sc);
+    } else {
+        const u8* p = buf + (j4 >> 3) * 3u;
+        const u32 w = ((u32) p[0] | ((u32) p[1] << 8) | ((u32) p[2] << 16)) >> ((j4 & 4u) ? 12u : 0u);
+        return make_float4(lut[w & 7u] * sc, lut[(w >> 3) & 7u] * sc,
+                           lut[(w >> 6) & 7u] * sc, lut[(w >> 9) & 7u] * sc);
+    }
+}
+
+template <int KB, int VB>
+static __device__ __forceinline__ void attention_head_tq(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                         unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int h) {
+    const unsigned int g = h / group;
+    const unsigned int khs = kv_tq_head_bytes<KB>(hd), krs = nkv * khs, kdb = kv_tq_data_bytes<KB>(hd);
+    const unsigned int vhs = kv_tq_head_bytes<VB>(hd), vrs = nkv * vhs, vdb = kv_tq_data_bytes<VB>(hd);
+    const unsigned int ng = hd >> 5;
+    const float* qh = q + (u64) h * hd;
+    double* sc = scratch + (u64) h * stride;
+    const double scale = 1.0 / sqrt((double) hd);
+    double mx = -1e300;
+    __shared__ __align__(16) float qs[512];
+    __shared__ float scs[256];
+    __shared__ unsigned int ps[256];
+    __shared__ float s_klut[16];
+    __shared__ float s_vlut[16];
+    if constexpr (KB == 4) { if (threadIdx.x < 16u) s_klut[threadIdx.x] = TQ_C4[threadIdx.x]; }
+    else if constexpr (KB == 3) { if (threadIdx.x < 8u) s_klut[threadIdx.x] = TQ_C3[threadIdx.x]; }
+    if constexpr (VB == 4) { if (threadIdx.x < 16u) s_vlut[threadIdx.x] = TQ_C4[threadIdx.x]; }
+    else { if (threadIdx.x < 8u) s_vlut[threadIdx.x] = TQ_C3[threadIdx.x]; }
+    const bool use_smem = hd <= 512 && (hd & 31u) == 0u;
+    if (use_smem) {
+        for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = qh[i];
+    }
+    __syncthreads();
+    const float* qp = use_smem ? qs : qh;
+    for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+        const unsigned int p = toks ? toks[t] : t;
+        const u8* kb = kc + (u64) p * krs + (u64) g * khs;
+        const u16* ks = (const u16*) (kb + kdb);
+        double s = 0.0;
+        if constexpr (KB == 8) {
+            for (unsigned int g32 = 0; g32 < ng; ++g32) s += (double) tq_kdot_q8_g32(qp, kb, ks, g32);
+        } else {
+            for (unsigned int g32 = 0; g32 < ng; ++g32) {
+                const float sc_k = f16_to_f32(ks[g32]);
+                float part = 0.0f;
+                if constexpr (KB == 4) {
+                    const uint4 kv = ((const uint4*) kb)[g32];
+                    const float* qsub = qp + g32 * 32u;
+                    part = dot8_tq4(qsub, kv.x, s_klut) + dot8_tq4(qsub + 8u, kv.y, s_klut)
+                         + dot8_tq4(qsub + 16u, kv.z, s_klut) + dot8_tq4(qsub + 24u, kv.w, s_klut);
+                } else {
+                    const u32* kw = (const u32*) (kb + g32 * 12u);
+                    const u32 w[3] = { kw[0], kw[1], kw[2] };
+                    part = dot32_tq3(qp + g32 * 32u, w, s_klut);
+                }
+                s += (double) (part * sc_k);
+            }
+        }
+        s *= scale;
+        sc[t] = s;
+        mx = fmax(mx, s);
+    }
+    mx = block_max(mx);
+    double z = 0.0;
+    for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+        const double e = (double) expf((float) (sc[t] - mx));
+        sc[t] = e;
+        z += e;
+    }
+    z = block_sum(z);
+    __syncthreads();
+    if (use_smem && hd <= blockDim.x) {
+        const unsigned int j = threadIdx.x;
+        const unsigned int vgrp = j >> 5;
+        double acc = 0.0;
+        for (unsigned int tile = 0; tile < ntok; tile += 256u) {
+            const unsigned int t = tile + threadIdx.x;
+            __syncthreads();
+            if (t < ntok) {
+                scs[threadIdx.x] = (float) sc[t];
+                ps[threadIdx.x] = toks ? toks[t] : t;
+            }
+            __syncthreads();
+            if (j < hd) {
+                const unsigned int n = min(256u, ntok - tile);
+                for (unsigned int r0 = 0; r0 < n; r0 += 16u) {
+                    float part = 0.0f;
+                    for (unsigned int r = r0; r < r0 + 16u && r < n; ++r) {
+                        const u8* vb = vc + (u64) ps[r] * vrs + (u64) g * vhs;
+                        const float vv = tq_elem<VB>(vb, j, s_vlut) * f16_to_f32(((const u16*) (vb + vdb))[vgrp]);
+                        part = fmaf(scs[r], vv, part);
+                    }
+                    acc += (double) part;
+                }
+            }
+        }
+        if (j < hd) qs[j] = (float) (acc / z);
+        __syncthreads();
+        const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+        for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(qs + grp * 32u, lane, true);
+        __syncthreads();
+        if (j < hd) o[h * hd + j] = qs[j] * sigmoidf_ref(gate[h * hd + j]);
+        return;
+    }
+    for (unsigned int j = threadIdx.x; j < hd; j += blockDim.x) {
+        const unsigned int vgrp = j >> 5;
+        double acc = 0.0;
+        for (unsigned int t0 = 0; t0 < ntok; t0 += 16u) {
+            float part = 0.0f;
+            for (unsigned int t = t0; t < t0 + 16u && t < ntok; ++t) {
+                const unsigned int p = toks ? toks[t] : t;
+                const u8* vb = vc + (u64) p * vrs + (u64) g * vhs;
+                const float vv = tq_elem<VB>(vb, j, s_vlut) * f16_to_f32(((const u16*) (vb + vdb))[vgrp]);
+                part = fmaf((float) sc[t], vv, part);
+            }
+            acc += (double) part;
+        }
+        if (use_smem) qs[j] = (float) (acc / z);
+        else o[h * hd + j] = (float) (acc / z);
+    }
+    __syncthreads();
+    if (use_smem) {
+        const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+        for (unsigned int grp = warp; grp < ng; grp += nwarps) tq_wht32_warp(qs + grp * 32u, lane, true);
+        __syncthreads();
+        for (unsigned int j = threadIdx.x; j < hd; j += blockDim.x) o[h * hd + j] = qs[j] * sigmoidf_ref(gate[h * hd + j]);
+    }
+}
+
+template <int KB, int VB, bool TC = false>
+static __device__ __forceinline__ void att_v3_body_tq(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                      unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                      double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                      unsigned int group, unsigned int nh, unsigned int hb) {
+    const u64 row = blockIdx.y;
+    const unsigned int g = blockIdx.x;
+    const unsigned int h0 = g * group;
+    const unsigned int nhh = group;
+    const unsigned int khs = kv_tq_head_bytes<KB>(hd), krs = nkv * khs, kdb = kv_tq_data_bytes<KB>(hd);
+    const unsigned int vhs = kv_tq_head_bytes<VB>(hd), vrs = nkv * vhs, vdb = kv_tq_data_bytes<VB>(hd);
+    const unsigned int ng = hd >> 5;
+    const float* qrow = q + row * nh * hd;
+    const float* gaterow = gate + row * nh * hd;
+    float* orow = o + row * nh * hd;
+    const u32* tk = toks + row * tstride;
+    const unsigned int ntok = ntoks[row];
+    float* scr = (float*) scratch_d + row * nh * stride;
+    __shared__ __align__(16) float qs[V3H * 256];
+    __shared__ __align__(16) float scs[256 * V3H];
+    __shared__ unsigned int ps[256];
+    __shared__ float wred[V3H * 8];
+    __shared__ float s_klut[16];
+    __shared__ float s_vlut[16];
+    const unsigned int tid = threadIdx.x;
+    if constexpr (KB == 4) { if (tid < 16u) s_klut[tid] = TQ_C4[tid]; }
+    else if constexpr (KB == 3) { if (tid < 8u) s_klut[tid] = TQ_C3[tid]; }
+    if constexpr (VB == 4) { if (tid < 16u) s_vlut[tid] = TQ_C4[tid]; }
+    else { if (tid < 8u) s_vlut[tid] = TQ_C3[tid]; }
+    for (unsigned int idx = tid; idx < V3H * 256; idx += 256) qs[idx] = 0.0f;
+    __syncthreads();
+    const float scale = 1.0f / sqrtf((float) hd);
+    float mx[V3H];
+    #pragma unroll
+    for (unsigned int a = 0; a < V3H; ++a) mx[a] = -1e30f;
+    if constexpr (KB == 8 && TC) {
+        __shared__ __align__(16) unsigned short qh[16][264];
+        __shared__ float wred2[V3H * 8];
+        const unsigned int warp = tid >> 5, lane = tid & 31, grp8 = lane >> 2, tg = lane & 3;
+        for (unsigned int idx = tid; idx < 16 * hd; idx += 256) {
+            const unsigned int a = idx / hd, i = idx % hd;
+            const float x = a < nhh ? qrow[(u64) (h0 + a) * hd + i] : 0.0f;
+            unsigned int hv;
+            asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(hv) : "f"(0.0f), "f"(x));
+            qh[a][i] = (unsigned short) (hv & 0xffffu);
+        }
+        __syncthreads();
+        float mxl[2][2];
+        #pragma unroll
+        for (unsigned int nt = 0; nt < 2; ++nt) { mxl[nt][0] = -1e30f; mxl[nt][1] = -1e30f; }
+        const unsigned int ntile = (ntok + 15) / 16;
+        for (unsigned int tile = warp; tile < ntile; tile += 8) {
+            const unsigned int t0 = tile * 16, ta = t0 + grp8, tb = t0 + grp8 + 8;
+            const u8* ka_b = kc + (u64) (ta < ntok ? tk[ta] : 0u) * krs + (u64) g * khs;
+            const u8* kb_b = kc + (u64) (tb < ntok ? tk[tb] : 0u) * krs + (u64) g * khs;
+            float c[2][4];
+            #pragma unroll
+            for (unsigned int nt = 0; nt < 2; ++nt)
+                #pragma unroll
+                for (unsigned int e = 0; e < 4; ++e) c[nt][e] = 0.0f;
+            for (unsigned int g32 = 0; g32 < ng; ++g32) {
+                const float sa = f16_to_f32(((const u16*) (ka_b + kdb))[g32]);
+                const float sb = f16_to_f32(((const u16*) (kb_b + kdb))[g32]);
+                float cg[2][4];
+                #pragma unroll
+                for (unsigned int nt = 0; nt < 2; ++nt)
+                    #pragma unroll
+                    for (unsigned int e = 0; e < 4; ++e) cg[nt][e] = 0.0f;
+                #pragma unroll
+                for (unsigned int ksub = 0; ksub < 32; ksub += 16) {
+                    const unsigned int k0 = g32 * 32 + ksub;
+                    const u16 r00 = *(const u16*) (ka_b + k0 + tg * 2);
+                    const u16 r01 = *(const u16*) (ka_b + k0 + 8 + tg * 2);
+                    const u16 r10 = *(const u16*) (kb_b + k0 + tg * 2);
+                    const u16 r11 = *(const u16*) (kb_b + k0 + 8 + tg * 2);
+                    unsigned int A0, A1, A2, A3;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A0) : "f"((float) (i8) (r00 >> 8)), "f"((float) (i8) (r00 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A1) : "f"((float) (i8) (r10 >> 8)), "f"((float) (i8) (r10 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A2) : "f"((float) (i8) (r01 >> 8)), "f"((float) (i8) (r01 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A3) : "f"((float) (i8) (r11 >> 8)), "f"((float) (i8) (r11 & 0xffu)));
+                    #pragma unroll
+                    for (unsigned int nt = 0; nt < 2; ++nt) {
+                        const unsigned int B0 = *(const unsigned int*) &qh[nt * 8 + grp8][k0 + tg * 2];
+                        const unsigned int B1 = *(const unsigned int*) &qh[nt * 8 + grp8][k0 + 8 + tg * 2];
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+f"(cg[nt][0]), "+f"(cg[nt][1]), "+f"(cg[nt][2]), "+f"(cg[nt][3])
+                                     : "r"(A0), "r"(A1), "r"(A2), "r"(A3), "r"(B0), "r"(B1));
+                    }
+                }
+                #pragma unroll
+                for (unsigned int nt = 0; nt < 2; ++nt) {
+                    c[nt][0] = fmaf(cg[nt][0], sa, c[nt][0]);
+                    c[nt][1] = fmaf(cg[nt][1], sa, c[nt][1]);
+                    c[nt][2] = fmaf(cg[nt][2], sb, c[nt][2]);
+                    c[nt][3] = fmaf(cg[nt][3], sb, c[nt][3]);
+                }
+            }
+            #pragma unroll
+            for (unsigned int nt = 0; nt < 2; ++nt)
+                #pragma unroll
+                for (unsigned int e = 0; e < 4; ++e) {
+                    const unsigned int tok = t0 + grp8 + (e >= 2 ? 8 : 0), head = nt * 8 + tg * 2 + (e & 1);
+                    if (tok < ntok && head < nhh) {
+                        const float sv = c[nt][e] * scale;
+                        scr[(u64) (h0 + head) * stride + tok] = sv;
+                        mxl[nt][e & 1] = fmaxf(mxl[nt][e & 1], sv);
+                    }
+                }
+        }
+        #pragma unroll
+        for (unsigned int nt = 0; nt < 2; ++nt)
+            #pragma unroll
+            for (unsigned int e = 0; e < 2; ++e) {
+                float v = mxl[nt][e];
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+                v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+                const unsigned int head = nt * 8 + tg * 2 + e;
+                if (grp8 == 0 && head < V3H) wred2[head * 8 + warp] = v;
+            }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int a = 0; a < V3H; ++a) {
+            float r = wred2[a * 8];
+            #pragma unroll
+            for (unsigned int k = 1; k < 8; ++k) r = fmaxf(r, wred2[a * 8 + k]);
+            mx[a] = r;
+        }
+        __syncthreads();
+    } else {
+        for (unsigned int idx = tid; idx < nhh * hd; idx += 256) qs[(idx / hd) * 256 + idx % hd] = qrow[(u64) h0 * hd + idx];
+        __syncthreads();
+        for (unsigned int base = 0; base < ntok; base += 512u) {
+            const u8* kb[2];
+            bool ok[2];
+            #pragma unroll
+            for (unsigned int u = 0; u < 2u; ++u) {
+                const unsigned int t = base + tid + 256u * u;
+                ok[u] = t < ntok;
+                kb[u] = kc + (u64) (ok[u] ? tk[t] : 0u) * krs + (u64) g * khs;
+            }
+            float s[2][V3H];
+            #pragma unroll
+            for (unsigned int u = 0; u < 2u; ++u)
+                #pragma unroll
+                for (unsigned int a = 0; a < V3H; ++a) s[u][a] = 0.0f;
+            for (unsigned int g32 = 0; g32 < ng; ++g32) {
+                const float sc_k0 = f16_to_f32(((const u16*) (kb[0] + kdb))[g32]);
+                const float sc_k1 = f16_to_f32(((const u16*) (kb[1] + kdb))[g32]);
+                float gp[2][V3H];
+                #pragma unroll
+                for (unsigned int u = 0; u < 2u; ++u)
+                    #pragma unroll
+                    for (unsigned int a = 0; a < V3H; ++a) gp[u][a] = 0.0f;
+                const unsigned int off = g32 * 32u;
+                if constexpr (KB == 8) {
+                    #pragma unroll
+                    for (unsigned int c = 0; c < 2u; ++c) {
+                        const uint4 kv0 = ((const uint4*) kb[0])[g32 * 2u + c];
+                        const uint4 kv1 = ((const uint4*) kb[1])[g32 * 2u + c];
+                        const unsigned int sub = off + c * 16u;
+                        #pragma unroll
+                        for (unsigned int a = 0; a < V3H; ++a) {
+                            if (a < nhh) {
+                                const float* qp = &qs[a * 256u + sub];
+                                gp[0][a] += dot4_q8(qp, kv0.x) + dot4_q8(qp + 4, kv0.y) + dot4_q8(qp + 8, kv0.z) + dot4_q8(qp + 12, kv0.w);
+                                gp[1][a] += dot4_q8(qp, kv1.x) + dot4_q8(qp + 4, kv1.y) + dot4_q8(qp + 8, kv1.z) + dot4_q8(qp + 12, kv1.w);
+                            }
+                        }
+                    }
+                } else if constexpr (KB == 4) {
+                    const uint4 kv0 = ((const uint4*) kb[0])[g32];
+                    const uint4 kv1 = ((const uint4*) kb[1])[g32];
+                    #pragma unroll
+                    for (unsigned int a = 0; a < V3H; ++a) {
+                        if (a < nhh) {
+                            const float* qp = &qs[a * 256u + off];
+                            gp[0][a] = dot8_tq4(qp, kv0.x, s_klut) + dot8_tq4(qp + 8u, kv0.y, s_klut)
+                                     + dot8_tq4(qp + 16u, kv0.z, s_klut) + dot8_tq4(qp + 24u, kv0.w, s_klut);
+                            gp[1][a] = dot8_tq4(qp, kv1.x, s_klut) + dot8_tq4(qp + 8u, kv1.y, s_klut)
+                                     + dot8_tq4(qp + 16u, kv1.z, s_klut) + dot8_tq4(qp + 24u, kv1.w, s_klut);
+                        }
+                    }
+                } else {
+                    const u32* kw0 = (const u32*) (kb[0] + g32 * 12u);
+                    const u32* kw1 = (const u32*) (kb[1] + g32 * 12u);
+                    const u32 w0[3] = { kw0[0], kw0[1], kw0[2] };
+                    const u32 w1[3] = { kw1[0], kw1[1], kw1[2] };
+                    #pragma unroll
+                    for (unsigned int a = 0; a < V3H; ++a) {
+                        if (a < nhh) {
+                            const float* qp = &qs[a * 256u + off];
+                            gp[0][a] = dot32_tq3(qp, w0, s_klut);
+                            gp[1][a] = dot32_tq3(qp, w1, s_klut);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (unsigned int a = 0; a < V3H; ++a) {
+                    if (a < nhh) {
+                        s[0][a] = fmaf(gp[0][a], sc_k0, s[0][a]);
+                        s[1][a] = fmaf(gp[1][a], sc_k1, s[1][a]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (unsigned int u = 0; u < 2u; ++u) {
+                if (ok[u]) {
+                    const unsigned int t = base + tid + 256u * u;
+                    #pragma unroll
+                    for (unsigned int a = 0; a < V3H; ++a) {
+                        if (a < nhh) {
+                            s[u][a] *= scale;
+                            scr[(u64) (h0 + a) * stride + t] = s[u][a];
+                            mx[a] = fmaxf(mx[a], s[u][a]);
+                        }
+                    }
+                }
+            }
+        }
+        block12_reduce(mx, wred, true);
+    }
+    const unsigned int grp = tid >> 6, c4 = (tid & 63u) * 4u, vgrp = c4 >> 5;
+    float zt[V3H];
+    #pragma unroll
+    for (unsigned int a = 0; a < V3H; ++a) zt[a] = 0.0f;
+    float4 acc[V3H];
+    #pragma unroll
+    for (unsigned int a = 0; a < V3H; ++a) acc[a] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (unsigned int tile = 0; tile < ntok; tile += 256u) {
+        __syncthreads();
+        const unsigned int n = min(256u, ntok - tile);
+        #pragma unroll
+        for (unsigned int a = 0; a < V3H; ++a) {
+            float e = 0.0f;
+            if (a < nhh && tid < n) {
+                e = expf(scr[(u64) (h0 + a) * stride + tile + tid] - mx[a]);
+                zt[a] += e;
+            }
+            scs[tid * V3H + a] = e;
+        }
+        ps[tid] = tid < n ? tk[tile + tid] : 0u;
+        __syncthreads();
+        if (c4 < hd) {
+            const unsigned int npad = (n + 31u) & ~31u;
+            for (unsigned int rb = 0; rb < npad; rb += 32u) {
+                #pragma unroll
+                for (unsigned int kb = 0; kb < 8u; kb += 4u) {
+                    float4 v[4];
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        const unsigned int r = rb + grp * 8u + kb + k;
+                        const u8* vb = vc + (u64) ps[r] * vrs + (u64) g * vhs;
+                        const float vs = f16_to_f32(((const u16*) (vb + vdb))[vgrp]);
+                        v[k] = tq_elem4<VB>(vb, c4, vs, s_vlut);
+                    }
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        const unsigned int r = rb + grp * 8u + kb + k;
+                        #pragma unroll
+                        for (unsigned int h4 = 0; h4 < V3H / 4; ++h4) {
+                            const float4 w = *(const float4*) &scs[r * V3H + h4 * 4u];
+                            acc[h4 * 4 + 0].x = fmaf(w.x, v[k].x, acc[h4 * 4 + 0].x); acc[h4 * 4 + 0].y = fmaf(w.x, v[k].y, acc[h4 * 4 + 0].y);
+                            acc[h4 * 4 + 0].z = fmaf(w.x, v[k].z, acc[h4 * 4 + 0].z); acc[h4 * 4 + 0].w = fmaf(w.x, v[k].w, acc[h4 * 4 + 0].w);
+                            acc[h4 * 4 + 1].x = fmaf(w.y, v[k].x, acc[h4 * 4 + 1].x); acc[h4 * 4 + 1].y = fmaf(w.y, v[k].y, acc[h4 * 4 + 1].y);
+                            acc[h4 * 4 + 1].z = fmaf(w.y, v[k].z, acc[h4 * 4 + 1].z); acc[h4 * 4 + 1].w = fmaf(w.y, v[k].w, acc[h4 * 4 + 1].w);
+                            acc[h4 * 4 + 2].x = fmaf(w.z, v[k].x, acc[h4 * 4 + 2].x); acc[h4 * 4 + 2].y = fmaf(w.z, v[k].y, acc[h4 * 4 + 2].y);
+                            acc[h4 * 4 + 2].z = fmaf(w.z, v[k].z, acc[h4 * 4 + 2].z); acc[h4 * 4 + 2].w = fmaf(w.z, v[k].w, acc[h4 * 4 + 2].w);
+                            acc[h4 * 4 + 3].x = fmaf(w.w, v[k].x, acc[h4 * 4 + 3].x); acc[h4 * 4 + 3].y = fmaf(w.w, v[k].y, acc[h4 * 4 + 3].y);
+                            acc[h4 * 4 + 3].z = fmaf(w.w, v[k].z, acc[h4 * 4 + 3].z); acc[h4 * 4 + 3].w = fmaf(w.w, v[k].w, acc[h4 * 4 + 3].w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    block12_reduce(zt, wred, false);
+    #pragma unroll
+    for (unsigned int k = 1u; k < 4u; ++k) {
+        __syncthreads();
+        if (grp == k && c4 < hd) {
+            #pragma unroll
+            for (unsigned int a = 0; a < V3H; ++a) *(float4*) &qs[a * 256u + c4] = acc[a];
+        }
+        __syncthreads();
+        if (grp == 0u && c4 < hd) {
+            #pragma unroll
+            for (unsigned int a = 0; a < V3H; ++a) {
+                const float4 x = *(const float4*) &qs[a * 256u + c4];
+                acc[a].x += x.x; acc[a].y += x.y; acc[a].z += x.z; acc[a].w += x.w;
+            }
+        }
+    }
+    __syncthreads();
+    if (grp == 0u && c4 < hd) {
+        #pragma unroll
+        for (unsigned int a = 0; a < V3H; ++a) {
+            if (a < nhh) {
+                const float inv = 1.0f / zt[a];
+                *(float4*) &qs[a * 256u + c4] = make_float4(acc[a].x * inv, acc[a].y * inv, acc[a].z * inv, acc[a].w * inv);
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned int warp = tid >> 5, lane = tid & 31u, total_chunks = nhh * ng;
+    for (unsigned int ch = warp; ch < total_chunks; ch += 8u) {
+        tq_wht32_warp(&qs[(ch / ng) * 256u + (ch % ng) * 32u], lane, true);
+    }
+    __syncthreads();
+    if (grp == 0u && c4 < hd) {
+        #pragma unroll
+        for (unsigned int a = 0; a < V3H; ++a) {
+            if (a < nhh) {
+                const float* gt = gaterow + (u64) (h0 + a) * hd + c4;
+                float* op = orow + (u64) (h0 + a) * hd + c4;
+                const float4 vout = *(const float4*) &qs[a * 256u + c4];
+                op[0] = vout.x * sigmoidf_ref(gt[0]);
+                op[1] = vout.y * sigmoidf_ref(gt[1]);
+                op[2] = vout.z * sigmoidf_ref(gt[2]);
+                op[3] = vout.w * sigmoidf_ref(gt[3]);
+            }
+        }
+    }
+}
+
+template <int KB, int VB, bool TC = false, bool TREE = false>
+static __device__ __forceinline__ void att_dense_body_tq(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                         double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh, unsigned int hb,
+                                                         unsigned int p0 = 0u, unsigned int anc_lo = 0u, unsigned int anc_hi = 0u) {
+    const u64 row = blockIdx.y;
+    const unsigned int nsplit = (group + hb - 1u) / hb;
+    const unsigned int g = blockIdx.x / nsplit, part = blockIdx.x % nsplit;
+    const unsigned int h0 = g * group + part * hb;
+    const unsigned int nhh = min(hb, group - part * hb);
+    const unsigned int khs = kv_tq_head_bytes<KB>(hd), krs = nkv * khs, kdb = kv_tq_data_bytes<KB>(hd);
+    const unsigned int vhs = kv_tq_head_bytes<VB>(hd), vrs = nkv * vhs, vdb = kv_tq_data_bytes<VB>(hd);
+    const unsigned int ng = hd >> 5;
+    const float* qrow = q + row * nh * hd;
+    const float* gaterow = gate + row * nh * hd;
+    float* orow = o + row * nh * hd;
+    const unsigned int ntok = TREE ? ntok0 : (ntok0 + (unsigned int) row);
+    const unsigned int anc_mask = TREE ? tree_anc_mask(anc_lo, anc_hi, (unsigned int) row) : 0u;
+    float* scr = (float*) scratch_d + row * nh * stride;
+    __shared__ __align__(16) float qs[HBMAX][256];
+    __shared__ float scs[HBMAX][256];
+    __shared__ unsigned int ps[256];
+    __shared__ float s_klut[16];
+    __shared__ float s_vlut[16];
+    if constexpr (KB == 4) { if (threadIdx.x < 16u) s_klut[threadIdx.x] = TQ_C4[threadIdx.x]; }
+    else if constexpr (KB == 3) { if (threadIdx.x < 8u) s_klut[threadIdx.x] = TQ_C3[threadIdx.x]; }
+    if constexpr (VB == 4) { if (threadIdx.x < 16u) s_vlut[threadIdx.x] = TQ_C4[threadIdx.x]; }
+    else { if (threadIdx.x < 8u) s_vlut[threadIdx.x] = TQ_C3[threadIdx.x]; }
+    const float scale = 1.0f / sqrtf((float) hd);
+    float mx[HBMAX];
+    #pragma unroll
+    for (unsigned int a = 0; a < HBMAX; ++a) mx[a] = -1e30f;
+    if constexpr (KB == 8 && TC) {
+        __shared__ __align__(16) unsigned short qh[8][264];
+        const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp8 = lane >> 2, tg = lane & 3;
+        for (unsigned int idx = threadIdx.x; idx < 8 * hd; idx += blockDim.x) {
+            const unsigned int a = idx / hd, i = idx % hd;
+            const float x = a < nhh ? qrow[(u64) (h0 + a) * hd + i] : 0.0f;
+            unsigned int hv;
+            asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(hv) : "f"(0.0f), "f"(x));
+            qh[a][i] = (unsigned short) (hv & 0xffffu);
+        }
+        __syncthreads();
+        float m0 = -1e30f, m1 = -1e30f;
+        const unsigned int ntile = (ntok + 15) / 16;
+        for (unsigned int tile = warp; tile < ntile; tile += 8) {
+            const unsigned int t0 = tile * 16, ta = min(t0 + grp8, ntok - 1), tb = min(t0 + grp8 + 8, ntok - 1);
+            const u8* ka_b = kc + (u64) ta * krs + (u64) g * khs;
+            const u8* kb_b = kc + (u64) tb * krs + (u64) g * khs;
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            for (unsigned int g32 = 0; g32 < ng; ++g32) {
+                const float sa = f16_to_f32(((const u16*) (ka_b + kdb))[g32]);
+                const float sb = f16_to_f32(((const u16*) (kb_b + kdb))[g32]);
+                float cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f, cg3 = 0.0f;
+                #pragma unroll
+                for (unsigned int ksub = 0; ksub < 32; ksub += 16) {
+                    const unsigned int k0 = g32 * 32 + ksub;
+                    const u16 r00 = *(const u16*) (ka_b + k0 + tg * 2);
+                    const u16 r01 = *(const u16*) (ka_b + k0 + 8 + tg * 2);
+                    const u16 r10 = *(const u16*) (kb_b + k0 + tg * 2);
+                    const u16 r11 = *(const u16*) (kb_b + k0 + 8 + tg * 2);
+                    unsigned int A0, A1, A2, A3;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A0) : "f"((float) (i8) (r00 >> 8)), "f"((float) (i8) (r00 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A1) : "f"((float) (i8) (r10 >> 8)), "f"((float) (i8) (r10 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A2) : "f"((float) (i8) (r01 >> 8)), "f"((float) (i8) (r01 & 0xffu)));
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(A3) : "f"((float) (i8) (r11 >> 8)), "f"((float) (i8) (r11 & 0xffu)));
+                    const unsigned int B0 = *(const unsigned int*) &qh[grp8][k0 + tg * 2];
+                    const unsigned int B1 = *(const unsigned int*) &qh[grp8][k0 + 8 + tg * 2];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(cg0), "+f"(cg1), "+f"(cg2), "+f"(cg3)
+                                 : "r"(A0), "r"(A1), "r"(A2), "r"(A3), "r"(B0), "r"(B1));
+                }
+                c0 = fmaf(cg0, sa, c0);
+                c1 = fmaf(cg1, sa, c1);
+                c2 = fmaf(cg2, sb, c2);
+                c3 = fmaf(cg3, sb, c3);
+            }
+            const unsigned int pa = t0 + grp8, pb = t0 + grp8 + 8, h_a = tg * 2, h_b = tg * 2 + 1;
+            const bool pa_ok = !TREE || pa < p0 || (((anc_mask >> (pa - p0)) & 1u) != 0u);
+            const bool pb_ok = !TREE || pb < p0 || (((anc_mask >> (pb - p0)) & 1u) != 0u);
+            if (pa < ntok) {
+                if (h_a < nhh) {
+                    if (pa_ok) { const float sv = c0 * scale; scr[(u64) (h0 + h_a) * stride + pa] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pa] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pa_ok) { const float sv = c1 * scale; scr[(u64) (h0 + h_b) * stride + pa] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pa] = -1e30f; }
+                }
+            }
+            if (pb < ntok) {
+                if (h_a < nhh) {
+                    if (pb_ok) { const float sv = c2 * scale; scr[(u64) (h0 + h_a) * stride + pb] = sv; m0 = fmaxf(m0, sv); }
+                    else { scr[(u64) (h0 + h_a) * stride + pb] = -1e30f; }
+                }
+                if (h_b < nhh) {
+                    if (pb_ok) { const float sv = c3 * scale; scr[(u64) (h0 + h_b) * stride + pb] = sv; m1 = fmaxf(m1, sv); }
+                    else { scr[(u64) (h0 + h_b) * stride + pb] = -1e30f; }
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned int a = 0; a < HBMAX; ++a) {
+            if (a == tg * 2) mx[a] = m0;
+            if (a == tg * 2 + 1) mx[a] = m1;
+        }
+    } else {
+        for (unsigned int idx = threadIdx.x; idx < nhh * hd; idx += blockDim.x) qs[idx / hd][idx % hd] = qrow[(u64) h0 * hd + idx];
+        __syncthreads();
+        for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+            if constexpr (TREE) {
+                if (t >= p0 && (((anc_mask >> (t - p0)) & 1u) == 0u)) {
+                    #pragma unroll
+                    for (unsigned int a = 0; a < HBMAX; ++a) if (a < nhh) scr[(u64) (h0 + a) * stride + t] = -1e30f;
+                    continue;
+                }
+            }
+            const u8* kb = kc + (u64) t * krs + (u64) g * khs;
+            const u16* ks = (const u16*) (kb + kdb);
+            float s[HBMAX];
+            #pragma unroll
+            for (unsigned int a = 0; a < HBMAX; ++a) s[a] = 0.0f;
+            for (unsigned int g32 = 0; g32 < ng; ++g32) {
+                const float sc_k = f16_to_f32(ks[g32]);
+                float gp[HBMAX];
+                #pragma unroll
+                for (unsigned int a = 0; a < HBMAX; ++a) gp[a] = 0.0f;
+                const unsigned int off = g32 * 32u;
+                if constexpr (KB == 8) {
+                    #pragma unroll
+                    for (unsigned int c = 0; c < 2u; ++c) {
+                        const uint4 kv = ((const uint4*) kb)[g32 * 2u + c];
+                        const unsigned int sub = off + c * 16u;
+                        #pragma unroll
+                        for (unsigned int a = 0; a < HBMAX; ++a) {
+                            if (a < nhh) {
+                                const float* qp = &qs[a][sub];
+                                gp[a] += dot4_q8(qp, kv.x) + dot4_q8(qp + 4, kv.y) + dot4_q8(qp + 8, kv.z) + dot4_q8(qp + 12, kv.w);
+                            }
+                        }
+                    }
+                } else if constexpr (KB == 4) {
+                    const uint4 kv = ((const uint4*) kb)[g32];
+                    #pragma unroll
+                    for (unsigned int a = 0; a < HBMAX; ++a) {
+                        if (a < nhh) {
+                            const float* qp = &qs[a][off];
+                            gp[a] = dot8_tq4(qp, kv.x, s_klut) + dot8_tq4(qp + 8u, kv.y, s_klut)
+                                  + dot8_tq4(qp + 16u, kv.z, s_klut) + dot8_tq4(qp + 24u, kv.w, s_klut);
+                        }
+                    }
+                } else {
+                    const u32* kw = (const u32*) (kb + g32 * 12u);
+                    const u32 w[3] = { kw[0], kw[1], kw[2] };
+                    #pragma unroll
+                    for (unsigned int a = 0; a < HBMAX; ++a)
+                        if (a < nhh) gp[a] = dot32_tq3(&qs[a][off], w, s_klut);
+                }
+                #pragma unroll
+                for (unsigned int a = 0; a < HBMAX; ++a)
+                    if (a < nhh) s[a] = fmaf(gp[a], sc_k, s[a]);
+            }
+            #pragma unroll
+            for (unsigned int a = 0; a < HBMAX; ++a) {
+                if (a < nhh) {
+                    s[a] *= scale;
+                    scr[(u64) (h0 + a) * stride + t] = s[a];
+                    mx[a] = fmaxf(mx[a], s[a]);
+                }
+            }
+        }
+    }
+    float z[HBMAX];
+    #pragma unroll
+    for (unsigned int a = 0; a < HBMAX; ++a) {
+        z[a] = 1.0f;
+        if (a < nhh) {
+            const float m = (float) block_max((double) mx[a]);
+            float zt = 0.0f;
+            float* sc = scr + (u64) (h0 + a) * stride;
+            for (unsigned int t = threadIdx.x; t < ntok; t += blockDim.x) {
+                const float e = expf(sc[t] - m);
+                sc[t] = e;
+                zt += e;
+            }
+            z[a] = (float) block_sum((double) zt);
+        }
+    }
+    __syncthreads();
+    const unsigned int j = threadIdx.x;
+    const unsigned int vgrp = j >> 5;
+    float acc[HBMAX];
+    #pragma unroll
+    for (unsigned int a = 0; a < HBMAX; ++a) acc[a] = 0.0f;
+    for (unsigned int tile = 0; tile < ntok; tile += 256u) {
+        __syncthreads();
+        const unsigned int n = min(256u, ntok - tile);
+        for (unsigned int idx = threadIdx.x; idx < nhh * 256u; idx += blockDim.x) {
+            const unsigned int a = idx / 256u, r = idx % 256u;
+            if (r < n) scs[a][r] = scr[(u64) (h0 + a) * stride + tile + r];
+        }
+        if (threadIdx.x < n) ps[threadIdx.x] = tile + threadIdx.x;
+        __syncthreads();
+        if (j < hd) {
+            for (unsigned int r0 = 0; r0 < n; r0 += 16u) {
+                float p[HBMAX];
+                #pragma unroll
+                for (unsigned int a = 0; a < HBMAX; ++a) p[a] = 0.0f;
+                for (unsigned int r = r0; r < r0 + 16u && r < n; ++r) {
+                    const u8* vb = vc + (u64) ps[r] * vrs + (u64) g * vhs;
+                    const float v = tq_elem<VB>(vb, j, s_vlut) * f16_to_f32(((const u16*) (vb + vdb))[vgrp]);
+                    #pragma unroll
+                    for (unsigned int a = 0; a < HBMAX; ++a) if (a < nhh) p[a] = fmaf(scs[a][r], v, p[a]);
+                }
+                #pragma unroll
+                for (unsigned int a = 0; a < HBMAX; ++a) acc[a] += p[a];
+            }
+        }
+    }
+    __syncthreads();
+    if (j < hd) {
+        #pragma unroll
+        for (unsigned int a = 0; a < HBMAX; ++a) if (a < nhh) qs[a][j] = acc[a] / z[a];
+    }
+    __syncthreads();
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, total_chunks = nhh * ng;
+    for (unsigned int ch = warp; ch < total_chunks; ch += 8u) {
+        tq_wht32_warp(&qs[ch / ng][(ch % ng) * 32u], lane, true);
+    }
+    __syncthreads();
+    if (j < hd) {
+        #pragma unroll
+        for (unsigned int a = 0; a < HBMAX; ++a)
+            if (a < nhh) orow[(u64) (h0 + a) * hd + j] = qs[a][j] * sigmoidf_ref(gaterow[(u64) (h0 + a) * hd + j]);
+    }
+}
+
+extern "C" __global__ void attention_heads_tq44(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                unsigned int stride, unsigned int nkv, unsigned int hd, unsigned int group) {
+    attention_head_tq<4, 4>(q, kc, vc, toks, ntok, gate, o, scratch, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_rows_tq44(const float* q, const u8* kc, const u8* vc, unsigned int ntok0,
+                                                     const float* gate, float* o, double* scratch, unsigned int stride,
+                                                     unsigned int nkv, unsigned int hd, unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<4, 4>(q + j * qd, kc, vc, nullptr, ntok0 + (unsigned int) j, gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_sel_rows_tq44(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                         double* scratch, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<4, 4>(q + j * qd, kc, vc, toks + j * tstride, ntoks[j], gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_v3_tq44(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<4, 4>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_f32_tq44(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<4, 4>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_tq44(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                    double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                                    unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<4, 4, false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+
+extern "C" __global__ void attention_heads_tq43(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                unsigned int stride, unsigned int nkv, unsigned int hd, unsigned int group) {
+    attention_head_tq<4, 3>(q, kc, vc, toks, ntok, gate, o, scratch, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_rows_tq43(const float* q, const u8* kc, const u8* vc, unsigned int ntok0,
+                                                     const float* gate, float* o, double* scratch, unsigned int stride,
+                                                     unsigned int nkv, unsigned int hd, unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<4, 3>(q + j * qd, kc, vc, nullptr, ntok0 + (unsigned int) j, gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_sel_rows_tq43(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                         double* scratch, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<4, 3>(q + j * qd, kc, vc, toks + j * tstride, ntoks[j], gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_v3_tq43(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<4, 3>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_f32_tq43(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<4, 3>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_tq43(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                    double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                                    unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<4, 3, false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+
+extern "C" __global__ void attention_heads_tq33(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                unsigned int stride, unsigned int nkv, unsigned int hd, unsigned int group) {
+    attention_head_tq<3, 3>(q, kc, vc, toks, ntok, gate, o, scratch, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_rows_tq33(const float* q, const u8* kc, const u8* vc, unsigned int ntok0,
+                                                     const float* gate, float* o, double* scratch, unsigned int stride,
+                                                     unsigned int nkv, unsigned int hd, unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<3, 3>(q + j * qd, kc, vc, nullptr, ntok0 + (unsigned int) j, gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_sel_rows_tq33(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                         double* scratch, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<3, 3>(q + j * qd, kc, vc, toks + j * tstride, ntoks[j], gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_v3_tq33(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<3, 3>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_f32_tq33(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<3, 3>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_tq33(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                    double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                                    unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<3, 3, false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+
+// q8 keys (unrotated, so q is too) with TurboQuant values.
+extern "C" __global__ void attention_heads_tq84(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                unsigned int stride, unsigned int nkv, unsigned int hd, unsigned int group) {
+    attention_head_tq<8, 4>(q, kc, vc, toks, ntok, gate, o, scratch, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_rows_tq84(const float* q, const u8* kc, const u8* vc, unsigned int ntok0,
+                                                     const float* gate, float* o, double* scratch, unsigned int stride,
+                                                     unsigned int nkv, unsigned int hd, unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<8, 4>(q + j * qd, kc, vc, nullptr, ntok0 + (unsigned int) j, gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_sel_rows_tq84(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                         double* scratch, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<8, 4>(q + j * qd, kc, vc, toks + j * tstride, ntoks[j], gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_v3_tq84(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<8, 4>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_tc_tq84(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<8, 4, true>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_f32_tq84(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<8, 4>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tc_tq84(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                              double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                              unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<8, 4, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_tq84(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                    double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                                    unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<8, 4, false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_tc_tq84(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                   unsigned int group, unsigned int nh, unsigned int hb,
+                                                                   unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<8, 4, true, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+
+extern "C" __global__ void attention_heads_tq83(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                unsigned int ntok, const float* gate, float* o, double* scratch,
+                                                unsigned int stride, unsigned int nkv, unsigned int hd, unsigned int group) {
+    attention_head_tq<8, 3>(q, kc, vc, toks, ntok, gate, o, scratch, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_rows_tq83(const float* q, const u8* kc, const u8* vc, unsigned int ntok0,
+                                                     const float* gate, float* o, double* scratch, unsigned int stride,
+                                                     unsigned int nkv, unsigned int hd, unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<8, 3>(q + j * qd, kc, vc, nullptr, ntok0 + (unsigned int) j, gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void attention_heads_sel_rows_tq83(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                         unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                         double* scratch, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                         unsigned int group, unsigned int nh) {
+    const u64 j = blockIdx.y, qd = (u64) nh * hd;
+    attention_head_tq<8, 3>(q + j * qd, kc, vc, toks + j * tstride, ntoks[j], gate + j * qd, o + j * qd,
+                            scratch + j * nh * stride, stride, nkv, hd, group, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_v3_tq83(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<8, 3>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void __launch_bounds__(256) attention_group_sel_rows_tc_tq83(const float* q, const u8* kc, const u8* vc, const u32* toks,
+                                                                                   unsigned int tstride, const u32* ntoks, const float* gate, float* o,
+                                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                                   unsigned int group, unsigned int nh, unsigned int hb) {
+    att_v3_body_tq<8, 3, true>(q, kc, vc, toks, tstride, ntoks, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_f32_tq83(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                               double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                               unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<8, 3>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tc_tq83(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                              double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                              unsigned int group, unsigned int nh, unsigned int hb) {
+    att_dense_body_tq<8, 3, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_f32_tq83(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                    double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                    unsigned int group, unsigned int nh, unsigned int hb,
+                                                                    unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<8, 3, false, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+extern "C" __global__ void attention_group_dense_rows_tree_tc_tq83(const float* q, const u8* kc, const u8* vc, unsigned int ntok0, const float* gate, float* o,
+                                                                   double* scratch_d, unsigned int stride, unsigned int nkv, unsigned int hd,
+                                                                   unsigned int group, unsigned int nh, unsigned int hb,
+                                                                   unsigned int p0, unsigned int anc_lo, unsigned int anc_hi) {
+    att_dense_body_tq<8, 3, true, true>(q, kc, vc, ntok0, gate, o, scratch_d, stride, nkv, hd, group, nh, hb, p0, anc_lo, anc_hi);
+}
+
 // ------------------------------------------------------------------------------------ lm_head Q2_P proxy + sparse top-K
 // Quantizes rotated inputs xr[0..m-1][cols] (from exl3_rotate_rows_f32) into per-128 s8x4 (xq) + f32 scale (x_sc)
 // + precomputed bias correction (-3 * x_sc * sum(xq)) for dp4a.s32.u32 scoring against tile-interleaved 2-bit W_q2.

@@ -2,6 +2,98 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.111] — 2026-12-03
+### Added
+- **Hide and Delete on chat bubbles:** under each of your messages (beside Copy and Resend) and on a reply's hover tools (beside Copy). Hide folds the message or the whole reply to a line with Show; ShadowZero still reads it, and the hidden marks are saved with the chat (`hidden`, history indices). Delete takes it out of the chat and out of what ShadowZero reads (your message goes with its reply; a reply goes alone, with every step and tool result it ran), after a second click within 4 s; the saved chat is written over, and snapshots / collapses after it move with it. Not while a reply is running, and not the whole chat (docs/STATUS.md 2026-12-03 (273)).
+
+## [0.1.110] — 2026-12-02
+### Removed
+- **Layer looping (`--loop-layers`, `--loop-adapter`, `--loop-passes`, `SHADOWZERO_LOOP_*`) of 0.1.105-0.1.109:** the trained adapter ran ~20% slower than the plain model (~800 against ~1,020 tok/s prefill, ~56 against ~72 tok/s decode) with no measured gain in answers. Removed `loop_adapter.rs`, the `loop_*` kernels, the LoRA hooks and the per-pass state; the layer schedule stays as the stage's layers in order (the default path's StagePipe indexing of 0.1.108 is unchanged). Conversation snapshots keep the same cache directory (docs/STATUS.md 2026-12-02 (272)).
+
+## [0.1.109] — 2026-12-02
+### Fixed
+- **`--loop-adapter` long prompts no longer allocate their anchor / m_prev buffers (2 x 218 MB at 5,330 tokens) on the full RTX 5070:** they are carved from the lent expert cache in `big_batch_on` (`SHADOWZERO_LOOP_CARVE=0` restores the allocation). The allocation pushed the card past its Windows budget and part of the server was evicted, so a start ran either fast or 1.5-10x slow; with 300 MiB held by another program the fixed build keeps 798 tok/s prefill against 307 (docs/STATUS.md 2026-12-02 (270)).
+
+### Optimized
+- **BF16 Pre-Folded Weights, Tensor Core A-Projections, Coalesced Token-Tiled B-Kernels, Multi-LoRA Fusion, and CUDA Graph Capture for `--loop-adapter` in [`loop_adapter.rs`](crates/shadowzero-cuda/src/loop_adapter.rs), [`forward.cu`](kernels/forward.cu), [`kernels.rs`](crates/shadowzero-cuda/src/kernels.rs), and [`session.rs`](crates/shadowzero-cuda/src/session.rs):**
+  - Converted pre-folded 2D adapter matrices (`entry_a`, `entry_b_t`, `mix_a`, `mix_b_t`, `lora_a`, `lora_b_eff_t`) from FP32 (`~268 MiB`) to BF16 (`~134 MiB`, matching `ckpt_final.json` `"fp32_lora_eval": false`), freeing `~134 MiB` of VRAM on Stage 1 for additional routed-expert cache slots.
+  - Replaced scalar FP32 A-projections with `matvec_cols_bf16` (`m < 16`) and Tensor Core `mma_cols_bf16` (`m >= 16`) across `2,048`-token LoRA chunks and `256`/`512`-token workspace/mixer chunks, and transposed all B-matrices to `[rank, out_dim]` BF16 with 16-token shared-memory/register tiling (`loop_lora_b_add1_bf16`, `loop_lora_b_add4_bf16`, `loop_workspace_combine_bf16`, `loop_mixer_combine_bf16`) and PDL overlap (`pdl_wait` / `pdl_launch_dependents`).
+  - Fused `HCWorkspaceEntry`'s dual RMSNorms into `loop_grouped_rmsnorm_ws` over a contiguous `[nt, 2 * hc_dim]` buffer and fused shared-input LoRAs (`GdnIn`: `qkv/z/b/a`, `QsaIn`: `q/k/v`, `ShIn`: `gate/up`) into 2 launches per group instead of 4–8.
+  - Captured `loop_pre_layer` (`anchor` save, `HCWorkspaceEntry`, `HCCrossPassMixer`) and `m_prev` saves directly inside `graph_segment` (`step_opt`) and `batch_graph_segment` (`batch`), eliminating legacy-stream-0 ↔ `gstream` synchronization barriers during decode and speculative verification.
+
+## [0.1.108] — 2026-12-02
+### Optimized
+- **Schedule-Aware `StagePipe` (`stage_pipe_read` / `stage_copy` / `moe_staged` / `dev_plan*`) for Looped Stages in [`session.rs`](crates/shadowzero-cuda/src/session.rs) and [`session_pipeline.rs`](crates/shadowzero-cuda/src/session_pipeline.rs):**
+  - Decoupled double-buffered `StagePipe` parity (`step_idx & 1`), triple read-ahead buffer parity (`step_idx % 3`), `sp.ready` / `sp.layer` tracking, lookahead bounds (`step_idx + 1/2/3 < self.schedule.len()`), and device planner half-buffer selection from physical layer index `l`, using schedule index `step_idx` instead while keeping all weight/cache/RAM lookups on `self.schedule[step_idx].phys`.
+  - Re-enabled overlapped `StagePipe` (`moe_staged` + `devplan` + `big_batch_on`) during long-prompt prefill on looped stages (such as Stage 1 `16..48` under `--loop-adapter`).
+
+## [0.1.107] — 2026-12-02
+### Added
+- **Native Trained Loop-Adapter Support (`--loop-adapter <PATH> [--loop-passes N]` / `SHADOWZERO_LOOP_ADAPTER`, `SHADOWZERO_LOOP_PASSES`) in [`loop_adapter.rs`](crates/shadowzero-cuda/src/loop_adapter.rs), [`forward.cu`](kernels/forward.cu), [`kernels.rs`](crates/shadowzero-cuda/src/kernels.rs), [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`session_pipeline.rs`](crates/shadowzero-cuda/src/session_pipeline.rs), and [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Added FP32 NVRTC CUDA kernels (`loop_grouped_rmsnorm`, `loop_lora_proj_a`, `loop_lora_proj_b_add`, `loop_workspace_proj_a`, `loop_workspace_combine`, `loop_mixer_combine`) and safetensors + JSON metadata loader matching `alesha-pro/Looped-Qwen3.8-Flash-Next` (`v3`, `qwen4_exp`, `gated_workspace`) math.
+  - Pre-folds pass-conditioned `HCWorkspaceEntry` (`tanh` state gate + mix gate), per-step `HCCrossPassMixer` (`gamma`, `delta_kappa`), per-pass core LoRAs (`140` hooks across layers `16..32` on GDN `qkv/z/a/b/out`, QSA `q/k/v/o`, MoE router gate, and shared expert `gate/up/down`), and `70` coda LoRAs on layers `32..40`.
+  - Stage-aware loading allocates 0 bytes on non-overlapping stages (such as Stage 0 `0..16` on dual-GPU `--split 16`) and wires `anchor`/`m_prev` capture, `HCWorkspaceEntry`, `HCCrossPassMixer`, and LoRA deltas into both single-token CUDA-graph decode and batched prefill/verify paths, while preserving `big_batch_on()` on unpiped looped stages with non-overlapping expert scratch reservation.
+  - Scoped `ConvDisk::open_for_kv` cache directories by `loopadp{start}-{end}x{passes}` and surfaced active loop adapter configuration in `GpuSession::report()` and server startup logs.
+
+## [0.1.106] — 2026-12-02
+### Fixed
+- **Per-Stage Loop Guards for `StagePipe`, `VerifyPrefetch`, and Two-Group Verify Pipeline in [`session.rs`](crates/shadowzero-cuda/src/session.rs) and [`session_pipeline.rs`](crates/shadowzero-cuda/src/session_pipeline.rs):**
+  - Replaced global `self.loop_spec.is_none()` checks in `lend_cache_local`, `vpf_target`, and `pipeline_ok` with `!self.stage_has_loop()` (`self.schedule.len() > self.layers.1 - self.layers.0`).
+  - **Why:** On dual-GPU runs where the loop sits on Stage 0 (e.g. `--gpus 0,1 --split 16 --loop-layers 8..16`), Stage 1 (`16..48`, streaming experts from RAM) has a linear schedule and no loop of its own, yet `self.loop_spec.is_none()` disabled `StagePipe` (`moe_staged`) and `big_batch_on()`, dropping Stage 1 long-prompt prefill from `2,048` rows to `8` rows per pass. Scoping the guard per-stage restores `StagePipe` and `2,048`-row prompt batching on the non-looped stage.
+
+## [0.1.105] — 2026-12-02
+### Added
+- **Inference-Time Middle-Layer Looping Prototype (RYS, `--loop-layers START..END[xPASSES]` / `SHADOWZERO_LOOP_LAYERS`) in [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`session_pipeline.rs`](crates/shadowzero-cuda/src/session_pipeline.rs), and [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Added `LoopSpec` (`START..END`, optional `xPASSES`, default `2`) and `LayerStep` execution scheduling decoupling physical layers (`phys`: weights, `ExpertCache`, `res_eaddr`, attention/DeltaNet layer type) from logical state slots (`slot`: `delta`, `attn` KV/indexer caches, `replay` buffers, CUDA graph & merged-projection job keys).
+  - Enforced 4-layer cycle alignment (`(end - start) % attn_interval == 0`), PLE layer exclusion (`start > ple_layer`), and single-stage dual-GPU containment, with `step.pass == 0` guarding PLE injection and `step.is_last_pass` guarding DFlash tap capture.
+  - Scoped `ConvDisk::open_for_kv` cache directories by the active loop tag (`loop{start}-{end}x{passes}`), surfaced active loop config in `GpuSession::report()` and server startup logs, and added unit tests for `LoopSpec` parsing and `build_schedule`.
+
+## [0.1.104] — 2026-12-01
+### Fixed
+- **Online Expert Cache Adaptation Now Opt-In (`--expert-adapt` / `SHADOWZERO_EXPERT_ADAPT=1`) in [`session.rs`](crates/shadowzero-cuda/src/session.rs):**
+  - Switched `adapt_experts` / `SHADOWZERO_EXPERT_ADAPT` from default-ON to opt-in (preserving `--no-expert-adapt` and `--exact` as explicit opt-outs) and adjusted opt-in cadence defaults (`SHADOWZERO_ADAPT_EVERY=64`, `SHADOWZERO_ADAPT_SWAPS=1` from `8` / `4`).
+  - **Why:** Live 64K dual-GPU profiling on `mixD18` (`--gpus 0,1 --split 16`) showed default-ON adaptation triggered `24,121` main-stream-blocking PCIe swaps and `53,236` hysteresis cache rejections (`81%` of misses routed to scratch) against an already `99.8%`-hit `routing-code-agent.shrc` placement; default `serve` returns to plain LRU + `.shrc` placement with zero swap stalls.
+
+## [0.1.103] — 2026-12-01
+### Added / Optimized
+- **TurboQuant KV Cache (`--kv-quant f32|q8|q8-turbo4|q8-turbo3|turbo4|turbo4-3|turbo3`, adapted from `RustingStudio/RustingStrata` `kv_turbo.rs` + `kernels.cu`) in [`forward.cu`](kernels/forward.cu), [`kernels.rs`](crates/shadowzero-cuda/src/kernels.rs), [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`convdisk.rs`](crates/shadowzero-serve/src/convdisk.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs), [`main.rs`](crates/shadowzero/src/main.rs):**
+  - Added 32-element Walsh-Hadamard rotation (`tq_wht32_warp`) with exact $S^{31}$ Beta-marginal Lloyd-Max 3-bit and 4-bit codebooks (`TQ_C3`/`TQ_C4`), per-32 norm correction (`||x|| / ||q||`, `144 B/head` for 4-bit and `112 B/head` for 3-bit at `hd = 256` with zero wasted padding), bank-conflict-free shared-memory LUT lookups (`s_klut`/`s_vlut`), and inverse WHT-32 strictly preceding `sigmoid(gate)`.
+  - Added asymmetric `(k_row_bytes, v_row_bytes)` buffer/snapshot/rollback handling (including disk snapshot v2 format storing V's stride independently while keeping v1 backward compatibility), format-scoped conversation disk cache (`ConvDisk::open_for_kv`), and exact per-format KV sizing in `auto_split` / `auto_split_first`.
+  - Added `q8-turbo4` and `q8-turbo3` (`Q8_KV` keys paired with WHT-32 4/3-bit values), fixed GQA head-outer key reloads across `att_v3_body_tq` / `att_dense_body_tq`, and added 6 FP16 Tensor Core `mma.sync.aligned.m16n8k16` Q·K kernels (`attention_group_{sel_rows,dense_rows,dense_rows_tree}_tc_tq8{4,3}`).
+  - Fixed `ppl --kld-check` floor bias so both reference and candidate log-softmax distributions pass through the same `SZLOGIT1` quantizer (`0.000000` KLD on identical runs).
+- **Verification & Measurements (`mixD18` EXL3, `--gpus 0,1 --split 16 --ram-tier-gib 36 --tensor-prompt`):**
+  - CUDA tests: `drift` (`2/2`), `kv_q8` (`3/3`), `tree_verify` (`5/5`), `turbo_kv` (`4/4`, reconstruction cos `0.99574` at 4-bit / `0.98489` at 3-bit, worst group norm error `0.000409` / `0.000440`, TC vs F32 attention match `1.000000`), and `shadowzero-cuda --lib` (`23/23`).
+  - `3,072`-token prefill (`--batch 512`, `docs/STATUS.md`) vs `f32` (`PPL 9.3061`, `28.3 s`, `13,861` expert slots):
+    - `q8` (default): mean KLD `0.01071`, top-1 `94.69%`, `31.2 s`, `13,907` slots
+    - `q8-turbo4`: mean KLD `0.03313` (decode `0.02268`), top-1 `90.36%`, `31.1 s`, `13,918` slots
+    - `turbo4`: mean KLD `0.04066`, top-1 `89.39%`, `31.1 s`, `13,928` slots
+    - `q8-turbo3`: mean KLD `0.06687`, top-1 `87.30%`, `31.0 s`, `13,918` slots
+    - `turbo4-3`: mean KLD `0.07819`, top-1 `86.10%`, `31.4 s`, `13,928` slots
+    - `turbo3`: mean KLD `0.08991`, top-1 `84.96%`, `31.3 s`, `13,928` slots
+  - Kept `q8` as default (`--exact` forces `f32`), with all 5 TurboQuant modes opt-in via `--kv-quant` / `SHADOWZERO_KV_QUANT`.
+
+## [0.1.102] — 2026-11-30
+### Added
+- **Logit KLD Verification Harness (adapted from `RustingStudio/RustingStrata` `tools/kld_compare.py`) in [`main.rs`](crates/shadowzero/src/main.rs) and [`tools/kld_compare.py`](tools/kld_compare.py):**
+  - Added `--kld-out PATH`, `--kld-check BASE_PATH`, and `--max-kld X` (default `0.01`) to `shadowzero ppl` using compact `SZLOGIT1` (`u16` quantized log-softmax floored at `max_logp - 16.0` with per-row `scale` / `offset`).
+  - Added standalone [`tools/kld_compare.py`](tools/kld_compare.py) supporting both `SZLOGIT1` and llama.cpp / RustingStrata `_logits_` formats (reporting byte-identity, mean/max KLD, top-1 agreement, max `|Δlogp|`, moved rows, and PPL delta).
+  - **Verification:** `cargo test -p shadowzero` (`4/4` unit + `1/1` backends + `8/8` reference + `9/9` two_stage passed), `cargo clippy --no-deps -p shadowzero -- -D warnings`, `python -m py_compile tools/kld_compare.py`, and synthetic `SZLOGIT1` self-test passed.
+
+## [0.1.101] — 2026-11-30
+### Added
+- **Pure-Rust GBNF Grammar, Ordered `response_format` (`json_object` / `json_schema`), and `logit_bias` (adapted from `RustingStudio/RustingStrata` `grammar.rs`) in [`grammar.rs`](crates/shadowzero-serve/src/grammar.rs), [`lib.rs`](crates/shadowzero-serve/src/lib.rs), [`responses.rs`](crates/shadowzero-serve/src/responses.rs), [`anthropic.rs`](crates/shadowzero-serve/src/anthropic.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Added zero-dependency GBNF parser, order-preserving `Json::parse_ordered` JSON-schema compiler (`type`, `properties`, `required`, `items`, `prefixItems`, `enum`, `const`, `anyOf`/`oneOf`, `allOf`, local `$ref`/`$defs`), `JSON_GBNF`, `parse_bias` (token ID or text string, `[-100, 100]` / `false`), cached per-model `TokenBytes`, and `Constraint` with a `[u64; 4]` 256-bit allowed next-byte fast mask and UTF-8 multi-byte span tracking.
+  - Wired into `/v1/chat/completions`, `/v1/responses` (`text.format`), and `/v1/messages`, defaulting `enable_thinking` to `false` when constrained unless explicitly set, and masking full logits into a reusable scratch buffer inside both standard decode and linear DFlash2 speculative verification (forcing `top_ok = false` and `tree_mode = false` so `logit_bias` and grammars cannot bypass or double-apply).
+  - **Verification:** `cargo test -p shadowzero-serve --lib` (`139/139` passed, including 4 unit tests in `grammar::tests` and `parses_grammar_response_format_and_logit_bias`) and `cargo clippy --no-deps -p shadowzero-serve -p shadowzero -- -D warnings` passed.
+
+## [0.1.100] — 2026-11-30
+### Added
+- **Online Dual-Timescale Expert Cache Adaptation & Auto-Learned Profiles (adapted from `RustingStudio/RustingStrata` `expert_cache.rs`) in [`placement.rs`](crates/shadowzero-model/src/placement.rs), [`session.rs`](crates/shadowzero-cuda/src/session.rs), [`engine.rs`](crates/shadowzero-serve/src/engine.rs), [`main.rs`](crates/shadowzero/src/main.rs):**
+  - Added binary `SHRP` (`RoutingProfile`) format with `from_counts`, `save_atomic`, `merge_layers` (for dual-GPU stage merging), and `RoutingCounts::load_any_order` so `--placement` accepts both `SHRC` and `SHRP` files.
+  - Added dual-timescale EMAs to `ExpertCache` (`short_ema` with `ADAPT_KEEP = 0.95` and `long_ema` with `ADAPT_LONG_KEEP = 0.999` per `SHADOWZERO_ADAPT_EVERY=8` decode tokens, plus isolated `prompt_ema` gently blended at 25% cap via `settle_prefill` so large prompts never skew decode profiles), hysteresis-gated admission (`1.5 * cold + 2.0`), coldest-EMA victim selection, and asynchronous `copy_stream` proactive swaps of hot RAM-tier experts strictly inside `evict_range[l]`.
+  - Added `--auto-profile PATH` / `SHADOWZERO_AUTO_PROFILE` (default ON in `serve`, saved periodically and on park/exit into `profiles/auto-<stem>.shrp`) and `--no-expert-adapt` (`--exact` keeps non-adaptive reference behavior).
+  - **Verification:** `cargo test -p shadowzero-model placement` (`4/4`), `cargo test -p shadowzero-cuda --lib` (`22/22`, including `dual_timescale_ema_and_prompt_isolation`, `coldest_victim_hysteresis_and_pin_protection`, and `plan_adapt_swaps_respects_pinned_ram_and_threshold`), and `cargo clippy --no-deps -p shadowzero-serve -p shadowzero -p shadowzero-model --lib -- -D warnings` passed.
+
 ## [0.1.99] — 2026-11-30
 ### Fixed
 - **Suffix-Chained Sampled Verification Panic When `k_pick == 1` ([`engine.rs`](crates/shadowzero-serve/src/engine.rs)):**

@@ -12,6 +12,7 @@ pub mod engine;
 pub mod events;
 pub mod fuzzy_edit;
 pub mod gpu_apps;
+pub mod grammar;
 pub mod mcp;
 pub mod memory;
 pub mod netinfo;
@@ -310,7 +311,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, peer: std::net::SocketAdd
                 StatusCode::OK,
                 &json!({
                     "model_path": s.model, "n_ctx": s.n_ctx, "engine": "shadow", "version": env!("CARGO_PKG_VERSION"),
-                    "sampling": "temperature, top_k, top_p, min_p, repeat_penalty / repetition_penalty, presence_penalty, frequency_penalty, seed; greedy when none is sent or temperature is 0",
+                    "sampling": "temperature, top_k, top_p, min_p, repeat_penalty / repetition_penalty, presence_penalty, frequency_penalty, seed, logit_bias, grammar, response_format; greedy when none is sent or temperature is 0",
                     "sampling_defaults": {"temperature": sampler::MODEL_TEMP, "top_k": sampler::MODEL_TOP_K, "top_p": sampler::MODEL_TOP_P},
                     "tools": true, "streaming": true, "default_generation_settings": {"n_ctx": s.n_ctx},
                     "endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/models", "/v1/gpu-apps", "/v1/gpu-apps/close"],
@@ -1145,6 +1146,51 @@ pub fn parse_chat(body: &Value) -> Result<(Vec<Message>, Options, usize, bool), 
     Ok((out, opts, max_tokens, stream))
 }
 
+pub(crate) type RequestConstraints = (Option<Arc<grammar::Grammar>>, Vec<(grammar::BiasKey, f32)>);
+
+/// Parses `grammar`, `response_format` (or `text.format` for `/v1/responses`), and `logit_bias`.
+/// When a grammar or schema constraint is active and thinking was not explicitly enabled, turns thinking off so the
+/// model immediately emits grammar-conforming tokens.
+pub(crate) fn parse_request_constraints(
+    raw_str: Option<&str>,
+    body: &Value,
+    opts: &mut Options,
+    rf_in_text: bool,
+) -> Result<RequestConstraints, String> {
+    let gram_str = match body.get("grammar") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(Arc::new(grammar::Grammar::parse(s)?)),
+        Some(_) => return Err("grammar must be a string".into()),
+    };
+    let rf_gram = if let Some(raw) = raw_str {
+        let j = grammar::Json::parse_ordered(raw)?;
+        let node = if rf_in_text { j.get("text").get("format") } else { j.get("response_format") };
+        grammar::response_format(node)?.map(Arc::new)
+    } else {
+        let rf_val = if rf_in_text {
+            body.get("text").and_then(|t| t.get("format"))
+        } else {
+            body.get("response_format")
+        };
+        if let Some(v) = rf_val.filter(|v| !v.is_null()) {
+            let s = serde_json::to_string(v).map_err(|e| e.to_string())?;
+            let j = grammar::Json::parse_ordered(&s)?;
+            grammar::response_format(&j)?.map(Arc::new)
+        } else {
+            None
+        }
+    };
+    if gram_str.is_some() && rf_gram.is_some() {
+        return Err("grammar and response_format cannot both be set".into());
+    }
+    let grammar = gram_str.or(rf_gram);
+    if grammar.is_some() && opts.thinking.is_none() {
+        opts.thinking = Some(false);
+    }
+    let bias = grammar::parse_bias(body.get("logit_bias").unwrap_or(&Value::Null))?;
+    Ok((grammar, bias))
+}
+
 /// The sampling parameters of a request body (OpenAI names, plus llama.cpp's `top_k`, `min_p`, `repeat_penalty`).
 fn parse_sampling(body: &Value) -> sampler::Sampling {
     let f = |k: &str| body.get(k).and_then(Value::as_f64).map(|v| v as f32);
@@ -1800,8 +1846,17 @@ async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
             )
         }
     };
-    let (messages, opts, max_tokens, stream) = match parse_chat(&body) {
+    let (messages, mut opts, max_tokens, stream) = match parse_chat(&body) {
         Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    let (grammar, logit_bias) = match parse_request_constraints(
+        std::str::from_utf8(&bytes).ok(),
+        &body,
+        &mut opts,
+        false,
+    ) {
+        Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
     let images = match parse_images(&body) {
@@ -1827,6 +1882,8 @@ async fn chat(req: Request<Incoming>, app: Arc<App>) -> Response<Body> {
             images,
             cache_prompt,
             sampling,
+            grammar,
+            logit_bias,
             tx,
         }))
         .is_err()
@@ -2213,5 +2270,47 @@ mod tests {
         assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_grammar_response_format_and_logit_bias() {
+        let raw = r#"{
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["ok"],
+                        "properties": {"ok": {"type": "boolean"}}
+                    }
+                }
+            },
+            "logit_bias": {"12": 1.5}
+        }"#;
+        let body: Value = serde_json::from_str(raw).unwrap();
+        let (_, mut opts, _, _) = parse_chat(&body).unwrap();
+        assert_eq!(opts.thinking, None);
+        let (gram, bias) = parse_request_constraints(Some(raw), &body, &mut opts, false).unwrap();
+        assert!(gram.is_some());
+        assert_eq!(opts.thinking, Some(false), "constrained decoding turns thinking off by default");
+        assert_eq!(bias, vec![(grammar::BiasKey::Id(12), 1.5)]);
+
+        let raw_conflict = r#"{
+            "grammar": "root ::= \"yes\"",
+            "response_format": {"type": "json_object"}
+        }"#;
+        let body_conflict: Value = serde_json::from_str(raw_conflict).unwrap();
+        let mut opts2 = Options::default();
+        assert!(parse_request_constraints(Some(raw_conflict), &body_conflict, &mut opts2, false).is_err());
+
+        let raw_resp = r#"{
+            "text": {"format": {"type": "json_object"}}
+        }"#;
+        let body_resp: Value = serde_json::from_str(raw_resp).unwrap();
+        let mut opts3 = Options { thinking: Some(true), ..Default::default() };
+        let (gram3, _) = parse_request_constraints(Some(raw_resp), &body_resp, &mut opts3, true).unwrap();
+        assert!(gram3.is_some());
+        assert_eq!(opts3.thinking, Some(true), "explicit thinking flag is preserved");
     }
 }

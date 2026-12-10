@@ -183,7 +183,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             if graphs && !attention && l != ple {
                 s.batch_graph_segment((l, rn_ready, mc, on, j0, s.bb.r.ptr), |s| {
                     s.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, mc);
-                    s.delta_batch(l, mc);
+                    s.delta_batch(l, l, mc);
                     s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), mc);
                     s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, mc);
                     s.moe_router_batch(l, mc);
@@ -191,9 +191,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             } else {
                 s.hc_read_batch(&format!("blk.{l}.hc_attn"), true, rn_ready, mc);
                 if attention {
-                    s.attention_batch(l, p0 + j0, mc);
+                    s.attention_batch(l, l, p0 + j0, mc);
                 } else {
-                    s.delta_batch(l, mc);
+                    s.delta_batch(l, l, mc);
                 }
                 s.hc_write_batch(Some(&format!("blk.{l}.hc_ffn_norm.weight")), mc);
                 s.hc_read_batch(&format!("blk.{l}.hc_ffn"), true, true, mc);
@@ -215,7 +215,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             Some("output_hc_norm.weight".to_string())
         };
         self.with_rows(j0, |s| {
-            s.moe_batch(l, mc, &mut logs[j0..j0 + mc], true, Some(gi));
+            let step_idx = l - s.layers.0;
+            s.moe_batch(step_idx, l, mc, &mut logs[j0..j0 + mc], true, Some(gi));
             s.hc_write_batch(next.as_deref(), mc);
             if s.df_feat().is_some() {
                 s.df_capture(l, s.bb.r.ptr, mc);

@@ -360,6 +360,222 @@ fn check_bpc_gate(cur: &PplMetrics, reference: &PplMetrics, max_bpc_delta_pct: f
     (bpc_delta_pct, ppl_delta_pct, top1_delta_pp, pass)
 }
 
+const KLD_MAGIC: &[u8; 8] = b"SZLOGIT1";
+
+fn log_softmax_into(logits: &[f32], out: &mut Vec<f64>) -> (f64, u32) {
+    out.clear();
+    out.reserve(logits.len());
+    let mut mx = f64::NEG_INFINITY;
+    let mut top_i = 0usize;
+    let mut top_v = f32::NEG_INFINITY;
+    for (i, &x) in logits.iter().enumerate() {
+        let xd = x as f64;
+        if xd > mx {
+            mx = xd;
+        }
+        if x > top_v {
+            top_v = x;
+            top_i = i;
+        }
+    }
+    let z: f64 = logits.iter().map(|&v| (v as f64 - mx).exp()).sum();
+    let log_z = mx + z.ln();
+    for &v in logits {
+        out.push(v as f64 - log_z);
+    }
+    (mx - log_z, top_i as u32)
+}
+
+/// One row as an `SZLOGIT1` file holds it: f32 scale, f32 offset, then each token's log-probability in u16 steps, floored at `max - 16`.
+fn kld_row(logits: &[f32], lp: &mut Vec<f64>, row: &mut Vec<u8>) {
+    let (max_lp, _) = log_softmax_into(logits, lp);
+    let offset = (max_lp - 16.0) as f32;
+    let scale = ((max_lp - offset as f64) / 65535.0) as f32;
+    let inv = if scale > 0.0 { 1.0 / (scale as f64) } else { 0.0 };
+    row.clear();
+    row.extend_from_slice(&scale.to_le_bytes());
+    row.extend_from_slice(&offset.to_le_bytes());
+    for &v in lp.iter() {
+        let q = ((v.max(offset as f64) - offset as f64) * inv).round().clamp(0.0, 65535.0) as u16;
+        row.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+/// An `SZLOGIT1` row's stored values and the log of their probabilities' sum (the floor adds mass, so a row is renormalized).
+fn kld_unrow(row: &[u8], out: &mut Vec<f64>) -> f64 {
+    let scale = f32::from_le_bytes(row[0..4].try_into().unwrap()) as f64;
+    let offset = f32::from_le_bytes(row[4..8].try_into().unwrap()) as f64;
+    out.clear();
+    out.extend(row[8..].as_chunks::<2>().0.iter().map(|c| offset + u16::from_le_bytes(*c) as f64 * scale));
+    out.iter().map(|v| v.exp()).sum::<f64>().ln()
+}
+
+struct KldWriter {
+    w: std::io::BufWriter<std::fs::File>,
+    n_vocab: usize,
+    lp_buf: Vec<f64>,
+    row_bytes: Vec<u8>,
+}
+
+impl KldWriter {
+    fn create(path: &std::path::Path, score_ids: &[u32], n_vocab: usize) -> Result<Self, String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        let n_scored = score_ids.len().saturating_sub(1);
+        let mut hdr = Vec::with_capacity(16 + score_ids.len() * 4);
+        hdr.extend_from_slice(KLD_MAGIC);
+        hdr.extend_from_slice(&(n_scored as u32).to_le_bytes());
+        hdr.extend_from_slice(&(n_vocab as u32).to_le_bytes());
+        for &id in score_ids {
+            hdr.extend_from_slice(&id.to_le_bytes());
+        }
+        w.write_all(&hdr).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self {
+            w,
+            n_vocab,
+            lp_buf: Vec::with_capacity(n_vocab),
+            row_bytes: Vec::with_capacity(8 + n_vocab * 2),
+        })
+    }
+
+    fn write_row(&mut self, logits: &[f32]) -> Result<(), String> {
+        use std::io::Write;
+        if logits.len() != self.n_vocab {
+            return Err(format!("kld-out vocab mismatch: {} vs {}", logits.len(), self.n_vocab));
+        }
+        kld_row(logits, &mut self.lp_buf, &mut self.row_bytes);
+        self.w.write_all(&self.row_bytes).map_err(|e| e.to_string())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        use std::io::Write;
+        self.w.flush().map_err(|e| e.to_string())
+    }
+}
+
+use std::io::Write as _;
+
+struct KldChecker {
+    r: std::io::BufReader<std::fs::File>,
+    n_vocab: usize,
+    raw_row: Vec<u8>,
+    cur_row: Vec<u8>,
+    lp_a: Vec<f64>,
+    lp_b: Vec<f64>,
+    rows: usize,
+    sum_kld: f64,
+    max_kld: f64,
+    top1_agree: usize,
+    worst_abs_dlogp: f64,
+    nll_base: f64,
+    nll_cur: f64,
+}
+
+impl KldChecker {
+    fn open(path: &std::path::Path, score_ids: &[u32], n_vocab: usize) -> Result<Self, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut r = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut hdr = [0u8; 16];
+        r.read_exact(&mut hdr).map_err(|e| format!("{}: {e}", path.display()))?;
+        if &hdr[..8] != KLD_MAGIC {
+            return Err(format!("{}: not an SZLOGIT1 file", path.display()));
+        }
+        let n_scored = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let f_vocab = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        if n_scored + 1 != score_ids.len() || f_vocab != n_vocab {
+            return Err(format!(
+                "{}: shape mismatch ({}x{} vs {}x{})",
+                path.display(),
+                n_scored,
+                f_vocab,
+                score_ids.len().saturating_sub(1),
+                n_vocab
+            ));
+        }
+        let mut id_bytes = vec![0u8; score_ids.len() * 4];
+        r.read_exact(&mut id_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut match_ids = true;
+        for (idx, chunk) in id_bytes.as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(*chunk) != score_ids[idx] {
+                match_ids = false;
+                break;
+            }
+        }
+        if !match_ids {
+            return Err(format!("{}: reference scored different token IDs", path.display()));
+        }
+        Ok(Self {
+            r,
+            n_vocab,
+            raw_row: vec![0u8; 8 + n_vocab * 2],
+            cur_row: Vec::with_capacity(8 + n_vocab * 2),
+            lp_a: Vec::with_capacity(n_vocab),
+            lp_b: Vec::with_capacity(n_vocab),
+            rows: 0,
+            sum_kld: 0.0,
+            max_kld: 0.0,
+            top1_agree: 0,
+            worst_abs_dlogp: 0.0,
+            nll_base: 0.0,
+            nll_cur: 0.0,
+        })
+    }
+
+    fn check_row(&mut self, logits: &[f32], target: u32) -> Result<(), String> {
+        use std::io::Read;
+        if logits.len() != self.n_vocab {
+            return Err(format!("kld-check vocab mismatch: {} vs {}", logits.len(), self.n_vocab));
+        }
+        self.r.read_exact(&mut self.raw_row).map_err(|e| format!("reading reference row: {e}"))?;
+        // both sides after the same floor and quantization, as `tools/kld_compare.py` reads two files: an identical run is exactly 0
+        let mut cur = std::mem::take(&mut self.cur_row);
+        kld_row(logits, &mut self.lp_b, &mut cur);
+        let log_z_b = kld_unrow(&cur, &mut self.lp_b);
+        self.cur_row = cur;
+        let log_z_a = kld_unrow(&self.raw_row, &mut self.lp_a);
+        let (mut kld, mut top_a, mut top_b) = (0.0f64, 0usize, 0usize);
+        for (v, (&la, &lb)) in self.lp_a.iter().zip(&self.lp_b).enumerate() {
+            if la > self.lp_a[top_a] {
+                top_a = v;
+            }
+            if lb > self.lp_b[top_b] {
+                top_b = v;
+            }
+            let pa = (la - log_z_a).exp();
+            if pa > 1e-12 {
+                kld += pa * ((la - log_z_a) - (lb - log_z_b));
+            }
+            if self.raw_row[8 + 2 * v] != 0 || self.raw_row[9 + 2 * v] != 0 {
+                self.worst_abs_dlogp = self.worst_abs_dlogp.max((la - lb).abs());
+            }
+        }
+        let kld = kld.max(0.0);
+        self.sum_kld += kld;
+        self.max_kld = self.max_kld.max(kld);
+        self.top1_agree += (top_a == top_b) as usize;
+        let t = target as usize;
+        if t < self.lp_a.len() {
+            self.nll_base -= self.lp_a[t] - log_z_a;
+            self.nll_cur -= self.lp_b[t] - log_z_b;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    fn summary(&self) -> (f64, f64, f64, f64, f64, f64) {
+        let n = self.rows.max(1) as f64;
+        let mean_kld = self.sum_kld / n;
+        let top1_pct = 100.0 * self.top1_agree as f64 / n;
+        let ppl_base = (self.nll_base / n).exp();
+        let ppl_cur = (self.nll_cur / n).exp();
+        (mean_kld, self.max_kld, top1_pct, self.worst_abs_dlogp, ppl_base, ppl_cur)
+    }
+}
+
 fn score_logits(logits: &[f32], target: u32, total_nll: &mut f64, top1: &mut usize) {
     let mx = logits.iter().copied().fold(f32::MIN, f32::max) as f64;
     let z: f64 = logits.iter().map(|&v| (v as f64 - mx).exp()).sum();
@@ -368,7 +584,7 @@ fn score_logits(logits: &[f32], target: u32, total_nll: &mut f64, top1: &mut usi
     *top1 += (am == target) as usize;
 }
 
-/// `shadowzero ppl MODEL TEXT|@FILE [tier flags] [--gpus A,B] [--batch B] [--max-tokens N] [--json] [--save-ref PATH] [--check-ref PATH] [--max-bpc-delta-pct X]`:
+/// `shadowzero ppl MODEL TEXT|@FILE [tier flags] [--gpus A,B] [--batch B] [--max-tokens N] [--json] [--save-ref PATH] [--check-ref PATH] [--max-bpc-delta-pct X] [--kld-out PATH] [--kld-check PATH] [--max-kld X]`:
 /// teacher-forced perplexity + bits/byte + bits/char quality gate across decode (`--batch 1`) or prefill (`--batch B`).
 fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
     use shadowzero_model::forward::{check_layout, Model};
@@ -392,7 +608,10 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
     let max_toks: usize = flag("--max-tokens").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let save_ref = flag("--save-ref").cloned();
     let check_ref = flag("--check-ref").cloned();
+    let kld_out_path = flag("--kld-out").cloned();
+    let kld_check_path = flag("--kld-check").cloned();
     let max_bpc_delta_pct: f64 = flag("--max-bpc-delta-pct").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    let max_kld: f64 = flag("--max-kld").and_then(|v| v.parse().ok()).unwrap_or(0.01);
 
     let model = if path.is_dir() {
         Model::load_exl3(path, false).expect("model")
@@ -431,12 +650,12 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
             && !std::env::var("SHADOWZERO_KEEP_GPU_ORDER").is_ok_and(|v| v == "1");
         let (c_a, c_b) = if swap { (c1, &ctx) } else { (&ctx, c1) };
         let first_resident = c_a.sms < c_b.sms || p.split.is_some_and(|s| s <= nl / 2);
-        let kv_q8 = shadowzero_cuda::session::kv_q8_enabled(model.cfg.head_dim, tiers.tensor_prompt);
+        let kv_fmt = shadowzero_cuda::session::kv_format_enabled(model.cfg.head_dim, tiers.tensor_prompt, tiers.kv_quant);
         let split = p.split.unwrap_or_else(|| {
             if first_resident {
-                shadowzero_serve::engine::auto_split_first(&model, c_a.total_mem, cap, kv_q8, tiers.slots)
+                shadowzero_serve::engine::auto_split_first(&model, c_a.total_mem, cap, kv_fmt, tiers.slots)
             } else {
-                shadowzero_serve::engine::auto_split(&model, c_b.total_mem, cap, if tiers.dflash_dir.is_some() { 1.5 } else { 0.0 }, kv_q8)
+                shadowzero_serve::engine::auto_split(&model, c_b.total_mem, cap, if tiers.dflash_dir.is_some() { 1.5 } else { 0.0 }, kv_fmt)
             }
         }).clamp(1, nl - 1);
         let mut t0 = tiers.clone();
@@ -465,12 +684,45 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
         shadowzero_cuda::session::GpuSession::with_tiers(&ctx, &model, cap, tiers).expect("session")
     };
 
+    let mut kld_writer = match kld_out_path.as_ref() {
+        Some(p) => match KldWriter::create(std::path::Path::new(p), score_ids, model.cfg.vocab) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("shadowzero ppl: --kld-out: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let mut kld_checker = match kld_check_path.as_ref() {
+        Some(p) => match KldChecker::open(std::path::Path::new(p), score_ids, model.cfg.vocab) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("shadowzero ppl: --kld-check: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     let (mut nll, mut top1) = (0f64, 0usize);
     let t0 = std::time::Instant::now();
     if batch_sz <= 1 {
         for w in score_ids.windows(2) {
             let l = s.step(w[0]);
             score_logits(&l, w[1], &mut nll, &mut top1);
+            if let Some(kw) = kld_writer.as_mut() {
+                if let Err(e) = kw.write_row(&l) {
+                    eprintln!("shadowzero ppl: --kld-out: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(kc) = kld_checker.as_mut() {
+                if let Err(e) = kc.check_row(&l, w[1]) {
+                    eprintln!("shadowzero ppl: --kld-check: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     } else {
         let mut at = 0usize;
@@ -478,12 +730,31 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
             let end = (at + batch_sz).min(n);
             let outs = s.step_batch(&score_ids[at..end]);
             for (j, l) in outs.iter().enumerate() {
-                score_logits(l, score_ids[at + j + 1], &mut nll, &mut top1);
+                let target = score_ids[at + j + 1];
+                score_logits(l, target, &mut nll, &mut top1);
+                if let Some(kw) = kld_writer.as_mut() {
+                    if let Err(e) = kw.write_row(l) {
+                        eprintln!("shadowzero ppl: --kld-out: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if let Some(kc) = kld_checker.as_mut() {
+                    if let Err(e) = kc.check_row(l, target) {
+                        eprintln!("shadowzero ppl: --kld-check: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             at = end;
         }
     }
     let secs = t0.elapsed().as_secs_f64();
+    if let Some(kw) = kld_writer {
+        if let Err(e) = kw.finish() {
+            eprintln!("shadowzero ppl: --kld-out: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let metrics = PplMetrics::from_totals(n, scored_bytes, scored_chars, nll, top1);
 
     if let Some(ref sp) = save_ref {
@@ -524,6 +795,26 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
             exit = ExitCode::FAILURE;
         }
     }
+    if let Some(ref kc) = kld_checker {
+        let (mean_kld, row_max_kld, top1_pct, worst_dl, ppl_base, ppl_cur) = kc.summary();
+        let ppl_dp = if ppl_base > 0.0 { 100.0 * (ppl_cur - ppl_base) / ppl_base } else { 0.0 };
+        let pass = mean_kld.is_finite() && mean_kld <= max_kld;
+        eprintln!(
+            "kld: mean {:.6} (max {:.6}, limit {:.6}), top1 agree {:.2}%, max |dlogp| {:.4}, ppl {:.4} -> {:.4} ({:+.3}%) => {}",
+            mean_kld,
+            row_max_kld,
+            max_kld,
+            top1_pct,
+            worst_dl,
+            ppl_base,
+            ppl_cur,
+            ppl_dp,
+            if pass { "KLD PASS" } else { "KLD FAIL" }
+        );
+        if !pass {
+            exit = ExitCode::FAILURE;
+        }
+    }
 
     if json_out {
         println!("{}", metrics.to_json());
@@ -542,7 +833,6 @@ fn ppl(path: &std::path::Path, text: &str, rest: &[String]) -> ExitCode {
         );
     }
     {
-        use shadowzero_model::forward::Stepper;
         eprintln!("{}", s.report());
     }
     if let Some(p) = flag("--record-routing") {
@@ -621,6 +911,12 @@ fn fastest_defaults(rest: &[String]) -> Vec<String> {
     let mut out = rest.to_vec();
     if rest.iter().any(|a| a == "--exact") {
         out.retain(|a| a != "--exact");
+        if !out.iter().any(|a| a == "--no-expert-adapt") {
+            out.push("--no-expert-adapt".into());
+        }
+        if !out.iter().any(|a| a == "--kv-quant") {
+            out.extend(["--kv-quant".into(), "f32".into()]);
+        }
         eprintln!("shadowzero serve: --exact: no speculation, no inexact modes");
         return out;
     }
@@ -748,7 +1044,35 @@ fn serve(path: &std::path::Path, rest: &[String]) -> ExitCode {
     if let Some(spec) = power_spec.filter(|s| !s.trim().is_empty()) {
         power::apply(&spec);
     }
-    let rest = &fastest_defaults(&rest);
+    let exact_req = rest.iter().any(|a| a == "--exact");
+    let explicit_placement = rest.iter().any(|a| a == "--placement");
+    let explicit_auto_profile = rest.iter().position(|a| a == "--auto-profile").and_then(|i| rest.get(i + 1)).cloned();
+    let auto_profile = if exact_req || rest.iter().any(|a| a == "--no-expert-adapt") || std::env::var("SHADOWZERO_AUTO_PROFILE").is_ok_and(|v| v == "0") {
+        None
+    } else if let Some(p) = explicit_auto_profile {
+        if p == "off" || p == "0" { None } else { Some(std::path::PathBuf::from(p)) }
+    } else if explicit_placement {
+        None
+    } else {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        let clean: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let profiles_dir = if std::path::Path::new("profiles").is_dir() {
+            std::path::PathBuf::from("profiles")
+        } else {
+            root.join("profiles")
+        };
+        Some(profiles_dir.join(format!("auto-{clean}.shrp")))
+    };
+    let mut rest_with_profile = rest.clone();
+    if !explicit_placement && !exact_req {
+        if let Some(ref ap) = auto_profile {
+            if ap.is_file() {
+                rest_with_profile.extend(["--placement".into(), ap.display().to_string()]);
+            }
+        }
+    }
+    let rest = &fastest_defaults(&rest_with_profile);
     if rest.iter().any(|a| a == "--direct-io") {
         std::env::set_var("SHADOWZERO_DIRECT_IO", "1");
     } else if rest.iter().any(|a| a == "--no-direct-io") {
@@ -811,6 +1135,7 @@ fn serve(path: &std::path::Path, rest: &[String]) -> ExitCode {
         engine: shadowzero_serve::engine::Config {
             model: path.to_path_buf(), n_ctx: gpu_capacity(n_ctx), gpu, pair, tiers,
             spec: flag("--spec").and_then(|v| v.parse().ok()).unwrap_or(0),
+            auto_profile,
         },
         addr,
     };
@@ -1204,5 +1529,70 @@ mod ppl_tests {
         let (d_bad, _, _, pass_bad) = check_bpc_gate(&bad, &base, 0.5);
         assert!((d_ok - 0.375).abs() < 1e-6 && pass_ok);
         assert!((d_bad - 0.75).abs() < 1e-6 && !pass_bad);
+    }
+
+    #[test]
+    fn an_identical_run_with_a_long_tail_below_the_floor_scores_zero() {
+        let path = std::env::temp_dir().join(format!("sz_kld_tail_{}.bin", std::process::id()));
+        // 3 likely tokens and 50,000 far under the floor, whose floored mass is a few percent of a row
+        let mut row = vec![-40.0f32; 50_003];
+        row[0] = 6.0;
+        row[1] = 4.0;
+        row[2] = 1.0;
+        let ids = [0u32, 1];
+        let mut w = KldWriter::create(&path, &ids, row.len()).unwrap();
+        w.write_row(&row).unwrap();
+        w.finish().unwrap();
+        let mut c = KldChecker::open(&path, &ids, row.len()).unwrap();
+        c.check_row(&row, 1).unwrap();
+        let (mean, _, top1, worst, base, cur) = c.summary();
+        assert_eq!((mean, top1, worst), (0.0, 100.0, 0.0));
+        assert!((base - cur).abs() < 1e-12, "{base} vs {cur}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kld_writer_and_checker_roundtrip_and_analytic_shift() {
+        let dir = std::env::temp_dir().join(format!("sz_kld_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("base.bin");
+        let score_ids = [10u32, 1, 2];
+        let row0 = vec![2.0f32, 1.0, 0.0, -1.0];
+        let row1 = vec![0.5f32, 2.5, 1.5, -2.0];
+        let mut kw = KldWriter::create(&path, &score_ids, 4).unwrap();
+        kw.write_row(&row0).unwrap();
+        kw.write_row(&row1).unwrap();
+        kw.finish().unwrap();
+
+        // Identical logits: KLD near zero and 100% top1 agreement
+        let mut kc = KldChecker::open(&path, &score_ids, 4).unwrap();
+        kc.check_row(&row0, score_ids[1]).unwrap();
+        kc.check_row(&row1, score_ids[2]).unwrap();
+        let (mean_kld, _, top1_pct, _, _, _) = kc.summary();
+        assert!(mean_kld < 1e-5, "self KLD too high: {mean_kld}");
+        assert!((top1_pct - 100.0).abs() < 1e-6);
+
+        // Shifted logits: verify against analytic KL(P || Q)
+        let row0_q = vec![1.0f32, 1.5, 0.2, -0.8];
+        let row1_q = vec![0.8f32, 2.0, 1.7, -1.5];
+        let mut lp_a = Vec::new();
+        let mut lp_b = Vec::new();
+        log_softmax_into(&row0, &mut lp_a);
+        log_softmax_into(&row0_q, &mut lp_b);
+        let k0: f64 = lp_a.iter().zip(&lp_b).map(|(a, b)| a.exp() * (a - b)).sum();
+        log_softmax_into(&row1, &mut lp_a);
+        log_softmax_into(&row1_q, &mut lp_b);
+        let k1: f64 = lp_a.iter().zip(&lp_b).map(|(a, b)| a.exp() * (a - b)).sum();
+        let expected_mean = 0.5 * (k0 + k1);
+
+        let mut kc2 = KldChecker::open(&path, &score_ids, 4).unwrap();
+        kc2.check_row(&row0_q, score_ids[1]).unwrap();
+        kc2.check_row(&row1_q, score_ids[2]).unwrap();
+        let (got_mean, _, _, _, _, _) = kc2.summary();
+        assert!(
+            (got_mean - expected_mean).abs() < 1e-3,
+            "analytic KLD mismatch: got {got_mean} vs {expected_mean}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

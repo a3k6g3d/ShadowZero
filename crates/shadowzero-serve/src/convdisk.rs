@@ -198,6 +198,12 @@ impl ConvDisk {
     /// `SHADOWZERO_CONV_DIR` (default: `ShadowZeroConvCache` at the root of the model's drive) holds a directory a model; at most `SHADOWZERO_CONV_DISK_GIB` (default 20, per
     /// model; 0 = off) of files in it.
     pub fn open(model: &Path) -> Option<ConvDisk> {
+        Self::open_for_kv(model, "q8")
+    }
+
+    /// Opens a conversation disk cache scoped to `kv_tag` (`q8` preserves the legacy directory hash; alternate KV formats
+    /// get isolated subdirectories so format changes do not thrash stale `.cst`/`.seg` snapshots).
+    pub fn open_for_kv(model: &Path, kv_tag: &str) -> Option<ConvDisk> {
         let budget = (std::env::var("SHADOWZERO_CONV_DISK_GIB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(20.0) * 1073741824.0) as u64;
         if budget == 0 {
             return None;
@@ -207,7 +213,10 @@ impl ConvDisk {
             _ => model.ancestors().last().map(Path::to_path_buf).unwrap_or_default().join("ShadowZeroConvCache"),
         };
         let len = std::fs::metadata(model).map_or(0, |m| m.len());
-        let model_id = fnv(model.to_string_lossy().as_bytes()) ^ len.rotate_left(17);
+        let mut model_id = fnv(model.to_string_lossy().as_bytes()) ^ len.rotate_left(17);
+        if kv_tag != "q8" {
+            model_id ^= fnv(kv_tag.as_bytes()).rotate_left(31);
+        }
         Self::open_in(&root, model_id, budget, std::time::Duration::from_secs(15))
     }
 

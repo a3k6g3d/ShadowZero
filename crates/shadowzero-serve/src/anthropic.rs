@@ -626,8 +626,17 @@ pub(crate) async fn handle_messages(req: Request<Incoming>, app: Arc<App>) -> Re
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, &format!("the body is not JSON: {e}")),
     };
-    let (messages, opts, max_tokens, stream, images, norm_tools) = match parse_anthropic(&body) {
+    let (messages, mut opts, max_tokens, stream, images, norm_tools) = match parse_anthropic(&body) {
         Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+    };
+    let (grammar, logit_bias) = match crate::parse_request_constraints(
+        std::str::from_utf8(&bytes).ok(),
+        &body,
+        &mut opts,
+        false,
+    ) {
+        Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
     let cache_prompt = body
@@ -649,6 +658,8 @@ pub(crate) async fn handle_messages(req: Request<Incoming>, app: Arc<App>) -> Re
             images,
             cache_prompt,
             sampling,
+            grammar,
+            logit_bias,
             tx,
         }))
         .is_err()
