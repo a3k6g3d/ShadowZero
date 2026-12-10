@@ -10,6 +10,7 @@ pub mod fileview;
 pub mod kernels;
 pub mod kvvmm;
 pub mod fused;
+pub mod gpuclaim;
 pub mod mmq;
 pub mod mtp;
 pub mod nvrtc;

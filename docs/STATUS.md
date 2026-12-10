@@ -3225,3 +3225,29 @@ only such a tag must put it in a code fence.
 - **MEASURED (run #6, 14:35:48-14:37:02, scheduled task ShadowQ4Gpu, wrapper bench/agent-2026-12-09/run_q4_gpu_wrapper.ps1 + child run_q4_gpu_child.ps1, logs q4ref/gpu_q4_run.log and q4ref/gpu_q4_run.out.txt.err)**: ready in 24.7 s; expert cache 10240 slots x 1.65 MiB = 16.49 GiB; RAM tier 4050 experts, 6.00 GiB pinned, filled in 6.8 s; kv q8, hc q8, head q2p, pdl on; tail skip rank >= 3; mmq and the Strata-fused expert DLLs loaded; two cards: layers 0..20 on GPU 1 (RTX 5060 Ti, 15.9 GiB), layers 20..40 on GPU 0 (RTX 5070, 11.9 GiB); /health 200 after 28 s. POST /v1/chat/completions (chat-wrapped prompt 57 tokens, temperature 0, max_tokens 8): prompt 839.98 ms = 67.86 tok/s, then 8 tokens in 152.82 ms = 52.35 tok/s; the server reported model Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4; speculation 0 passes (--dflash off). 8081 parked and resumed by the wrapper (RESUMED 14:37:02, /health 200 after, one shadowzero.exe pid 23320 = 8081 only). Run #5 (14:30) had the same load, ready in 44.4 s, but my wrapper asked the wrong route: /v1/completions does not exist in this server (lib.rs:481 routes /v1/chat/completions), so that 404 was my script's bug, not the engine's.
 - **WHAT IT PROVES**: the pack's dimensions run end to end on our CUDA kernels - head_dim 256 (attention takes hd%16==0 && hd<=256, the tc2 path hd==256, KV q8/WHT need hd%32==0: all pass), 256 experts top 8 (route_topk_rows assert ne<=512 && k<=16, session.rs:10526), hc_count 4, rope 64 dims, the exl3_ngram_trellis PLE table at layer 1, 30 DeltaNet + 10 attention layers. The vh==3*kh fast paths skip for this pack's 2x ratio (32 value heads / 16 key heads): tree_verify_available (session.rs:8169-8174), the batched-prefill gates (8483, 8589) and the delta_steps128_f4 selection (10149) all fall back, and the generic delta_steps128_f (kernels/forward.cu:491-519, key head as kx = h % kh, any ratio) carries the DeltaNet layers - so teaching that ratio to the f4 kernel is where this arch's speed work would go.
 - **NOT DONE / NOT VERIFIED**: the 8-token reply was entirely inside the think block (serve logged EMPTY REPLY after 8 tokens, finish length, still in the think block, reasoning_content Thinking Process...), so this run proves the kernels and the loader RUN but NOT answer quality: no needle/quality/long-agree suite on the pack, no perplexity, and the timings are single-shot from one run (prompt_ms includes the first-token path with 0 cached tokens, no A-B-B-A pairs, +-8% wall noise applies). Vision (27 blocks) and MTP tensors are still unread by our loader; --dflash off means no speculative draft for the pack (models/dflash2 is the family's draft model); the family placement profile is now silently filtered to the pack's 256 experts rather than re-recorded for it; and run_capped's verdict line (peak working set) still did not land in gpu_q4_child.out.txt, so peak RAM for the run is unmeasured.
+
+## 335 (2026-12-10) one engine per GPU: a second engine on the same cards made the live server write garbage
+
+**What happened.** From about 15:30 every reply of the live 8081 server was noise (multilingual fragments, "to, to, to",
+"1111..."); its log has no "started repeating" line in the ~3,190 lines before and the loop guard fired on every reply after,
+including short fresh prompts after a context page break, so the server state was bad, not the chat. It began when the in-app
+agent started a test engine (`target-dev` build, Qwen4 pack, `--port 8095 --gpus 0,1`) while 8081 was loaded on the same two cards:
+available RAM fell to 0.01 GiB and stayed under 4 GiB for 373 s (`rambox.log`), and the 8081 RAM tier gave back 7 GiB mid-reply.
+
+**Measured on test servers (8091/8096, `run_capped`, same model and flags).**
+- A RAM give-back alone does not do it: with a RAM hog holding available RAM at ~2 GiB the tier gave back all 22 GiB in 9 steps
+  during and between replies, and every answer (temperature 0, 700 tokens) was byte-identical to the baseline (md5 87a3b239).
+- A second engine on the same cards is not refused by the driver: it sized its expert cache as if the cards were empty (21.00 GiB)
+  and was ready in 41.3 s. The first engine's working set went from ~3 to 30.2 GiB (its GPU memory moved into system RAM) and
+  available RAM fell from 33 to 0.03 GiB in under a minute; `run_capped` killed both (at 1.04 and 0.03 GiB available).
+- Not reproduced: the garbage itself. Getting there means leaving the PC at ~0 GiB available, which this PC has frozen at before;
+  which part of the engine goes wrong with its memory moved out of VRAM is not known.
+
+**Fix: `gpuclaim.rs`.** An engine claims each GPU it loads onto (a named mutex per card UUID, `Local\ShadowZeroGPU-<uuid>`, and a
+note `%LOCALAPPDATA%\ShadowZero\gpu-<uuid>.owner` with its pid and command line) before it reads the model, holds it while loaded,
+and releases it on park, error or exit. A second engine fails at once with the holder in the message, before reading the model; a
+parked engine whose cards were taken fails its resume with the same message (the request gets it as an error) and comes back on the
+next request once the cards are free. `SHADOWZERO_GPU_CLAIM=0` turns it off. Tested: second engine refused, RAM unchanged (35 GiB),
+first engine's answer unchanged; park, then the other engine loads, then a request to the parked one gets the error; the other
+stopped, the parked one resumes and answers byte-identically. Unit test `gpuclaim::tests`. Only engines built with this check
+claim cards: an older binary (the running `target-dev` test engine, the 12/10 10:12 release build) neither claims nor checks.

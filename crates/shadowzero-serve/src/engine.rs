@@ -481,6 +481,15 @@ fn run_cycle(
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
     }
+    // one engine per card (STATUS 335): claimed before the model is read or anything is put on the card, released when this cycle ends (park, error, exit) -
+    // declared before the contexts and the session, so it is dropped after them, once their memory is freed
+    let _claims = {
+        let mut v = vec![shadowzero_cuda::gpuclaim::claim(cfg.gpu, "the first GPU")?];
+        if let Some(p) = &cfg.pair {
+            v.push(shadowzero_cuda::gpuclaim::claim(p.ordinal, "the second GPU")?);
+        }
+        v
+    };
     // a GGUF file, or an EXL3 checkpoint directory (config.json, tokenizer.json, model-*.safetensors: `exl3_model.rs` presents it as a GGUF)
     let model = if cfg.model.is_dir() {
         Model::load_exl3(&cfg.model, true)?
