@@ -26,7 +26,7 @@ MODEL = "J:/Models/Lygodactylus-Qwen3.8-Flash-Next-Uncensored-exl3-mixD18"
 PORT = 8092
 EXE = "J:/ShadowZero/target-dev/release/shadowzero.exe"
 BASE = ["serve", MODEL, "--host", "127.0.0.1", "--port", str(PORT),
-        "--gpus", "0,1", "--power-limit", "5070=200,5060=150", "--ctx", "65536",
+        "--gpus", "0,1", "--power-limit", "5070=200,5060=150", "--ctx", "65472",
         "--ram-tier-gib", "16", "--ram-floor-gib", "2.5"]
 # every model load goes through the cap/watchdog wrapper (docs/TOOLS.md:20); the cap
 # covers the RAM tier plus the process plus headroom, the way shadowzero-bench sizes it (main.rs:199-204)
@@ -58,7 +58,9 @@ ARMS = {
     "samp_new":   ([], {"SHADOWZERO_SPEC_SAMPLE": "1", "SHADOWZERO_AB_TEMP": "1.0"}),
     "greedy_new": ([], {"SHADOWZERO_AB_TEMP": "0"}),
 }
-OUT = "J:/ShadowZero/target/bench/spec-2026-11-23"
+OUT = "J:/ShadowZero/target/bench/spec-2026-12-09"
+# set in __main__: True when 8081 was running at launch and must stay parked for the run
+LIVE = False
 
 
 def post(url, data=b"", timeout=300):
@@ -76,15 +78,26 @@ def gpu_free():
     return [int(x.strip().split()[0]) for x in r.stdout.strip().splitlines()]
 
 
-def free_ram():
-    r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                        "(Get-Counter '\\Memory\\Available MBytes').CounterSamples[0].CookedValue"],
-                       capture_output=True, text=True)
-    try:
-        return float(r.stdout.strip()) / 1024
-    except Exception:
-        return 0.0
+import ctypes
 
+
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def free_ram():
+    """Available RAM in GiB, straight from kernel32 (STATUS 328: a PowerShell spawn every
+    second for Get-Counter - plus the watchdog's and run_capped's own - made a nested
+    powershell abort with 'Loading managed Windows PowerShell failed with error 8009001d',
+    exit 0xC0000409, on both base attempts of run #4 at 43 GiB free: no OOM at all)."""
+    m = MEMORYSTATUSEX()
+    m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return m.ullAvailPhys / (1024 ** 3)
 
 def settle_ram(min_free=30.0, timeout=180):
     """Wait until available RAM stops moving (the live engine's pinned tier being handed
@@ -108,20 +121,20 @@ def wait_ready(proc, name, timeout=600):
     while time.time() - t0 < timeout:
         if proc.poll() is not None:
             tail = ""
-            try:
-                tail = open(f"{OUT}/{name}.srv.err", encoding="utf-8", errors="replace").read()[-600:]
-            except Exception:
-                pass
-            raise RuntimeError(f"wrapper exited early code {proc.returncode}; see {OUT}/{name}.srv.err: {tail}")
+            for suffix in (".srv.err", ".err"):  # .err = the run_capped wrapper's own stderr (STATUS 328: run #4's wrapper powershell died at managed startup, error 8009001d, before any .srv file existed)
+                try:
+                    raw = open(f"{OUT}/{name}{suffix}", "rb").read()[-600:]
+                    tail += raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", errors="replace")
+                except Exception:
+                    pass
+            raise RuntimeError(f"wrapper exited early code {proc.returncode}; see {OUT}/{name}.srv.err / {name}.err: {tail}")
         try:
             if urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2).status == 200:
                 return time.time() - t0
         except Exception:
             pass
         time.sleep(1)
-    raise TimeoutError("server not ready")
-
-
+    raise TimeoutError(f"{name} server not ready within {timeout}s; see {OUT}/{name}.srv")
 def run_client(script, *args):
     r = subprocess.run([sys.executable, f"J:/ShadowZero/tools/{script}", str(PORT), *map(str, args)],
                        capture_output=True, text=True, timeout=1800)
@@ -132,11 +145,17 @@ def run_client(script, *args):
 
 
 def listener_pids(port):
-    """The processes listening on `port` (Get-NetTCPConnection), as ints."""
-    r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                        f"(Get-NetTCPConnection -State Listen -LocalPort {port} -ErrorAction SilentlyContinue).OwningProcess"],
-                       capture_output=True, text=True)
-    return sorted({int(x) for x in r.stdout.split() if x.strip().isdigit() and int(x) > 0})
+    """The processes listening on `port`, as ints - via netstat, not PowerShell (STATUS 328:
+    run #4's run_capped wrapper powershell aborted at managed startup, error 8009001d, the
+    known flake under many concurrent powershell.exe spawns; the harness now spawns none)."""
+    r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True)
+    pids = set()
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[1].endswith(f":{port}") and parts[3].upper() == "LISTENING":
+            if parts[4].isdigit():
+                pids.add(int(parts[4]))
+    return sorted(pids)
 
 
 def stop_bench(proc):
@@ -155,34 +174,70 @@ def stop_bench(proc):
             return True
         for pid in pids:
             print(f"  stopping the server still on {PORT} (pid {pid})", flush=True)
-            subprocess.run(["powershell", "-NoProfile", "-Command", f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue"])
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, text=True)  # no powershell spawn (STATUS 328, error 8009001d flake)
         time.sleep(3)
     print(f"  !! something still listens on {PORT} after 90 s: {listener_pids(PORT)}", flush=True)
     return False
 
 
+def ensure_parked():
+    """Re-park 8081 before an arm (STATUS 328): any chat message on this PC wakes the
+    parked engine (engine.rs:439 'resume or send a message to try again') and its ~23 GiB
+    pinned tier starves the bench server - the first base arm was killed at 0.43 GiB free
+    after a mid-run resume. Re-parking per arm makes the run survive that."""
+    if live_health().get("status") in ("ok", "loading"):
+        print("  re-parking 8081 (it woke up since the last arm)", flush=True)
+        print("  park:", post("http://127.0.0.1:8081/v1/engine/park"), flush=True)
+    t0 = time.time()
+    while time.time() - t0 < 150:
+        if max(gpu_free()) < 2500:
+            break
+        time.sleep(5)
+    print(f"  RAM before arm: {settle_ram():.1f} GiB free", flush=True)
+
+
 def run_arm(name, extra_flags, extra_env):
     os.makedirs(OUT, exist_ok=True)
-    env = os.environ.copy()
-    env.update(extra_env)
     # no MCP servers for a bench server: they are child processes (python, node) the measurement does not use
     no_mcp = f"{OUT}/no_mcp.json"
     with open(no_mcp, "w") as f:
         f.write('{"mcpServers": {}}')
-    env["SHADOWZERO_MCP_CONFIG"] = no_mcp
+    # STATUS 328: Popen's env must be the FULL environment plus this arm's extras. Run #5
+    # passed the arm's dict ({} for base) alone: powershell.exe aborted at managed startup
+    # without SystemRoot/PATH - "error 8009001d", the very message run #4 blamed on
+    # concurrent-spawn flakes. run_capped's child (the server) inherits this env too.
+    srv_env = dict(os.environ)
+    srv_env["SHADOWZERO_MCP_CONFIG"] = no_mcp
+    for k, v in extra_env.items():
+        srv_env[k] = v
     args = " ".join(BASE + extra_flags)
-    # the wrapper writes the server's stdout to {name}.srv and its stderr to {name}.srv.err
-    with open(f"{OUT}/{name}.out", "w") as fo, open(f"{OUT}/{name}.err", "w") as fe:
-        proc = subprocess.Popen(CAP + ["-Out", f"{OUT}/{name}.srv", "-Exe", EXE, "-Arguments", args],
-                                stdout=fo, stderr=fe, env=env)
+    # STATUS 328: a chat message on this PC wakes the parked 8081 mid-arm; its ~23 GiB tier
+    # then OOM-aborts the bench server during load (exit 0xC0000409). Retry the arm once
+    # after re-parking instead of killing the whole run.
+    for attempt in (1, 2):
+        if LIVE:
+            ensure_parked()
+        proc = None
         try:
-            print(f"[{name}] ready in {wait_ready(proc, name):.0f} s  gpu_used_mib={gpu_free()}  env={extra_env or '-'}  flags={' '.join(extra_flags) or '-'}", flush=True)
-            run_client("kv_ram_client.py", 60000, 2, extra_env.get("SHADOWZERO_AB_TEMP", "0"))
-            time.sleep(2)
+            # the wrapper writes the server's stdout to {name}.srv and its stderr to {name}.srv.err
+            with open(f"{OUT}/{name}.out", "w") as fo, open(f"{OUT}/{name}.err", "w") as fe:
+                proc = subprocess.Popen(CAP + ["-Out", f"{OUT}/{name}.srv", "-Exe", EXE, "-Arguments", args],
+                                        stdout=fo, stderr=fe, env=srv_env)  # STATUS 328: full env + extras (see above)
+                print(f"[{name}] ready in {wait_ready(proc, name):.0f} s  gpu_used_mib={gpu_free()}  env={extra_env or '-'}  flags={' '.join(extra_flags) or '-'}", flush=True)
+                run_client("kv_ram_client.py", 60000, 2, extra_env.get("SHADOWZERO_AB_TEMP", "0"))
+                time.sleep(2)
+                break  # STATUS 328: without this the loop fell into attempt 2 after a SUCCESS:
+                # run #6's minp7 and minp3 each ran twice (base ran once: its attempt 1 died
+                # when my own chat message woke the parked 8081 mid-load and the retry fired).
+        except Exception as e:
+            print(f"[{name}] attempt {attempt} failed: {type(e).__name__}: {e}", flush=True)
+            if attempt == 1 and LIVE:
+                print(f"[{name}] retrying after a re-park (a chat message woke 8081 mid-arm)", flush=True)
+                continue
+            raise
         finally:
-            stop_bench(proc)
-    with open(f"{OUT}/{name}.srv.err", encoding="utf-8", errors="replace") as f:
-        err = f.read()
+            if proc is not None:
+                stop_bench(proc)
 
 
 def live_health():
@@ -197,6 +252,28 @@ def live_health():
     except Exception as e:
         return {"status": f"unreachable ({e})"}
 
+
+import threading
+
+PARK_WATCH = threading.Event()
+
+
+def park_watchdog():
+    """Keep 8081 parked for the whole bench (STATUS 328): any chat message on this PC
+    wakes the parked engine (engine.rs:439/446 'resume or send a message to try again')
+    and its ~23 GiB pinned tier starves the bench server - the first base arm was killed
+    at 0.43 GiB free after a mid-run resume. Poll and re-park until PARK_WATCH is set."""
+    while not PARK_WATCH.is_set():
+        h = live_health()
+        if h.get("status") in ("ok", "loading"):
+            print(f"  watchdog: 8081 woke ({h.get('status')}), re-parking", flush=True)
+            try:
+                # park is answered only after a mid-reload finishes (engine.rs:418/649):
+                # the 60 s timeout expired while 8081 was refilling its tier (STATUS 328)
+                print("  watchdog park:", post("http://127.0.0.1:8081/v1/engine/park", timeout=300), flush=True)
+            except Exception as e:
+                print(f"  watchdog park failed: {e}", flush=True)
+        PARK_WATCH.wait(15)
 
 # what 8081 needs free to come back: its RAM tier (about 23 GiB on this PC) plus the process, measured on 2026-11-23 as ~39 GiB in all
 LIVE_NEEDS_GIB = 40.0
@@ -229,7 +306,7 @@ def resume_live(tries=4):
 if __name__ == "__main__":
     arms = sys.argv[1:] or list(ARMS)
     # 8081 is parked and resumed only when it is running: a closed ShadowZero stays closed
-    live = live_health().get("status") in ("ok", "loading", "parked")
+    LIVE = live = live_health().get("status") in ("ok", "loading", "parked")  # run_arm's retry gate reads LIVE
     if live:
         print("parking live engine on 8081 ...", flush=True)
         print("  park:", post("http://127.0.0.1:8081/v1/engine/park"), flush=True)
@@ -246,12 +323,16 @@ if __name__ == "__main__":
     else:
         print("  !! the live engine did not release the GPUs within 150 s; arms may fail to load")
     print(f"  RAM settling: {settle_ram():.1f} GiB free", flush=True)
+    if live:
+        # STATUS 328: a chat message on this PC wakes the parked engine mid-run and starves the bench
+        threading.Thread(target=park_watchdog, daemon=True).start()
     try:
         for a in arms:
             flags, env = ARMS[a]
             run_arm(a, flags, env)
             print(f"  RAM settling between arms: {settle_ram():.1f} GiB free", flush=True)
     finally:
+        PARK_WATCH.set()
         stop_bench(subprocess.Popen(["cmd", "/c", "exit 0"])) if listener_pids(PORT) else None
         if live:
             print("resuming live engine on 8081 ...", flush=True)
