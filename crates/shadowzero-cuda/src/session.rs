@@ -2919,7 +2919,8 @@ impl<'c> RamTier<'c> {
         let mut chosen = Vec::new();
         let mut total = 0usize;
         for &(l, e) in &order {
-            if !c.is_moe(l) || pinned_set.contains(&(l, e)) {
+            // pairs from a placement file recorded for a wider model can name experts this model does not have
+            if !c.is_moe(l) || e >= c.n_expert || pinned_set.contains(&(l, e)) {
                 continue;
             }
             let s = size(l);
@@ -3848,7 +3849,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             None => ctx.mem_info().map_err(e)?.0.saturating_sub(vram_reserve()),
         };
         let mut order = tiers.order.clone().unwrap_or_else(|| uniform_order(c.n_layer, c.n_expert));
-        order.retain(|&(l, _)| in_stage(l));
+        // a placement file recorded for a wider model can name experts this model does not have (a 512-expert
+        // profile on a 256-expert pack): drop those pairs, or their index runs off the end of the expert table
+        order.retain(|&(l, e)| in_stage(l) && e < c.n_expert);
         {
             let mut seen_ord: std::collections::HashSet<(usize, usize)> = order.iter().copied().collect();
             for l in layers.0..layers.1 {
