@@ -186,6 +186,7 @@ pub fn open(dir: &Path) -> Result<Exl3Model, String> {
         idx_dim: num("indexer_head_dim")? as usize,
         ple_layer,
         attn_interval: interval,
+        hidden, // STATUS 329: from config.json (was hard-coded 2560 in exl3_map)
     };
 
     // ---- the n-gram table

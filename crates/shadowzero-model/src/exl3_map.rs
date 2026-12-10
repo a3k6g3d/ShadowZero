@@ -29,11 +29,13 @@ pub struct MapCfg {
     pub idx_dim: usize,
     pub ple_layer: usize,
     pub attn_interval: usize,
+    /// hidden_size: the unit of per-head rows in ssm_beta/ssm_alpha (STATUS 329).
+    pub hidden: usize,
 }
 
 impl Default for MapCfg {
     fn default() -> Self {
-        MapCfg { ssm_k_heads: 16, ssm_v_heads: 48, ssm_head_dim: 128, idx_heads: 4, idx_dim: 128, ple_layer: 1, attn_interval: 4 }
+        MapCfg { ssm_k_heads: 16, ssm_v_heads: 48, ssm_head_dim: 128, idx_heads: 4, idx_dim: 128, ple_layer: 1, attn_interval: 4, hidden: 2560 }
     }
 }
 
@@ -96,8 +98,8 @@ pub fn source_of(name: &str, c: &MapCfg) -> Option<Source> {
                 perm_out: Some(UnitPerm { first: kv_blocks, map: tiled_from_grouped(c.ssm_k_heads, c.ssm_v_heads) }),
             },
             "attn_gate.weight" if !attn => Source::Linear { prefix: format!("{p}.linear_attn.in_proj_z"), perm_out: Some(vperm()), perm_in: None, out_blocks: None },
-            "ssm_beta.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_b.weight"), transform: Transform::Identity, perm: Some((hidden_of(&p), vperm())) },
-            "ssm_alpha.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_a.weight"), transform: Transform::Identity, perm: Some((hidden_of(&p), vperm())) },
+            "ssm_beta.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_b.weight"), transform: Transform::Identity, perm: Some((hidden_of(c), vperm())) },
+            "ssm_alpha.weight" => Source::Plain { name: format!("{p}.linear_attn.in_proj_a.weight"), transform: Transform::Identity, perm: Some((hidden_of(c), vperm())) },
             "ssm_conv1d.weight" => Source::Plain {
                 name: format!("{p}.linear_attn.conv1d.weight"), transform: Transform::Identity,
                 // channels in 128-blocks of (taps) elements each; the v channels start after q and k
@@ -162,11 +164,10 @@ pub fn source_of(name: &str, c: &MapCfg) -> Option<Source> {
     })
 }
 
-/// The hidden size (the unit of a per-head row of `ssm_beta` / `ssm_alpha`): the model's; a per-model value would come
-/// from its config, this family has one.
-fn hidden_of(_layer_prefix: &str) -> usize {
-    2560
-}
+/// The model's hidden size, from its config (STATUS 329: was hard-coded 2560
+/// for the one family this loader first served; the Qwen4 pack is 2048).
+/// The unit of the per-head rows of `ssm_beta`/`ssm_alpha`.
+fn hidden_of(c: &MapCfg) -> usize { c.hidden }
 
 /// A tensor built from the checkpoint in the GGUF's layout.
 #[derive(Clone, Debug)]
