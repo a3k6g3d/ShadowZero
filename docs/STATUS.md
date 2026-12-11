@@ -3251,3 +3251,21 @@ next request once the cards are free. `SHADOWZERO_GPU_CLAIM=0` turns it off. Tes
 first engine's answer unchanged; park, then the other engine loads, then a request to the parked one gets the error; the other
 stopped, the parked one resumes and answers byte-identically. Unit test `gpuclaim::tests`. Only engines built with this check
 claim cards: an older binary (the running `target-dev` test engine, the 12/10 10:12 release build) neither claims nor checks.
+
+## 336 (2026-12-10) a chat with more than 8 pictures re-encoded all of them on the CPU for every request
+
+**Seen.** After the 17:40 restart the speed-work chat ran almost only on the CPU (`strata-vision.exe` at ~50% of all cores, both
+GPUs at 0%) and a reply sat at 41 tokens for minutes. The console log had 59 picture encodes in about 40 minutes (430 s of CPU,
+7-8 s each for the 560-600-row screenshots), the same 16 pictures again on each tool step of the agent loop.
+
+**Cause.** `expand_pictures` cached encoded pictures by content hash but emptied the whole cache when a 9th arrived. A request with
+more than 8 pictures therefore never hit: every request re-encoded every picture on the CPU before the prompt was read. Before the
+restart the chat had fewer pictures, or the cache was already warm, so it did not show.
+
+**Fix.** The cache is bounded by size, `SHADOWZERO_PIC_CACHE_MIB` (default 1024, about 200 screenshots of ~5 MiB of rows), evicts
+the least recently used first and never a picture the current request uses. Unit test
+`engine::tests::the_picture_cache_keeps_more_than_eight_and_never_drops_a_picture_the_request_uses`; serve lib tests 161 passed
+(two env-var tests, `a_thinking_reply_is_left_room_for_its_thinking` and `fit_context_fold_carries_file_lists_and_off_switch`,
+failed once in a parallel run and passed on two reruns and alone; they also pass on HEAD: a race between tests, not this change).
+Also: `gpuclaim.rs` declares `CloseHandle` with a pointer handle like `fileview.rs` (it warned of a clashing declaration).
+NOT measured: the fix on the live chat (needs the live server restarted; the test servers cannot load while it holds the GPUs).

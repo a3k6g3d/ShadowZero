@@ -10,7 +10,7 @@ use std::path::PathBuf;
 /// A held claim on one GPU: dropping it releases the card for another engine.
 pub struct GpuClaim {
     #[cfg(windows)]
-    handle: isize,
+    handle: *mut core::ffi::c_void,
     owner_file: Option<PathBuf>,
 }
 
@@ -18,9 +18,9 @@ pub struct GpuClaim {
 mod win {
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+        pub fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
         pub fn GetLastError() -> u32;
-        pub fn CloseHandle(h: isize) -> i32;
+        pub fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
     }
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
 }
@@ -58,7 +58,7 @@ fn holder(key: &str) -> String {
 /// Claims GPU `ordinal` (`what` names it in the message), or says which engine holds it.
 pub fn claim(ordinal: i32, what: &str) -> Result<GpuClaim, String> {
     if std::env::var("SHADOWZERO_GPU_CLAIM").is_ok_and(|v| v == "0") {
-        return Ok(GpuClaim { #[cfg(windows)] handle: 0, owner_file: None });
+        return Ok(GpuClaim { #[cfg(windows)] handle: std::ptr::null_mut(), owner_file: None });
     }
     let id = uuid_hex(ordinal);
     let key = if id.is_empty() { format!("ordinal{ordinal}") } else { id };
@@ -69,7 +69,7 @@ pub fn claim(ordinal: i32, what: &str) -> Result<GpuClaim, String> {
         let h = unsafe { win::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
         // SAFETY: read right after the call it describes.
         let err = unsafe { win::GetLastError() };
-        if h == 0 {
+        if h.is_null() {
             return Err(format!("could not claim GPU {ordinal} ({what}): CreateMutexW failed ({err})"));
         }
         if err == win::ERROR_ALREADY_EXISTS {
@@ -105,7 +105,7 @@ impl Drop for GpuClaim {
             }
         }
         #[cfg(windows)]
-        if self.handle != 0 {
+        if !self.handle.is_null() {
             // SAFETY: the handle `claim` opened; closed once.
             unsafe { win::CloseHandle(self.handle) };
         }

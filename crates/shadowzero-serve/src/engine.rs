@@ -128,7 +128,29 @@ pub static PREFILL: (
 struct Pics {
     enc: Option<crate::vision::Encoder>,
     cache: std::collections::HashMap<u64, Arc<crate::vision::Picture>>,
+    /// the cache's keys, least recently used first
+    order: Vec<u64>,
     cur: Vec<(usize, usize, u64)>,
+}
+
+impl Pics {
+    /// Drops the least recently used pictures, never one in `wanted`, until `incoming` more bytes fit in `budget`.
+    fn make_room(&mut self, incoming: usize, wanted: &std::collections::HashSet<u64>, budget: usize) {
+        let size = |p: &crate::vision::Picture| p.rows.len() * 4;
+        let mut total: usize = self.cache.values().map(|p| size(p)).sum::<usize>() + incoming;
+        while total > budget {
+            let Some(&old) = self.order.iter().find(|h| !wanted.contains(h)) else { break };
+            self.order.retain(|h| *h != old);
+            if let Some(p) = self.cache.remove(&old) {
+                total -= size(&p);
+            }
+        }
+    }
+}
+
+/// How much host memory the encoded pictures may hold: `SHADOWZERO_PIC_CACHE_MIB` (default 1024, about 200 screenshots).
+fn pic_cache_bytes() -> usize {
+    std::env::var("SHADOWZERO_PIC_CACHE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 20
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -199,12 +221,19 @@ fn expand_pictures(
                 pic.n,
                 t0.elapsed().as_secs_f64()
             );
-            if pics.cache.len() >= 8 {
-                pics.cache.clear();
-            }
+            // STATUS 336: the cache used to hold 8 pictures and was emptied when a 9th came, so a chat with more than 8 re-encoded every
+            // picture on the CPU (~7 s each) for every request.  Now it is bounded by size, and a picture this request uses is never dropped.
+            let wanted: std::collections::HashSet<u64> = images.iter().map(|im| fnv(im)).collect();
+            pics.make_room(pic.rows.len() * 4, &wanted, pic_cache_bytes());
+            pics.order.push(key);
             pics.cache.insert(key, Arc::new(pic));
         }
         let pic = pics.cache[&key].clone();
+        // most recently used last: the eviction above drops from the front
+        if pics.order.last() != Some(&key) {
+            pics.order.retain(|h| *h != key);
+            pics.order.push(key);
+        }
         encoded = true;
         spans.push((out.len(), pic.n, key, Arc::new(pic.rows.clone()), pic.nx));
         out.extend(std::iter::repeat_n(pad[0], pic.n));
@@ -635,6 +664,7 @@ fn run_cycle(
     let mut pics = Pics {
         enc: None,
         cache: Default::default(),
+        order: vec![],
         cur: vec![],
     };
     loop {
@@ -854,7 +884,7 @@ fn slot_worker<'c, 'm>(
     let mut sess = SessApi::Slot(pair.handle(slot));
     let mut last_logits: Vec<f32> = Vec::new();
     let mut prefix = PrefixCache { snap: None, prev: vec![], convs: vec![], disk: None, pending: None, merge: None };
-    let mut pics = Pics { enc: None, cache: Default::default(), cur: vec![] };
+    let mut pics = Pics { enc: None, cache: Default::default(), order: vec![], cur: vec![] };
     loop {
         let req = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(r) => r,
@@ -4271,6 +4301,28 @@ fn df_tree_margin() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_cache_keeps_more_than_eight_and_never_drops_a_picture_the_request_uses() {
+        let pic = |n: usize| Arc::new(crate::vision::Picture { n, nx: n, ny: 1, rows: vec![0.0; n * 256] }); // n KiB of rows
+        let mut pics = Pics { enc: None, cache: Default::default(), order: vec![], cur: vec![] };
+        let all: std::collections::HashSet<u64> = (0..16).collect();
+        for h in 0..16u64 {
+            pics.make_room(1 << 10, &all, 1 << 20);
+            pics.cache.insert(h, pic(1));
+            pics.order.push(h);
+        }
+        assert_eq!(pics.cache.len(), 16, "16 pictures fit in 1 MiB: none dropped (the old cache emptied itself at 8)");
+        // a budget of 10 KiB, the request uses 0..4 and 12..16: the least recently used of the rest go first
+        let wanted: std::collections::HashSet<u64> = (0..4).chain(12..16).collect();
+        pics.make_room(1 << 10, &wanted, 10 << 10);
+        assert_eq!(pics.cache.len(), 9);
+        assert!(wanted.iter().all(|h| pics.cache.contains_key(h)));
+        assert!(pics.cache.contains_key(&11) && !pics.cache.contains_key(&4));
+        // a request that alone is bigger than the budget keeps all its pictures
+        pics.make_room(1 << 10, &all, 1 << 10);
+        assert_eq!(pics.cache.len(), 9);
+    }
     use shadowzero_model::chat::Role;
 
     #[test]
