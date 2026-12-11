@@ -2,6 +2,10 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.114] – 2026-12-11
+### Added
+- **A second browser you can watch and drive yourself (`mcp__browsermcp__browser`):** `mcp.json` now runs Browser MCP (`npx -y @browsermcp/mcp@latest`) next to the headless Playwright `browser` server. Browser MCP drives your OWN Chrome through its extension: your logins, its own background tabs you can see, and a Stop button in the extension's popup that halts it at any time. It exposes one tool taking `commands` (one command per line: `goto`, `click e12`, `fill`, `snapshot -i`, `find`, `get text|url|title`, `screenshot`, `tab list|new|select|close`, `wait`, `help`); the first call answers a six-digit code to check in the popup and click Allow once (docs/STATUS.md 347). No Rust change: `mcp.rs` namespaces tools per server, and the Browser pane still screenshots the Playwright server (Browser MCP has no raw `browser_take_screenshot`). The headless `browser` server stays for script-driven work.
+
 ## [0.1.113] – 2026-12-11
 ### Changed
 - **Drafter loading made config-driven (`dflash`):** the loader hardcoded the family drafter's widths (hidden 2560, feature rows 12,800, 32 heads, FF 7680, KV 1024, 160 groups, rope_theta 10,000, taps [5,15,25,35,45]) as consts, so a drafter of another width could not load. `dflash.rs` now keeps a `DflashCfg` in a static with the consts as fallback, derives the widths from the drafter's own safetensors tensor shapes, takes rope_theta, taps and the structural checks (block size, top-k, rank, window, conv groups, mask token, head width) from its `config.json` (a mismatch refuses it with a message), and `session_dflash.rs` and the qualified `crate::dflash::` sites in `session.rs` go through the accessors. The CUDA kernels needed no change (they already take widths as launch arguments). The first non-family drafter now loads: the Qwen4 pack drafter (`models/qwen4-dflash2`, hidden 2048) under the pack model, with the tree-verify launch running on its derived widths (docs/STATUS.md 345-346). `SHADOWZERO_DF_TAPS` still overrides taps; `--exact` is unaffected (the CPU reference does not use the drafter).

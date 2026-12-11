@@ -13,6 +13,14 @@
         "browser_press_key", "browser_select_option", "browser_navigate_back", "browser_wait_for", "browser_tabs"
       ]
     },
+    "browsermcp": {
+      "command": "npx",
+      "args": ["-y", "@browsermcp/mcp@latest"],
+      "hints": {
+        "browser": "Drives the user's OWN Chrome through the Browser MCP extension: tabs of its own, the user's logins, and the user can watch every tab and press Stop in the extension's popup at any time. One argument `commands`: command lines, one per line (goto <url>, click e12, fill e12 \"text\" --submit, snapshot -i, find \"text\", get text|url|title, screenshot, eval \"<js>\", tab new [<url>], tab select <id>, tab close, wait <ms> | wait --text \"...\", help <command> for more). Targets are e12 refs from `snapshot -i`, or getByRole/getByText/CSS selectors. If it answers \"Click Allow in the Browser MCP extension's popup. The code is ...\", tell the user to check that code in the popup and click Allow, then retry. Prefer this browser when the user must assist or when a site needs their real logins; use the `browser` server for headless script-driven work."
+      },
+      "allow": ["browser"]
+    },
     "time": {
       "command": "C:\\Users\\a3k6g\\AppData\\Local\\Microsoft\\WinGet\\Packages\\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\\uvx.exe",
       "args": ["mcp-server-time"]
