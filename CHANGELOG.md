@@ -2,6 +2,12 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.112] — 2026-12-10
+### Fixed
+- **Fixed `fit_context` Stage 2 abort + `O(N^2)` BPE CPU stall on long chats with `collapse(...)` summaries in [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
+  - Stage 2 previously broke out of turn folding (`break`) as soon as it encountered a collapsed summary (`is_collapsed_summary`) in turn 0, leaving hundreds of subsequent user turns unfolded, burning 40+ seconds at 100% CPU (0% GPU) running repeated full BPE tokenizations over multi-MB histories, and returning context-overflow errors silently.
+  - Stage 2 now skips past turns containing collapsed summaries (`fold_start = group_end; continue`) while folding subsequent turns normally, aligns `imgs` draining and raw turn hashing via `fold_start`/`raw_cursor`, adds a conservative 12-byte/token fast lower bound (`needs_compact`) to skip redundant BPE passes, protects image slots in Stage 1/2b, and logs request errors to the console log.
+
 ## [0.1.111] — 2026-12-03
 ### Added
 - **Hide and Delete on chat bubbles:** under each of your messages (beside Copy and Resend) and on a reply's hover tools (beside Copy). Hide folds the message or the whole reply to a line with Show; ShadowZero still reads it, and the hidden marks are saved with the chat (`hidden`, history indices). Delete takes it out of the chat and out of what ShadowZero reads (your message goes with its reply; a reply goes alone, with every step and tool result it ran), after a second click within 4 s; the saved chat is written over, and snapshots / collapses after it move with it. Not while a reply is running, and not the whole chat (docs/STATUS.md 2026-12-03 (273)).

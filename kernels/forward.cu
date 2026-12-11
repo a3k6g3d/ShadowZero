@@ -652,7 +652,7 @@ __device__ __forceinline__ void dkh_cp16(float* smem, const float* gmem) {
 __device__ __forceinline__ void dkh_cp4(float* smem, const float* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 }
-template <unsigned int W, bool STATE_ONLY = false, bool TREE = false>   // warps a block: 8 W columns of the state, 32 W threads
+template <unsigned int W, bool STATE_ONLY = false, bool TREE = false, unsigned int J = 3>   // warps a block: 8 W columns of the state, 32 W threads; J value heads per key head (3 family, 2 Qwen4)
 static __device__ __forceinline__ void delta_kh_body(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
                                                      const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
                                                      float* o, unsigned int os, unsigned int kh, unsigned int m,
@@ -661,13 +661,13 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
     // q and k rows padded as in f4 (element u at u + 4 * (u / 32)): the four row quarters of a warp read four different bank groups
     __shared__ __align__(16) float sq[STATE_ONLY ? 1 : 2][STATE_ONLY ? 1 : 8][STATE_ONLY ? 1 : 144];
     __shared__ __align__(16) float sk[2][8][144];
-    __shared__ __align__(16) float sv[2][8][3][8 * W];
-    __shared__ float sb[2][8][3], sa[2][8][3], sc[8][3][2];
+    __shared__ __align__(16) float sv[2][8][J][8 * W];
+    __shared__ float sb[2][8][J], sa[2][8][J], sc[8][J][2];
     const unsigned int tid = threadIdx.x, lane = tid % 32, r = lane % 4, cl = (tid / 32) * 8 + lane / 4, base = lane & ~3u;
     const unsigned int ncb = 16 / W, qh = blockIdx.x / ncb, cb = blockIdx.x % ncb, col = cb * 8 * W + cl;
-    float st[3][32];
+    float st[J][32];
 #pragma unroll
-    for (unsigned int j = 0; j < 3; ++j) {
+    for (unsigned int j = 0; j < J; ++j) {
         const float* s = S + (u64) (qh + j * kh) * d * d;
 #pragma unroll
         for (unsigned int i = 0; i < 32; ++i) st[j][i] = s[(32 * r + i) * d + col];
@@ -688,12 +688,12 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                     dkh_cp16(isk ? &sk[bi][i][4 * pc + 4 * (pc >> 3)] : &sq[bi][i][4 * pc + 4 * (pc >> 3)], (isk ? k : q) + (u64) (t0 + i) * xs + qh * d + 4 * pc);
             }
         }
-        for (unsigned int p = tid; p < 8 * 3 * 2 * W; p += 32 * W) {
-            const unsigned int i = p / (6 * W), w = p % (6 * W), j = w / (2 * W), pp = w % (2 * W);
+        for (unsigned int p = tid; p < 8 * J * 2 * W; p += 32 * W) {
+            const unsigned int i = p / (J * 2 * W), w = p % (J * 2 * W), j = w / (2 * W), pp = w % (2 * W);
             if (t0 + i < m) dkh_cp16(&sv[bi][i][j][4 * pp], v + (u64) (t0 + i) * xs + (qh + j * kh) * d + cb * 8 * W + 4 * pp);
         }
-        for (unsigned int p = tid; p < 8 * 3; p += 32 * W) {
-            const unsigned int i = p / 3, j = p % 3;
+        for (unsigned int p = tid; p < 8 * J; p += 32 * W) {
+            const unsigned int i = p / J, j = p % J;
             if (t0 + i < m) {
                 dkh_cp4(&sb[bi][i][j], b + (u64) (t0 + i) * bs + qh + j * kh);
                 dkh_cp4(&sa[bi][i][j], a + (u64) (t0 + i) * bs + qh + j * kh);
@@ -710,8 +710,8 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
         asm volatile("cp.async.wait_group 1;\n" ::);   // every group but the newest has landed
         __syncthreads();
         const unsigned int bi = blk & 1, t0 = blk * 8, n = min(8u, m - t0);
-        if (tid < n * 3) {
-            const unsigned int i = tid / 3, j = tid % 3, h = qh + j * kh;
+        if (tid < n * J) {
+            const unsigned int i = tid / J, j = tid % J, h = qh + j * kh;
             sc[i][j][0] = sigmoidf_ref(sb[bi][i][j]);
             sc[i][j][1] = expf(A[h] * softplusf_ref(sa[bi][i][j] + dtb[h]));
         }
@@ -720,7 +720,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
             if constexpr (TREE) {
                 if (i > 1u && tree_parent(parents_packed, (int) i) == 0) {
                     #pragma unroll
-                    for (unsigned int j = 0; j < 3; ++j) {
+                    for (unsigned int j = 0; j < J; ++j) {
                         const float* s = S + (u64) (qh + j * kh) * d * d;
                         #pragma unroll
                         for (unsigned int ii = 0; ii < 32; ++ii) st[j][ii] = s[(32 * r + ii) * d + col];
@@ -728,14 +728,14 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                 }
             }
             const float4* kr = (const float4*) &sk[bi][i][36 * r];
-            float beta[3], decay[3], vcur[3], p0[3], p1[3];
+            float beta[J], decay[J], vcur[J], p0[J], p1[J];
 #pragma unroll
-            for (unsigned int j = 0; j < 3; ++j) { beta[j] = sc[i][j][0]; decay[j] = sc[i][j][1]; vcur[j] = sv[bi][i][j][cl]; p0[j] = 0.0f; p1[j] = 0.0f; }
+            for (unsigned int j = 0; j < J; ++j) { beta[j] = sc[i][j][0]; decay[j] = sc[i][j][1]; vcur[j] = sv[bi][i][j][cl]; p0[j] = 0.0f; p1[j] = 0.0f; }
 #pragma unroll
             for (unsigned int c = 0; c < 4; ++c) {
                 const float4 kv = kr[c];
 #pragma unroll
-                for (unsigned int j = 0; j < 3; ++j) {
+                for (unsigned int j = 0; j < J; ++j) {
                     st[j][4 * c + 0] *= decay[j]; p0[j] = fmaf(st[j][4 * c + 0], kv.x, p0[j]);
                     st[j][4 * c + 1] *= decay[j]; p0[j] = fmaf(st[j][4 * c + 1], kv.y, p0[j]);
                     st[j][4 * c + 2] *= decay[j]; p0[j] = fmaf(st[j][4 * c + 2], kv.z, p0[j]);
@@ -746,16 +746,16 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
             for (unsigned int c = 4; c < 8; ++c) {
                 const float4 kv = kr[c];
 #pragma unroll
-                for (unsigned int j = 0; j < 3; ++j) {
+                for (unsigned int j = 0; j < J; ++j) {
                     st[j][4 * c + 0] *= decay[j]; p1[j] = fmaf(st[j][4 * c + 0], kv.x, p1[j]);
                     st[j][4 * c + 1] *= decay[j]; p1[j] = fmaf(st[j][4 * c + 1], kv.y, p1[j]);
                     st[j][4 * c + 2] *= decay[j]; p1[j] = fmaf(st[j][4 * c + 2], kv.z, p1[j]);
                     st[j][4 * c + 3] *= decay[j]; p1[j] = fmaf(st[j][4 * c + 3], kv.w, p1[j]);
                 }
             }
-            float delta[3];
+            float delta[J];
 #pragma unroll
-            for (unsigned int j = 0; j < 3; ++j) {
+            for (unsigned int j = 0; j < J; ++j) {
                 float mem = 0.0f;
 #pragma unroll
                 for (unsigned int r2 = 0; r2 < 4; ++r2) {
@@ -770,7 +770,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                 for (unsigned int c = 0; c < 8; ++c) {
                     const float4 kv = kr[c];
 #pragma unroll
-                    for (unsigned int j = 0; j < 3; ++j) {
+                    for (unsigned int j = 0; j < J; ++j) {
                         st[j][4 * c + 0] += kv.x * delta[j];
                         st[j][4 * c + 1] += kv.y * delta[j];
                         st[j][4 * c + 2] += kv.z * delta[j];
@@ -779,14 +779,14 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                 }
             } else {
                 const float4* qr = (const float4*) &sq[bi][i][36 * r];
-                float q0[3], q1[3];
+                float q0[J], q1[J];
 #pragma unroll
-                for (unsigned int j = 0; j < 3; ++j) { q0[j] = 0.0f; q1[j] = 0.0f; }
+                for (unsigned int j = 0; j < J; ++j) { q0[j] = 0.0f; q1[j] = 0.0f; }
 #pragma unroll
                 for (unsigned int c = 0; c < 4; ++c) {
                     const float4 kv = kr[c], qv = qr[c];
 #pragma unroll
-                    for (unsigned int j = 0; j < 3; ++j) {
+                    for (unsigned int j = 0; j < J; ++j) {
                         st[j][4 * c + 0] += kv.x * delta[j]; q0[j] = fmaf(st[j][4 * c + 0], qv.x, q0[j]);
                         st[j][4 * c + 1] += kv.y * delta[j]; q0[j] = fmaf(st[j][4 * c + 1], qv.y, q0[j]);
                         st[j][4 * c + 2] += kv.z * delta[j]; q0[j] = fmaf(st[j][4 * c + 2], qv.z, q0[j]);
@@ -797,7 +797,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                 for (unsigned int c = 4; c < 8; ++c) {
                     const float4 kv = kr[c], qv = qr[c];
 #pragma unroll
-                    for (unsigned int j = 0; j < 3; ++j) {
+                    for (unsigned int j = 0; j < J; ++j) {
                         st[j][4 * c + 0] += kv.x * delta[j]; q1[j] = fmaf(st[j][4 * c + 0], qv.x, q1[j]);
                         st[j][4 * c + 1] += kv.y * delta[j]; q1[j] = fmaf(st[j][4 * c + 1], qv.y, q1[j]);
                         st[j][4 * c + 2] += kv.z * delta[j]; q1[j] = fmaf(st[j][4 * c + 2], qv.z, q1[j]);
@@ -805,7 +805,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
                     }
                 }
 #pragma unroll
-                for (unsigned int j = 0; j < 3; ++j) {
+                for (unsigned int j = 0; j < J; ++j) {
                     float acc = 0.0f;
 #pragma unroll
                     for (unsigned int r2 = 0; r2 < 4; ++r2) {
@@ -819,7 +819,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
             if constexpr (TREE) {
                 if (i == 0u) {
                     #pragma unroll
-                    for (unsigned int j = 0; j < 3; ++j) {
+                    for (unsigned int j = 0; j < J; ++j) {
                         float* s = S + (u64) (qh + j * kh) * d * d;
                         #pragma unroll
                         for (unsigned int ii = 0; ii < 32; ++ii) s[(32 * r + ii) * d + col] = st[j][ii];
@@ -832,7 +832,7 @@ static __device__ __forceinline__ void delta_kh_body(const float* q, const float
     pdl_launch_dependents();
     if constexpr (!TREE) {
 #pragma unroll
-        for (unsigned int j = 0; j < 3; ++j) {
+        for (unsigned int j = 0; j < J; ++j) {
             float* s = S + (u64) (qh + j * kh) * d * d;
 #pragma unroll
             for (unsigned int i = 0; i < 32; ++i) s[(32 * r + i) * d + col] = st[j][i];
@@ -864,6 +864,23 @@ extern "C" __global__ void __launch_bounds__(64) delta_steps128_tree_kh2(const f
                                                                          const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
                                                                          float* o, unsigned int os, unsigned int kh, unsigned int m, unsigned int parents_packed) {
     delta_kh_body<2, false, true>(q, k, v, xs, b, a, bs, A, dtb, S, o, os, kh, m, parents_packed);
+}
+// The same three kernels for a model with 2 value heads per key head (Qwen4-35B-A3B: 32 v, 16 k).  Same signatures and launches as their 3x twins above; `J` is the number of
+// value heads staged per key head (the default 3 keeps the family kernels bit-for-bit unchanged).
+extern "C" __global__ void __launch_bounds__(64) delta_steps128_kh2_j2(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
+                                                                       const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
+                                                                       float* o, unsigned int os, unsigned int kh, unsigned int m) {
+    delta_kh_body<2, false, false, 2>(q, k, v, xs, b, a, bs, A, dtb, S, o, os, kh, m);
+}
+extern "C" __global__ void __launch_bounds__(64) delta_replay128_kh2_j2(const float* k, const float* v, unsigned int xs, const float* b,
+                                                                        const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
+                                                                        unsigned int kh, unsigned int m) {
+    delta_kh_body<2, true, false, 2>(nullptr, k, v, xs, b, a, bs, A, dtb, S, nullptr, 0, kh, m);
+}
+extern "C" __global__ void __launch_bounds__(64) delta_steps128_tree_kh2_j2(const float* q, const float* k, const float* v, unsigned int xs, const float* b,
+                                                                            const float* a, unsigned int bs, const float* A, const float* dtb, float* S,
+                                                                            float* o, unsigned int os, unsigned int kh, unsigned int m, unsigned int parents_packed) {
+    delta_kh_body<2, false, true, 2>(q, k, v, xs, b, a, bs, A, dtb, S, o, os, kh, m, parents_packed);
 }
 
 // `delta_steps128_f` with the next token's q, k, v, b, a loaded into registers while the current token computes (the token loop waited on its own global loads).

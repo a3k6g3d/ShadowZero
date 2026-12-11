@@ -786,6 +786,7 @@ fn run_cycle(
                 let _ = req.tx.send(Event::Done(st));
             }
             Err(e) => {
+                eprintln!("shadowzero serve: request error: {e}");
                 let _ = req.tx.send(Event::Error(e));
             }
         }
@@ -2443,6 +2444,19 @@ fn fit_context(
     let mut imgs = images.to_vec();
     let mut compacted_turns = 0usize;
 
+    // Conservative character lower bound (~12 bytes/token) to skip repeated multi-MB BPE tokenization
+    // inside compaction loops while the prompt is still clearly over `target_prompt`.
+    let approx_chars = |ms: &[Message]| -> usize {
+        ms.iter().map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, |r| r.len()) + 16).sum()
+    };
+    let fast_over_limit = target_prompt.saturating_mul(12);
+    let mut needs_compact = |ms: &[Message], im: &[Vec<u8>]| -> Result<bool, String> {
+        if approx_chars(ms) > fast_over_limit {
+            return Ok(true);
+        }
+        Ok(encode_len(ms, im)? > target_prompt)
+    };
+
     // STATUS 280: microcompact, borrowed from Claude Code (no LLM): once old tool results pile up
     // past about an eighth of the window in characters, the older ones are cleared in place to a
     // one-line pointer and the newest 3 (plus the active step's results) stay whole.  Our Stage 1
@@ -2485,8 +2499,7 @@ fn fit_context(
         }
     }
 
-    let cur_len = encode_len(&msgs, &imgs)?;
-    if cur_len <= target_prompt {
+    if !needs_compact(&msgs, &imgs)? {
         return Ok((msgs, imgs, compacted_turns));
     }
 
@@ -2515,6 +2528,7 @@ fn fit_context(
         if idx < last_non_tool
             && m.role == shadowzero_model::chat::Role::Tool
             && m.content.len() > 280
+            && !m.content.contains(crate::IMAGE_MARK)
             && !keep_whole.contains(&idx)
         {
             let clean = m
@@ -2529,7 +2543,7 @@ fn fit_context(
             changed = true;
         }
     }
-    if changed && encode_len(&msgs, &imgs)? <= target_prompt {
+    if changed && !needs_compact(&msgs, &imgs)? {
         return Ok((msgs, imgs, 1));
     }
 
@@ -2566,8 +2580,10 @@ fn fit_context(
     let mut fold_groups: usize = 0;
     let mut hash_at_covered: Option<u64> = None;
     let mut covered_bullets: Vec<String> = Vec::new();
-    while msgs.len().saturating_sub(sys_end) > 2 && encode_len(&msgs, &imgs)? > target_prompt {
-        let mut group_end = sys_end + 1;
+    let mut fold_start = sys_end;
+    let mut raw_cursor = sys_end;
+    while msgs.len().saturating_sub(fold_start) > 2 && needs_compact(&msgs, &imgs)? {
+        let mut group_end = fold_start + 1;
         while group_end < msgs.len() && !is_real_user(&msgs[group_end]) {
             group_end += 1;
         }
@@ -2579,23 +2595,31 @@ fn fit_context(
         if remaining_users == 0 {
             break;
         }
-        if msgs[sys_end..group_end].iter().any(is_collapsed_summary) {
-            break;
+        let group_len = group_end - fold_start;
+        if msgs[fold_start..group_end].iter().any(is_collapsed_summary) {
+            fold_start = group_end;
+            raw_cursor = (raw_cursor + group_len).min(messages.len());
+            continue;
         }
 
         // Count how many IMAGE_MARK slots are in the messages being folded so `imgs` stays aligned
+        let kept_pics_before: usize = msgs[..fold_start]
+            .iter()
+            .map(|m| m.content.matches(crate::IMAGE_MARK).count())
+            .sum();
         let mut dropped_pics = 0usize;
-        for m in &msgs[sys_end..group_end] {
+        for m in &msgs[fold_start..group_end] {
             dropped_pics += m.content.matches(crate::IMAGE_MARK).count();
         }
-        if dropped_pics > 0 && dropped_pics <= imgs.len() {
-            imgs.drain(0..dropped_pics);
+        if dropped_pics > 0 && kept_pics_before + dropped_pics <= imgs.len() {
+            imgs.drain(kept_pics_before..kept_pics_before + dropped_pics);
         }
 
         // STATUS 279: hash the RAW messages of this group before the drain (their indices
-        // still align with `messages` here) so a later request can tell whether the turns a
+        // align via `raw_cursor`) so a later request can tell whether the turns a
         // carried merged summary covers are unchanged.
-        for m in &messages[sys_end..group_end] {
+        let raw_end = (raw_cursor + group_len).min(messages.len());
+        for m in &messages[raw_cursor..raw_end] {
             fold_hash ^= (m.role as u8) as u64;
             fold_hash = fold_hash.wrapping_mul(100000000991) ^ fnv(m.content.as_bytes());
             fold_hash = fold_hash.wrapping_mul(100000000991);
@@ -2607,11 +2631,12 @@ fn fit_context(
                 }
             }
         }
+        raw_cursor = raw_end;
 
         let mut u_text = String::new();
         let mut a_text = String::new();
         let mut tool_names: Vec<String> = Vec::new();
-        for m in msgs.drain(sys_end..group_end) {
+        for m in msgs.drain(fold_start..group_end) {
             match m.role {
                 shadowzero_model::chat::Role::User => {
                     if !m.content.starts_with("[Earlier conversation summary") {
@@ -2720,8 +2745,8 @@ fn fit_context(
         // STATUS 279: hand the merge pass what it needs: the hash of everything folded now,
         // how many turns it covers, the text to merge with (when carried), and the bullets
         // beyond that mark (or the rebuilt ones when not).
-        // Inject or update the rolling summary right at `msgs[sys_end]` if it's a User message
-        if let Some(first_user) = msgs.get_mut(sys_end) {
+        // Inject or update the rolling summary right at `msgs[fold_start]` if it's a User message
+        if let Some(first_user) = msgs.get_mut(fold_start) {
             if first_user.role == shadowzero_model::chat::Role::User && (carried || !joined.is_empty()) {
                 let raw_user = if let Some(pos) = first_user.content.find("\n\n[Current message]\n")
                 {
@@ -2749,13 +2774,14 @@ fn fit_context(
 
     // Stage 2b: still over (one long agent run: a single user message, so nothing to fold, and the tool outputs of the active step are kept by stage 1): shrink those to
     // previews too, oldest first, the newest tool output whole - otherwise the reply is left a handful of tokens ("the conversation has no room left" after 66 tokens)
-    if encode_len(&msgs, &imgs)? > target_prompt {
+    if needs_compact(&msgs, &imgs)? {
         let tools: Vec<usize> = msgs
             .iter()
             .enumerate()
             .filter(|(_, m)| {
                 m.role == shadowzero_model::chat::Role::Tool
                     && m.content.len() > 280
+                    && !m.content.contains(crate::IMAGE_MARK)
                     && !m.content.starts_with("[earlier tool output")
             })
             .map(|(i, _)| i)
@@ -2772,7 +2798,7 @@ fn fit_context(
                 .to_string();
             msgs[idx].content = shortened_tool_output(&clean);
             compacted_turns = compacted_turns.max(1);
-            if encode_len(&msgs, &imgs)? <= target_prompt {
+            if !needs_compact(&msgs, &imgs)? {
                 break;
             }
         }
@@ -2780,7 +2806,7 @@ fn fit_context(
 
     // Stage 2c: still over, one long agent run, and a client that did not fold it (the chat page does, with message numbers): the oldest STEPS - an assistant message and its
     // tool results - become one line each at the start of the task message, the last 8 messages stay whole (STATUS 79: 85 steps left the reply 560 tokens)
-    if encode_len(&msgs, &imgs)? > target_prompt {
+    if needs_compact(&msgs, &imgs)? {
         let first_user = msgs.iter().position(is_real_user);
         if let Some(u) = first_user.filter(|u| msgs.len() > u + 12) {
             let mut lines: Vec<String> = Vec::new();
@@ -2811,7 +2837,7 @@ fn fit_context(
                 if lines.len().is_multiple_of(8) {
                     let mut probe = msgs.clone();
                     probe.splice(u + 1..at, kept_cols.iter().cloned());
-                    if encode_len(&probe, &imgs)? <= target_prompt {
+                    if !needs_compact(&probe, &imgs)? {
                         break;
                     }
                 }
@@ -2831,7 +2857,7 @@ fn fit_context(
 
     // Stage 3: If still over target_prompt (e.g. a huge single message or tool output in the active turn), middle-truncate non-system messages
     let mut pass = 0;
-    while encode_len(&msgs, &imgs)? > target_prompt && pass < 6 {
+    while needs_compact(&msgs, &imgs)? && pass < 6 {
         pass += 1;
         // Find the longest non-system message
         if let Some((longest_i, _)) = msgs
@@ -5044,6 +5070,40 @@ OUTPUT{k} {}
             fit.iter().any(|m| is_collapsed_summary(m) && m.content.contains("MAX_NOTE_CHARS=400")),
             "collapsed summary must stay intact across fit_context"
         );
+    }
+
+    #[test]
+    fn fit_context_folds_later_turns_past_collapsed_summary() {
+        let opts = Options::default();
+        let summary_text = "[m1-m4, collapsed by you: your summary of them stands here; recall message=N reads any of them in full]\nRead memory.rs.";
+        let mut msgs = vec![
+            Message::new(Role::System, "You are ShadowZero."),
+            Message::new(Role::User, "TASK0_INTACT: keep collapsed turn intact."),
+            Message::new(Role::User, summary_text),
+            Message::new(Role::Assistant, "Ack collapsed turn."),
+        ];
+        for i in 1..=20 {
+            msgs.push(Message::new(Role::User, &format!("TURN_{i}: {}", "w ".repeat(1200))));
+            msgs.push(Message::new(Role::Assistant, &format!("working on turn {i}")));
+            msgs.push(Message::new(Role::Tool, &format!("<tool_response>\n(output #{i})\n{}\n</tool_response>", "z ".repeat(1200))));
+        }
+        msgs.push(Message::new(Role::User, "FINAL_USER_TURN: hello"));
+        let cap = 3600;
+        let target_prompt = cap - ((2048 + thinking_budget(opts.effort)).min(cap / 3).max(128) + 8);
+        let mut encode_calls = 0usize;
+        let (fit, _, compacted) = fit_context("qwen35", &msgs, &opts, &[], cap, 0, None, &mut None, &mut |m, _| {
+            encode_calls += 1;
+            Ok(render_for_arch("qwen35", m, &opts)?.len() / 3)
+        })
+        .unwrap();
+        assert!(compacted > 1, "expected Stage 2 to fold turns past turn 0, got compacted={compacted}");
+        assert!(fit.iter().any(|m| m.content.contains("TASK0_INTACT")), "turn 0 prompt must remain intact");
+        assert!(fit.iter().any(|m| is_collapsed_summary(m)), "collapsed summary must remain intact");
+        assert!(fit.iter().any(|m| m.content.contains("[Earlier conversation summary")), "Stage 2 rolling summary should be present");
+        assert!(fit.iter().any(|m| m.content.contains("FINAL_USER_TURN: hello")), "final user turn must be preserved");
+        let final_len = render_for_arch("qwen35", &fit, &opts).unwrap().len() / 3;
+        assert!(final_len <= target_prompt, "final_len={final_len} > target_prompt={target_prompt}");
+        assert!(encode_calls < 20, "fast char bound should avoid repeated full BPE encodes, got {encode_calls}");
     }
 
     #[test]

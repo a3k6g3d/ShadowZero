@@ -3668,6 +3668,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
 
         let mtp = match tiers.mtp_dir.as_ref() {
+            Some(p) if c.hidden != crate::mtp::HIDDEN => {
+                eprintln!("mtp: skipped the draft head {} - the model is {} wide, the head is {}", p.display(), c.hidden, crate::mtp::HIDDEN);
+                None
+            }
             Some(p) => match crate::mtp::MtpModel::load(ctx, p, cap, c.vocab) {
                 Ok(m) => {
                     eprintln!("mtp: loaded tuned draft head from {} (~824 MB VRAM)", p.display());
@@ -3682,6 +3686,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
 
         let dflash = match tiers.dflash_dir.as_ref() {
+            Some(p) if c.hidden != crate::dflash::HIDDEN => {
+                eprintln!("dflash: skipped the drafter {} - the model is {} wide, the drafter is {}", p.display(), c.hidden, crate::dflash::HIDDEN);
+                None
+            }
             Some(p) => match crate::dflash::DflashModel::load(ctx, p, cap, tiers.dflash_q8) {
                 Ok(mut m) => {
                     m.min_p = tiers.dflash_min_p;
@@ -8170,7 +8178,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             && self.tensor_prompt
             && (2..=MAX_VERIFY.min(self.batch_max)).contains(&m)
             && c.ssm_head_dim == 128
-            && c.ssm_v_heads == 3 * c.ssm_k_heads
+            && (c.ssm_v_heads == 3 * c.ssm_k_heads || c.ssm_v_heads == 2 * c.ssm_k_heads)
             && (self.fuse & 4) == 0
             && att_f32_on()
             && !sel_cpu_on()
@@ -8483,7 +8491,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             return Err("rollback_tree: the two stages disagree whether the tree verify pass recorded the kept tokens".into());
         }
         let fast_replay = self.tensor_prompt && replay_fast_on()
-            && c.ssm_head_dim == 128 && vh == 3 * c.ssm_k_heads && self.bb.x.bytes >= keep * chd * 4
+            && c.ssm_head_dim == 128 && (vh == 3 * c.ssm_k_heads || vh == 2 * c.ssm_k_heads) && self.bb.x.bytes >= keep * chd * 4
             && !std::env::var("SHADOWZERO_DELTA_F32").is_ok_and(|v| v == "0")
             && !std::env::var("SHADOWZERO_DELTA_F4").is_ok_and(|v| v == "0")
             && !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0");
@@ -8589,7 +8597,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let ch = c.hidden * c.streams;
         let m_keep = kept.len();
         let fast_replay = self.tensor_prompt && replay_fast_on()
-            && c.ssm_head_dim == 128 && vh == 3 * c.ssm_k_heads && self.bb.x.bytes >= m_keep * chd * 4
+            && c.ssm_head_dim == 128 && (vh == 3 * c.ssm_k_heads || vh == 2 * c.ssm_k_heads) && self.bb.x.bytes >= m_keep * chd * 4
             && !std::env::var("SHADOWZERO_DELTA_F32").is_ok_and(|v| v == "0")
             && !std::env::var("SHADOWZERO_DELTA_F4").is_ok_and(|v| v == "0")
             && !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0");
@@ -8695,7 +8703,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 Arg::F32(1.0),
                 Arg::U32(chd as u32),
             ]);
-            self.k("delta_replay128_kh2", (kh * 8) as u32, 64, &[
+            // the `_j2` twin stages 2 value heads per key head (Qwen4-35B-A3B); the family's 3x replay is untouched.
+            let replay_kname = if vh == 2 * kh { "delta_replay128_kh2_j2" } else { "delta_replay128_kh2" };
+            self.k(replay_kname, (kh * 8) as u32, 64, &[
                 Arg::Ptr(self.bb.x.ptr + (kd * 4) as u64),
                 Arg::Ptr(self.bb.x.ptr + (2 * kd * 4) as u64),
                 Arg::U32(chd as u32),
@@ -10083,7 +10093,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
         self.multi_cols(l, slot, 0, on, m);
         if let Some(tree) = self.verify_tree {
-            assert!(d == 128 && vh == 3 * c.ssm_k_heads && vd == vh * d, "tree verify requires DeltaNet d=128 kh*3=vh");
+            assert!(d == 128 && (vh == 3 * c.ssm_k_heads || vh == 2 * c.ssm_k_heads) && vd == vh * d, "tree verify requires DeltaNet d=128 and kh*3 (family) or kh*2 (Qwen4) = vh");
             let (s, conv) = self.delta[slot].as_ref().unwrap();
             let kh = c.ssm_k_heads;
             let parents = tree.parents_packed();
@@ -10095,7 +10105,10 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 Arg::Ptr(bb.x.ptr), Arg::U32(kh as u32), Arg::U32(d as u32),
                 Arg::F32((d as f32).sqrt()), Arg::U32(ch as u32),
             ]);
-            self.k("delta_steps128_tree_kh2", (kh * 8) as u32, 64, &[
+            // 3 value heads per key head on the family, 2 on Qwen4: the `_j2` twin stages J=2 and is otherwise identical.
+            let tree_kname = if vh == 2 * kh { "delta_steps128_tree_kh2_j2" } else { "delta_steps128_tree_kh2" };
+            self.k(tree_kname, (kh * 8) as u32, 64, &[
+                // the tree kernel takes the convolved q/k/v rows from bb.x (the conv kernel above writes them) like its 3x twin did
                 Arg::Ptr(bb.x.ptr), Arg::Ptr(bb.x.ptr + (kd * 4) as u64), Arg::Ptr(bb.x.ptr + (2 * kd * 4) as u64),
                 Arg::U32(ch as u32), Arg::Ptr(beta_p), Arg::Ptr(alpha_p), Arg::U32(vh as u32),
                 Arg::Ptr(self.sv(&format!("{p}.ssm_a"))), Arg::Ptr(self.sv(&format!("{p}.ssm_dt.bias"))), Arg::Ptr(s.ptr),
@@ -10147,10 +10160,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                 let kname = if x8 { "delta_steps128_x8" } else if std::env::var("SHADOWZERO_DELTA_F32").is_ok_and(|v| v == "0") { "delta_steps128" } else if std::env::var("SHADOWZERO_DELTA_PF").is_ok_and(|v| v == "1") { self.nk("delta_steps128", "delta_steps128_fp") } else { self.nk("delta_steps128", "delta_steps128_f") };
                 static DELTA_F4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let (kname, kthreads) = if kname == "delta_steps128_f" && *DELTA_F4.get_or_init(|| !std::env::var("SHADOWZERO_DELTA_F4").is_ok_and(|v| v == "0")) { ("delta_steps128_f4", 512) } else { (kname, if x8 { 1024 } else { 128 }) };
-                // the three value heads of a key head in one thread, 8 tokens' inputs copied ahead (`delta_steps128_kh2`, bit-identical to f4, 1.08x standalone; `SHADOWZERO_DELTA_KH=0` keeps f4)
+                // the value heads of a key head in one thread, 8 tokens' inputs copied ahead (`delta_steps128_kh2`, bit-identical to f4, 1.08x standalone; `SHADOWZERO_DELTA_KH=0` keeps f4).
+                // A model with two value heads per key head (Qwen4-35B-A3B) gets the `_j2` kernels, which stage J=2 instead of 3; the family's 3x path keeps its exact kernels.
                 static DELTA_KH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let kh_ok = kname == "delta_steps128_f4" && vh == 3 * kh && d == 128 && vd == vh * d && *DELTA_KH.get_or_init(|| !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0"));
-                let (kname, kgrid, kthreads) = if kh_ok { ("delta_steps128_kh2", (kh * 8) as u32, 64) } else { (kname, vh as u32, kthreads) };
+                let kh_ratio = if vh == 3 * kh { 3 } else if vh == 2 * kh { 2 } else { 0 };
+                let kh_ok = kname == "delta_steps128_f4" && kh_ratio != 0 && d == 128 && vd == vh * d && *DELTA_KH.get_or_init(|| !std::env::var("SHADOWZERO_DELTA_KH").is_ok_and(|v| v == "0"));
+                let (kname, kgrid, kthreads) = if kh_ok { (if kh_ratio == 3 { "delta_steps128_kh2" } else { "delta_steps128_kh2_j2" }, (kh * 8) as u32, 64) } else { (kname, vh as u32, kthreads) };
                 self.k(kname, kgrid, kthreads, &[
                     Arg::Ptr(bb.x.ptr), Arg::Ptr(bb.x.ptr + (kd * 4) as u64), Arg::Ptr(bb.x.ptr + (2 * kd * 4) as u64),
                     Arg::U32(ch as u32), Arg::Ptr(beta_p), Arg::Ptr(alpha_p), Arg::U32(vh as u32),
