@@ -17,18 +17,163 @@ pub const LAYERS: usize = 5;
 pub const TAPS: [usize; LAYERS] = [5, 15, 25, 35, 45];
 pub const NFEAT: usize = TAPS.len() * HIDDEN;
 
-/// Active feature-capture layer indices (`SHADOWZERO_DF_TAPS=l0,l1,l2,l3,l4`, default `[5, 15, 25, 35, 45]`).
-pub fn taps() -> &'static [usize; LAYERS] {
-    static TAPS_CFG: std::sync::OnceLock<[usize; LAYERS]> = std::sync::OnceLock::new();
-    TAPS_CFG.get_or_init(|| {
-        if let Ok(raw) = std::env::var("SHADOWZERO_DF_TAPS") {
-            let parsed: Vec<usize> = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).collect();
-            if parsed.len() == LAYERS {
-                return [parsed[0], parsed[1], parsed[2], parsed[3], parsed[4]];
-            }
+/// The drafter's widths: 2560 for the family model's drafter (`models/dflash2`), 2048 for the Qwen4 pack's (`models/qwen4-dflash2`).
+/// `load` derives them from the safetensors shapes and validates them against `config.json` beside the weights.
+pub struct DflashCfg {
+    pub hidden: usize,
+    pub nfeat: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub ff: usize,
+    pub kv_width: usize,
+    pub n_groups: usize,
+    pub rope_theta: f32,
+    pub taps: [usize; LAYERS],
+}
+
+static DF_CFG: std::sync::RwLock<Option<DflashCfg>> = std::sync::RwLock::new(None);
+
+fn df_cfg() -> DflashCfg {
+    DF_CFG.read().map(|g| match g.as_ref() {
+        Some(c) => DflashCfg { hidden: c.hidden, nfeat: c.nfeat, n_head: c.n_head, n_head_kv: c.n_head_kv, ff: c.ff, kv_width: c.kv_width, n_groups: c.n_groups, rope_theta: c.rope_theta, taps: c.taps },
+        None => DflashCfg { hidden: HIDDEN, nfeat: NFEAT, n_head: N_HEAD, n_head_kv: N_HEAD_KV, ff: FF, kv_width: KV_WIDTH, n_groups: N_GROUPS, rope_theta: ROPE_THETA, taps: TAPS },
+    }).unwrap_or_else(|p| DflashCfg { hidden: HIDDEN, nfeat: NFEAT, n_head: N_HEAD, n_head_kv: N_HEAD_KV, ff: FF, kv_width: KV_WIDTH, n_groups: N_GROUPS, rope_theta: ROPE_THETA, taps: TAPS })
+}
+
+/// Called first by `load` with the widths read from the drafter's files; a second drafter of different widths in one process is refused.
+pub fn set_cfg(c: &DflashCfg) -> Result<(), String> {
+    let mut g = DF_CFG.write().map_err(|_| "dflash: cfg lock poisoned".to_string())?;
+    if let Some(old) = g.as_ref() {
+        if old.hidden != c.hidden || old.nfeat != c.nfeat || old.n_head != c.n_head || old.ff != c.ff || old.rope_theta != c.rope_theta || old.taps != c.taps {
+            return Err(format!("dflash: a drafter of hidden {} is already loaded, this one is {}", old.hidden, c.hidden));
         }
-        TAPS
+    }
+    *g = Some(DflashCfg { hidden: c.hidden, nfeat: c.nfeat, n_head: c.n_head, n_head_kv: c.n_head_kv, ff: c.ff, kv_width: c.kv_width, n_groups: c.n_groups, rope_theta: c.rope_theta, taps: c.taps });
+    Ok(())
+}
+
+#[inline]
+pub fn df_hidden() -> usize { df_cfg().hidden }
+#[inline]
+pub fn df_nfeat() -> usize { df_cfg().nfeat }
+#[inline]
+pub fn df_n_head() -> usize { df_cfg().n_head }
+#[inline]
+pub fn df_n_head_kv() -> usize { df_cfg().n_head_kv }
+#[inline]
+pub fn df_ff() -> usize { df_cfg().ff }
+#[inline]
+pub fn df_kv_width() -> usize { df_cfg().kv_width }
+#[inline]
+pub fn df_n_groups() -> usize { df_cfg().n_groups }
+#[inline]
+pub fn df_rope_theta() -> f32 { df_cfg().rope_theta }
+/// rows of the drafter's feature and context buffers (a pass longer than WINDOW keeps its last WINDOW only)
+#[inline]
+pub fn df_rows() -> usize { DF_ROWS }
+
+/// Read a drafter directory's `config.json` into a `DflashCfg` (its hidden size, RoPE base and
+/// tap layers). Returns None when there is no config.json there, so the caller can fall back to
+/// deriving everything from the safetensors header alone (older drafter dirs had no config.json).
+/// The family drafter keeps `rope_theta` inside `rope_parameters`, the Qwen4 drafter at top level:
+/// the first occurrence of the key in the file wins, which is the right one in both.
+pub fn drafter_cfg(dir: &Path) -> Option<DflashCfg> {
+    let raw = std::fs::read(dir.join("config.json")).ok()?;
+    let hidden = json_int(&raw, "hidden_size")?;
+    let rope_theta = json_int(&raw, "rope_theta").unwrap_or(ROPE_THETA as usize) as f32;
+    let taps = json_ints(&raw, "target_layer_ids");
+    let n_head = json_int(&raw, "num_attention_heads");
+    let n_head_kv = json_int(&raw, "num_key_value_heads");
+    let ff = json_int(&raw, "intermediate_size");
+    Some(DflashCfg {
+        hidden,
+        nfeat: taps.as_ref().map_or(NFEAT, |t| t.len() * hidden),
+        n_head: n_head.unwrap_or(N_HEAD),
+        n_head_kv: n_head_kv.unwrap_or(N_HEAD_KV),
+        ff: ff.unwrap_or(FF),
+        kv_width: n_head_kv.map_or(KV_WIDTH, |k| k * HEAD_DIM),
+        n_groups: json_int(&raw, "conv_group_size").map_or(N_GROUPS, |g| hidden / g),
+        rope_theta,
+        taps: taps.filter(|t| t.len() == LAYERS).map_or(TAPS, |t| [t[0], t[1], t[2], t[3], t[4]]),
     })
+}
+
+/// The `hidden_size` a drafter directory's `config.json` declares (None when there is no config.json there).
+/// Lets the session's width guard check a drafter before loading it.
+/// A drafter whose `q_proj` is not in the header keeps the family heads-per-hidden ratio.
+fn n_head_fallback(hidden: usize) -> usize {
+    (N_HEAD * hidden) / HIDDEN
+}
+
+pub fn drafter_hidden(dir: &Path) -> Option<usize> {
+    drafter_cfg(dir).map(|c| c.hidden)
+}
+
+/// The byte after a `"key":` in a JSON file, if that key occurs (first occurrence wins).
+fn json_after<'a>(raw: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let pat = format!("\"{key}\"");
+    let p = pat.as_bytes();
+    if raw.len() < p.len() {
+        return None;
+    }
+    let mut from = 0usize;
+    while from + p.len() <= raw.len() {
+        let pos = (from..=raw.len() - p.len()).find(|&i| raw[i..i + p.len()] == *p)?;
+        let mut j = pos + p.len();
+        while j < raw.len() && matches!(raw[j], b' ' | b'\t' | b'\n' | b'\r') {
+            j += 1;
+        }
+        if j < raw.len() && raw[j] == b':' {
+            j += 1;
+            while j < raw.len() && matches!(raw[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            return Some(&raw[j..]);
+        }
+        from = pos + p.len();
+    }
+    None
+}
+
+fn json_int(raw: &[u8], key: &str) -> Option<usize> {
+    let v = json_after(raw, key)?;
+    let end = (0..v.len()).find(|&i| !v[i].is_ascii_digit()).unwrap_or(v.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&v[..end]).ok()?.parse().ok()
+}
+
+fn json_ints(raw: &[u8], key: &str) -> Option<Vec<usize>> {
+    let v = json_after(raw, key)?;
+    if v[0] != b'[' {
+        return None;
+    }
+    let end = (0..v.len()).find(|&i| v[i] == b']')?;
+    v[1..end]
+        .split(|&b| b == b',')
+        .map(|t| {
+            let t: Vec<u8> = t.iter().cloned().filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')).collect();
+            std::str::from_utf8(&t).ok()?.parse().ok()
+        })
+        .collect()
+}
+
+/// Active feature-capture layer indices (`SHADOWZERO_DF_TAPS=l0,l1,l2,l3,l4`, else the drafter's `config.json` `target_layer_ids`, else the family default `[5, 15, 25, 35, 45]`).
+pub fn taps() -> [usize; LAYERS] {
+    static TAPS_ENV: std::sync::OnceLock<Option<[usize; LAYERS]>> = std::sync::OnceLock::new();
+    match TAPS_ENV.get_or_init(|| {
+        let raw = std::env::var("SHADOWZERO_DF_TAPS").ok()?;
+        let parsed: Vec<usize> = raw.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).collect();
+        if parsed.len() == LAYERS {
+            Some([parsed[0], parsed[1], parsed[2], parsed[3], parsed[4]])
+        } else {
+            None
+        }
+    }) {
+        Some(t) => *t,
+        None => df_cfg().taps,
+    }
 }
 pub const N_HEAD: usize = 32;
 pub const N_HEAD_KV: usize = 8;
@@ -397,6 +542,55 @@ impl<'c> DflashModel<'c> {
         let mut head = vec![0u8; hlen];
         f.read_exact(&mut head).map_err(|err| err.to_string())?;
         let entries = parse_header(&head)?;
+        // the drafter's own config.json, when it is there
+        let dcfg = drafter_cfg(dir);
+        // the widths come from the tensors themselves: hidden = hidden_norm's length, the feature row = fc's columns,
+        // heads = q_proj / k_proj rows over the head width, FF = gate_proj's rows, n_groups = kernel_projection's rows over 4
+        let shape = |n: &str| -> Option<&Vec<usize>> { entries.iter().find(|(nm, _, _)| nm == n).map(|(_, s, _)| s) };
+        let hidden = shape("hidden_norm.weight").and_then(|s| s.first()).copied().unwrap_or(HIDDEN);
+        let nfeat = shape("fc.weight").and_then(|s| s.get(1)).copied().unwrap_or(NFEAT);
+        let ff = shape("layers.0.mlp.gate_proj.weight").and_then(|s| s.first()).copied().unwrap_or(FF);
+        let kv_width = shape("layers.0.self_attn.k_proj.weight").and_then(|s| s.first()).copied().unwrap_or(KV_WIDTH);
+        let head_dim = shape("layers.0.self_attn.k_norm.weight").and_then(|s| s.first()).copied().unwrap_or(HEAD_DIM);
+        let n_head = shape("layers.0.self_attn.q_proj.weight").and_then(|s| s.first()).copied().map(|r| if head_dim != 0 { r / head_dim } else { 0 }).unwrap_or(n_head_fallback(hidden));
+        let n_head_kv = if head_dim != 0 { kv_width / head_dim } else { 0 };
+        let n_groups = shape("layers.0.linear_attention.kernel_projection.weight").and_then(|s| s.first()).copied().map(|r| r / 4).unwrap_or(hidden / CONV_GROUP);
+        let rope_theta = dcfg.as_ref().map_or(ROPE_THETA, |d| d.rope_theta);
+        let taps: [usize; LAYERS] = match dcfg {
+            Some(d) if d.taps.len() == LAYERS => [d.taps[0], d.taps[1], d.taps[2], d.taps[3], d.taps[4]],
+            _ => TAPS,
+        };
+        if head_dim != HEAD_DIM {
+            return Err(format!("dflash: the drafter's heads are {} wide, this build {} - it cannot be used", head_dim, HEAD_DIM));
+        }
+        if hidden % CONV_GROUP != 0 || kv_width % HEAD_DIM != 0 || n_head * HEAD_DIM > nfeat {
+            return Err(format!("dflash: {} - shapes do not add up: hidden {hidden}, features {nfeat}, K/V {kv_width}", path.display()));
+        }
+        set_cfg(&DflashCfg { hidden, nfeat, n_head, n_head_kv, ff, kv_width, n_groups, rope_theta, taps })?;
+        // the const-match checks against its config.json: a key that is not there simply skips its check
+        if let Ok(raw) = std::fs::read(dir.join("config.json")) {
+            let bad = |k: &str, want: usize| -> Option<String> {
+                let v = json_int(&raw, k)?;
+                (v != want).then(|| format!("dflash: its config says {k} {v}, this build {want} - the drafter cannot be used"))
+            };
+            for r in [bad("block_size", BLOCK), bad("selector_top_k", TOP_K), bad("selector_rank", RANK),
+                      bad("sliding_window", WINDOW), bad("conv_group_size", CONV_GROUP), bad("mask_token_id", MASK_TOKEN as usize),
+                      bad("num_hidden_layers", LAYERS), bad("head_dim", HEAD_DIM), bad("hidden_size", hidden)] {
+                if let Some(m) = r {
+                    return Err(m);
+                }
+            }
+            if let (Some(h), Some(kv)) = (json_int(&raw, "num_attention_heads"), json_int(&raw, "num_key_value_heads")) {
+                if kv != 0 && h % kv != 0 {
+                    return Err(format!("dflash: its config says {h} heads with {kv} of them carrying K/V"));
+                }
+            }
+            if let Some(g) = json_int(&raw, "conv_group_size") {
+                if g != 0 && hidden / g != n_groups {
+                    return Err(format!("dflash: its config says {} groups, the tensors say {}", hidden / g, n_groups));
+                }
+            }
+        }
         let data0 = 8 + hlen as u64;
         let quantize = |name: &str, shape: &[usize]| q8 && shape.len() == 2 && shape[1].is_multiple_of(32) && name.ends_with(".weight")
             && !name.ends_with("norm.weight");
@@ -432,26 +626,28 @@ impl<'c> DflashModel<'c> {
         }
         let a = |n: usize| ctx.alloc(n.max(1) * 4).map_err(e);
         // the drafter looks back WINDOW positions: a pass of more rows than that gives it the last DF_ROWS only (`df_capture`), whatever the pass's size
-        let fr = DF_ROWS;
+        let fr = df_rows();
+        let (hid, nft, nh, nhk) = (df_hidden(), df_nfeat(), df_n_head(), df_n_head_kv());
+        let (ffw, kvw, ngp) = (df_ff(), df_kv_width(), df_n_groups());
         let bufs = DflashBufs {
-            feat: a(fr * NFEAT)?,
+            feat: a(fr * nft)?,
             feat_rows: fr,
-            ctxh: a(fr * HIDDEN)?,
-            kp: a(fr * KV_WIDTH)?,
-            vp: a(fr * KV_WIDTH)?,
-            emb: a(BLOCK * HIDDEN)?,
-            res: a(BLOCK * HIDDEN)?,
-            xn: a(BLOCK * HIDDEN)?,
-            xc: a(BLOCK * HIDDEN)?,
-            delta_a: a(BLOCK * 4 * N_GROUPS)?,
-            delta_m: a(BLOCK * 4 * N_GROUPS)?,
-            q: a(BLOCK * N_HEAD * HEAD_DIM)?,
-            ao: a(BLOCK * N_HEAD * HEAD_DIM)?,
-            y: a(BLOCK * HIDDEN)?,
-            y2: a(BLOCK * HIDDEN)?,
-            g: a(BLOCK * FF)?,
-            u: a(BLOCK * FF)?,
-            hid: a(BLOCK * HIDDEN)?,
+            ctxh: a(fr * hid)?,
+            kp: a(fr * kvw)?,
+            vp: a(fr * kvw)?,
+            emb: a(BLOCK * hid)?,
+            res: a(BLOCK * hid)?,
+            xn: a(BLOCK * hid)?,
+            xc: a(BLOCK * hid)?,
+            delta_a: a(BLOCK * 4 * ngp)?,
+            delta_m: a(BLOCK * 4 * ngp)?,
+            q: a(BLOCK * nh * HEAD_DIM)?,
+            ao: a(BLOCK * nh * HEAD_DIM)?,
+            y: a(BLOCK * hid)?,
+            y2: a(BLOCK * hid)?,
+            g: a(BLOCK * ffw)?,
+            u: a(BLOCK * ffw)?,
+            hid: a(BLOCK * hid)?,
             hp: a(BLOCK * RANK)?,
             unary: a(BLOCK * TOP_K)?,
             draft_pack: ctx.alloc(PACK_TOTAL_BYTES).map_err(e)?,
@@ -488,7 +684,7 @@ impl<'c> DflashModel<'c> {
             hidden_norm: ptr_res("hidden_norm.weight")?,
             layers: [layer_obs(0)?, layer_obs(1)?, layer_obs(2)?, layer_obs(3)?, layer_obs(4)?],
         };
-        let ring = |_| ctx.alloc(RING * KV_WIDTH * 4).map_err(e);
+        let ring = |_| ctx.alloc(RING * df_kv_width() * 4).map_err(e);
         let kring = (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?;
         let vring = (0..LAYERS).map(ring).collect::<Result<Vec<_>, _>>()?;
         Ok(Self { weights, tensors, observe, bufs, kring, vring, valid: 0, lo: 0, broken: false, draft_ids, min_p: 0.0, prof: std::env::var("SHADOWZERO_DF_TIME").is_ok_and(|v| v == "1").then(Default::default), mask_emb: None, mask_uploaded: false, graphs: HashMap::new(), stats: (0, 0, 0) })

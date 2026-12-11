@@ -1917,7 +1917,7 @@ impl<'c> HopPipe<'c> {
                     }
                     if has_feat {
                         let df_ptr = feat_ptr.unwrap();
-                        let dst_stride_b = crate::dflash::NFEAT * 4;
+                        let dst_stride_b = crate::dflash::df_nfeat() * 4;
                         let buf_f = (buf_p as *const u8).add(r_bytes) as *const std::ffi::c_void;
                         if src.feat_rows == 1 || src.feat_w_bytes == dst_stride_b {
                             let r = (api.cuMemcpyHtoDAsync)(df_ptr, buf_f, src.feat_rows * w_b, up_s);
@@ -2045,7 +2045,7 @@ impl<'c> HopPipe<'c> {
         if let (Some(fp), Some(df_ptr)) = (src.feat_ptr, feat_ptr) {
             let w_b = src.feat_w_bytes.min(feat_dst_w_bytes);
             if own_feat_rows > 0 && src.feat_rows == own_feat_rows && w_b > 0 {
-                let dst_stride_b = crate::dflash::NFEAT * 4;
+                let dst_stride_b = crate::dflash::df_nfeat() * 4;
                 let mut k = 0;
                 while k < src.feat_rows {
                     let cnt = (src.feat_rows - k).min(hop_chunk_rows());
@@ -3686,8 +3686,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
 
         let dflash = match tiers.dflash_dir.as_ref() {
-            Some(p) if c.hidden != crate::dflash::HIDDEN => {
-                eprintln!("dflash: skipped the drafter {} - the model is {} wide, the drafter is {}", p.display(), c.hidden, crate::dflash::HIDDEN);
+            Some(p) if crate::dflash::drafter_hidden(p).is_some_and(|h| h != c.hidden) => {
+                eprintln!("dflash: skipped the drafter {} - the model is {} wide, the drafter is {}", p.display(), c.hidden,
+                          crate::dflash::drafter_hidden(p).unwrap_or(crate::dflash::HIDDEN));
                 None
             }
             Some(p) => match crate::dflash::DflashModel::load(ctx, p, cap, tiers.dflash_q8) {
@@ -3705,7 +3706,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         };
 
         // a first stage feeding a drafter on the next one: room for only the taps below its upper boundary, taken before the cache sizes itself
-        let tap_w = Self::taps_below(layers.1) * crate::dflash::HIDDEN;
+        let tap_w = Self::taps_below(layers.1) * crate::dflash::df_hidden();
         let tap_feat = if tiers.df_taps && tap_w > 0 {
             Some(a(crate::dflash::DF_ROWS * tap_w)?)
         } else {
@@ -5509,7 +5510,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             return;
         }
         let dst_ctx = p.ctx;
-        let feat_w = Self::taps_below(p.layers.0) * crate::dflash::HIDDEN;
+        let feat_w = Self::taps_below(p.layers.0) * crate::dflash::df_hidden();
         // a slot: the residual streams of `rows` rows, then (at most) as many rows of the drafter's features
         let slot_b = (rows * (ch + feat_w) * es).next_multiple_of(4096);
         let ring = match crate::driver::PinnedHost::new(dst_ctx, 4 * slot_b) {
@@ -5628,7 +5629,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     fn hop_ensure(&mut self) -> bool {
         if self.hop.is_none() {
             let row_b = self.m.cfg.hidden * self.m.cfg.streams * 4;
-            let feat_b = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN * 4;
+            let feat_b = Self::taps_below(self.layers.0) * crate::dflash::df_hidden() * 4;
             let bytes = HOP_CHUNK_ROWS * row_b.max(feat_b) + crate::dflash::DF_ROWS * feat_b.max(row_b);
             let b0 = match crate::driver::PinnedHost::new(self.ctx, bytes) {
                 Ok(buf) => buf,
@@ -5702,7 +5703,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     self.ctx.bind().unwrap();
                 }
                 let r_elems = (r_rows * self.m.cfg.hidden * self.m.cfg.streams) as u32;
-                let feat_dst_w = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN;
+                let feat_dst_w = Self::taps_below(self.layers.0) * crate::dflash::df_hidden();
                 // the answer of the chunked path: with a feature buffer on each side the rows must match to be taken; with none (a first stage below the first tap: the second
                 // captures every row itself) the drafter's rows are fine as long as there are some
                 let both = src.feat_ptr.is_some() && self.dflash.is_some();
@@ -5724,7 +5725,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     self.fw.launch(unpack, (blks, 1, 1), (256, 1, 1), 0, up_s_opt, &[
                         Arg::Ptr(dst_dptr), Arg::Ptr(row_ptr(0)), Arg::U32(r_elems),
                         Arg::Ptr(f_dst_ptr), Arg::U32(f_elems),
-                        Arg::U32(src_feat_w.max(1) as u32), Arg::U32(crate::dflash::NFEAT as u32),
+                      Arg::U32(src_feat_w.max(1) as u32), Arg::U32(crate::dflash::df_nfeat() as u32),
                     ]).unwrap_or_else(|e| panic!("{unpack}: {e}"));
                 }
                 let hop = self.hop.as_mut().unwrap();
@@ -5752,7 +5753,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
         }
         let feat_ptr = self.dflash.as_ref().map(|d| d.bufs.feat.ptr);
-        let feat_dst_w_bytes = Self::taps_below(self.layers.0) * crate::dflash::HIDDEN * 4;
+        let feat_dst_w_bytes = Self::taps_below(self.layers.0) * crate::dflash::df_hidden() * 4;
         let dst_ctx = self.ctx;
         let hop = self.hop.as_mut().expect("hop_ensure first");
         hop.pull(dst_ctx, row_b, feat_ptr, feat_dst_w_bytes, src, row_ptr, own_feat_rows, use_up_stream)
@@ -5897,7 +5898,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         hop_add(3, t0.elapsed().as_nanos() as u64);
                         hop_add(0, 1);
                         hop_add(1, 1);
-                        hop_add(2, (h * cs * 4 + src.feat_ptr.map_or(0, |_| crate::dflash::NFEAT * 4)) as u64);
+                hop_add(2, (h * cs * 4 + src.feat_ptr.map_or(0, |_| crate::dflash::df_nfeat() * 4)) as u64);
                     }
                     p.hop_src = Some(src);
                     let out = p.step_opt(token, with_logits);
@@ -8475,7 +8476,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
             if df_ok {
                 if let Some(df) = self.dflash.as_ref() {
-                    let nfeat = crate::dflash::NFEAT;
+        let nfeat = crate::dflash::df_nfeat();
                     self.k1("compact_rows_u32", nfeat, &[Arg::Ptr(df.bufs.feat.ptr), Arg::U32(nfeat as u32), Arg::U32(src_packed), Arg::U32(keep as u32)]);
                 }
             }
@@ -8872,7 +8873,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     let mut hop = peer.hop.take().unwrap();
                     let p_ctx = peer.ctx;
                     let p_feat = peer.dflash.as_ref().map(|d| d.bufs.feat.ptr);
-                    let p_feat_w = Self::taps_below(peer.layers.0) * crate::dflash::HIDDEN * 4;
+                    let p_feat_w = Self::taps_below(peer.layers.0) * crate::dflash::df_hidden() * 4;
                     let p_part_ptrs: Vec<u64> = peer.rparts.iter().map(|r| r.ptr).collect();
                     peer.logits_last = false;
                     peer.df_feat_ok = false;
@@ -8950,7 +8951,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                     let mut hop = peer.hop.take().unwrap();
                     let p_ctx = peer.ctx;
                     let p_feat = peer.dflash.as_ref().map(|d| d.bufs.feat.ptr);
-                    let p_feat_w = Self::taps_below(peer.layers.0) * crate::dflash::HIDDEN * 4;
+                    let p_feat_w = Self::taps_below(peer.layers.0) * crate::dflash::df_hidden() * 4;
                     let p_part_ptrs: Vec<u64> = peer.rparts.iter().map(|r| r.ptr).collect();
                     peer.logits_last = false;
                     peer.df_feat_ok = false;
@@ -9505,7 +9506,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                         hop_add(3, t0.elapsed().as_nanos() as u64);
                         hop_add(0, 1);
                         hop_add(1, m as u64);
-                        hop_add(2, (m * ch * 4 + src.feat_ptr.map_or(0, |_| feat_rows * crate::dflash::NFEAT * 4)) as u64);
+                    hop_add(2, (m * ch * 4 + src.feat_ptr.map_or(0, |_| feat_rows * crate::dflash::df_nfeat() * 4)) as u64);
                     }
                     p.hop_src = Some(src);
                     p.logits_last = self.logits_last;

@@ -2,7 +2,11 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
-## [0.1.112] — 2026-12-10
+## [0.1.113] – 2026-12-11
+### Changed
+- **Drafter loading made config-driven (`dflash`):** the loader hardcoded the family drafter's widths (hidden 2560, feature rows 12,800, 32 heads, FF 7680, KV 1024, 160 groups, rope_theta 10,000, taps [5,15,25,35,45]) as consts, so a drafter of another width could not load. `dflash.rs` now keeps a `DflashCfg` in a static with the consts as fallback, derives the widths from the drafter's own safetensors tensor shapes, takes rope_theta, taps and the structural checks (block size, top-k, rank, window, conv groups, mask token, head width) from its `config.json` (a mismatch refuses it with a message), and `session_dflash.rs` and the qualified `crate::dflash::` sites in `session.rs` go through the accessors. The CUDA kernels needed no change (they already take widths as launch arguments). The first non-family drafter now loads: the Qwen4 pack drafter (`models/qwen4-dflash2`, hidden 2048) under the pack model, with the tree-verify launch running on its derived widths (docs/STATUS.md 345-346). `SHADOWZERO_DF_TAPS` still overrides taps; `--exact` is unaffected (the CPU reference does not use the drafter).
+
+## [0.1.112] – 2026-12-10
 ### Fixed
 - **Fixed `fit_context` Stage 2 abort + `O(N^2)` BPE CPU stall on long chats with `collapse(...)` summaries in [`engine.rs`](crates/shadowzero-serve/src/engine.rs):**
   - Stage 2 previously broke out of turn folding (`break`) as soon as it encountered a collapsed summary (`is_collapsed_summary`) in turn 0, leaving hundreds of subsequent user turns unfolded, burning 40+ seconds at 100% CPU (0% GPU) running repeated full BPE tokenizations over multi-MB histories, and returning context-overflow errors silently.

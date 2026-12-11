@@ -124,7 +124,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
 
     /// Packed row width (floats) for `tap_feat`: only the taps below this stage's upper boundary.
     pub(super) fn tap_feat_width(&self) -> usize {
-        Self::taps_below(self.layers.1) * HIDDEN
+        // the tap rows are the MAIN model's hidden states, one tap slot per tap below this stage's upper boundary
+        Self::taps_below(self.layers.1) * self.m.cfg.hidden
     }
 
     /// A first stage handing on: the first `rows` feature rows' slots for the taps in its layers, row after row (`taps x HIDDEN` floats a row); `None` without a
@@ -147,7 +148,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let Some(feats) = self.feat_in.take() else { return };
         let Some(df) = self.dflash.as_ref() else { return };
         // the first stage's width is every tap below this stage's first layer
-        let w = Self::taps_below(self.layers.0) * HIDDEN;
+        let w = Self::taps_below(self.layers.0) * self.m.cfg.hidden;
+        let stride = df_nfeat();
         let rows = feats.len().checked_div(w).unwrap_or(0);
         if rows != own_rows {
             self.df_feat_ok = false;
@@ -155,7 +157,9 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         }
         let feat = df.bufs.feat.ptr;
         for j in 0..rows {
-            self.upload_to(feat + (j * NFEAT * 4) as u64, &super::f32s(&feats[j * w..(j + 1) * w]));
+            // a narrower drafter reads each tap row's first floats only (its fc is that wide)
+            let r = &feats[j * w..(j + 1) * w];
+            self.upload_to(feat + (j * stride * 4) as u64, &super::f32s(&r[..r.len().min(stride)]));
         }
     }
 
@@ -164,7 +168,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     pub(super) fn df_capture(&self, l: usize, r: u64, m: usize) {
         let Some(slot) = taps().iter().position(|&t| t == l) else { return };
         let c = &self.m.cfg;
-        let stride = if self.dflash.is_some() { NFEAT } else { self.tap_feat_width() };
+        let stride = if self.dflash.is_some() { df_nfeat() } else { self.tap_feat_width() };
         // a pipelined group writes its rows of the feature buffer, not the first ones
         let feat = self.df_feat().unwrap() + (self.row_shift * stride * 4) as u64;
         // a pass of more rows than the buffers hold: the last ones (the drafter looks back WINDOW positions, `dflash_observe` takes the same)
@@ -181,8 +185,8 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let df = self.dflash.as_ref().unwrap();
         let b = &df.bufs;
         let lay = df.observe.layers[i];
-        self.df_mv_ptr(lay.k_proj, src, HIDDEN, b.kp.ptr, KV_WIDTH, m);
-        self.df_mv_ptr(lay.v_proj, src, HIDDEN, b.vp.ptr, KV_WIDTH, m);
+        self.df_mv_ptr(lay.k_proj, src, df_hidden(), b.kp.ptr, df_kv_width(), m);
+        self.df_mv_ptr(lay.v_proj, src, df_hidden(), b.vp.ptr, df_kv_width(), m);
         self.df_kv_finish(i, pos0, m, None);
     }
 
@@ -191,22 +195,23 @@ impl<'c, 'm> GpuSession<'c, 'm> {
     fn df_kv_finish(&self, i: usize, pos0: usize, m: usize, pos_ptr: Option<u64>) {
         let df = self.dflash.as_ref().unwrap();
         let b = &df.bufs;
-        self.k("df_rmsnorm", (m * N_HEAD_KV) as u32, 256,
+        let (kvw, nhk, theta) = (df_kv_width() as u32, df_n_head_kv() as u32, df_rope_theta());
+        self.k("df_rmsnorm", (m * nhk as usize) as u32, 256,
                &[Arg::Ptr(b.kp.ptr), Arg::Ptr(df.observe.layers[i].k_norm), Arg::Ptr(b.kp.ptr), Arg::U32(HEAD_DIM as u32),
                  Arg::F32(EPS)]);
         if let Some(pp) = pos_ptr {
-            self.k2("df_rope_p", N_HEAD_KV as u32, m as u32, 64,
-                    &[Arg::Ptr(b.kp.ptr), Arg::Ptr(pp), Arg::U32(KV_WIDTH as u32), Arg::F32(ROPE_THETA)]);
+            self.k2("df_rope_p", nhk, m as u32, 64,
+                    &[Arg::Ptr(b.kp.ptr), Arg::Ptr(pp), Arg::U32(kvw), Arg::F32(theta)]);
             for (src, ring) in [(b.kp.ptr, df.kring[i].ptr), (b.vp.ptr, df.vring[i].ptr)] {
-                self.k2("df_ring_put_p", (KV_WIDTH as u32).div_ceil(256), m as u32, 256,
-                        &[Arg::Ptr(src), Arg::Ptr(ring), Arg::Ptr(pp), Arg::U32(RING as u32), Arg::U32(KV_WIDTH as u32)]);
+                self.k2("df_ring_put_p", kvw.div_ceil(256), m as u32, 256,
+                        &[Arg::Ptr(src), Arg::Ptr(ring), Arg::Ptr(pp), Arg::U32(RING as u32), Arg::U32(kvw)]);
             }
         } else {
-            self.k2("df_rope", N_HEAD_KV as u32, m as u32, 64, &[Arg::Ptr(b.kp.ptr), Arg::U32(pos0 as u32), Arg::U32(KV_WIDTH as u32),
-                                                                 Arg::F32(ROPE_THETA)]);
+            self.k2("df_rope", nhk, m as u32, 64, &[Arg::Ptr(b.kp.ptr), Arg::U32(pos0 as u32), Arg::U32(kvw),
+                                                   Arg::F32(theta)]);
             for (src, ring) in [(b.kp.ptr, df.kring[i].ptr), (b.vp.ptr, df.vring[i].ptr)] {
-                self.k2("df_ring_put", (KV_WIDTH as u32).div_ceil(256), m as u32, 256,
-                        &[Arg::Ptr(src), Arg::Ptr(ring), Arg::U32(pos0 as u32), Arg::U32(RING as u32), Arg::U32(KV_WIDTH as u32)]);
+                self.k2("df_ring_put", kvw.div_ceil(256), m as u32, 256,
+                        &[Arg::Ptr(src), Arg::Ptr(ring), Arg::U32(pos0 as u32), Arg::U32(RING as u32), Arg::U32(kvw)]);
             }
         }
     }
@@ -221,14 +226,14 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             let df = self.dflash.as_ref().unwrap();
             (df.bufs.feat.ptr, df.bufs.ctxh.ptr, df.observe)
         };
-        self.df_mv_ptr(obs.fc, feat, NFEAT, ctxh, HIDDEN, m);
-        self.k("df_rmsnorm", m as u32, 256, &[Arg::Ptr(ctxh), Arg::Ptr(obs.hidden_norm), Arg::Ptr(ctxh), Arg::U32(HIDDEN as u32), Arg::F32(EPS)]);
+        self.df_mv_ptr(obs.fc, feat, df_nfeat(), ctxh, df_hidden(), m);
+        self.k("df_rmsnorm", m as u32, 256, &[Arg::Ptr(ctxh), Arg::Ptr(obs.hidden_norm), Arg::Ptr(ctxh), Arg::U32(df_hidden() as u32), Arg::F32(EPS)]);
         for i in 0..LAYERS {
             self.df_kv(i, ctxh, p0, m);
         }
         if let Some(dir) = df_dump_dir() {
             // the features of the rows just read, appended: (p0, m) as u32s then m x NFEAT floats
-            let mut bytes = vec![0u8; m * NFEAT * 4];
+            let mut bytes = vec![0u8; m * df_nfeat() * 4];
             self.download(feat, &mut bytes);
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/feats.bin")).unwrap();
@@ -288,10 +293,15 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         df.valid = n_s;
     }
 
-    fn df_embed_into(&self, tok: u32, dst: &mut [f32; HIDDEN]) {
+    fn df_embed_into(&self, tok: u32, dst: &mut [f32]) {
         let (t, bytes) = self.m.dense("token_embd.weight");
         let (qk, qb) = t.ty.block().unwrap();
         let rb = (t.dims[0] / qk * qb) as usize;
+        if dst.len() != rb {
+            // the drafter is not the same width as the main model's rows
+            dst.fill(0.0);
+            return;
+        }
         dequantize(t.ty, &bytes[tok as usize * rb..(tok as usize + 1) * rb], dst).unwrap();
     }
 
@@ -301,10 +311,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         let pos_ptr = mode.pos_ptr();
         let sampled = mode.is_sampled();
         let (out_ptr, cand_ptr, walk_q_ptr) = (b.out_ptr(), b.cand_ptr(), b.walk_q_ptr());
-        let (h, nb) = (HIDDEN as u32, BLOCK as u32);
+        let (h, nb) = (df_hidden() as u32, BLOCK as u32);
+        let (nh, kvw, ff, ngp, theta) = (df_n_head() as u32, df_kv_width() as u32, df_ff() as u32, df_n_groups() as u32, df_rope_theta());
+        let (qwd, hsz) = (nh as usize * HEAD_DIM, df_hidden());
         let w = |name: &str| Arg::Ptr(df.ptr(name));
         let f = |x: u64| Arg::Ptr(x);
-        self.k1("copy", BLOCK * HIDDEN, &[f(b.res.ptr), f(b.emb.ptr), Arg::U32(h * nb)]);
+        self.k1("copy", BLOCK * hsz, &[f(b.res.ptr), f(b.emb.ptr), Arg::U32(h * nb)]);
         let tp = [f(b.res.ptr), f(b.y2.ptr)];
         for i in 0..LAYERS {
             let pre = format!("layers.{i}");
@@ -317,52 +329,52 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             // attention: the convolution on its input, q/k/v, the block's K/V into the rings, attention, o_proj
             let conv = |delta: u64, base: &str, side: u32, x: u64, y: u64| {
                 self.k2("df_conv", h.div_ceil(256), nb, 256, &[f(x), f(delta), w(base), f(y), Arg::U32(side), Arg::U32(h),
-                                                               Arg::U32(CONV_GROUP as u32), Arg::U32(N_GROUPS as u32)]);
+                                                               Arg::U32(CONV_GROUP as u32), Arg::U32(ngp)]);
             };
-            self.df_mv(&format!("{pre}.attention_conv.kernel_projection.weight"), b.xn.ptr, HIDDEN, b.delta_a.ptr, 4 * N_GROUPS, BLOCK);
+            self.df_mv(&format!("{pre}.attention_conv.kernel_projection.weight"), b.xn.ptr, hsz, b.delta_a.ptr, 4 * ngp as usize, BLOCK);
             conv(b.delta_a.ptr, &format!("{pre}.attention_conv.base_kernel"), 0, b.xn.ptr, b.xc.ptr);
             let p = format!("{pre}.self_attn");
-            self.df_mv(&format!("{p}.q_proj.weight"), b.xc.ptr, HIDDEN, b.q.ptr, N_HEAD * HEAD_DIM, BLOCK);
-            self.df_mv(&format!("{p}.k_proj.weight"), b.xc.ptr, HIDDEN, b.kp.ptr, KV_WIDTH, BLOCK);
-            self.df_mv(&format!("{p}.v_proj.weight"), b.xc.ptr, HIDDEN, b.vp.ptr, KV_WIDTH, BLOCK);
-            self.k("df_rmsnorm", (BLOCK * N_HEAD) as u32, 256, &[f(b.q.ptr), w(&format!("{p}.q_norm.weight")), f(b.q.ptr),
-                                                                 Arg::U32(HEAD_DIM as u32), Arg::F32(EPS)]);
+            self.df_mv(&format!("{p}.q_proj.weight"), b.xc.ptr, hsz, b.q.ptr, qwd, BLOCK);
+            self.df_mv(&format!("{p}.k_proj.weight"), b.xc.ptr, hsz, b.kp.ptr, kvw as usize, BLOCK);
+            self.df_mv(&format!("{p}.v_proj.weight"), b.xc.ptr, hsz, b.vp.ptr, kvw as usize, BLOCK);
+            self.k("df_rmsnorm", (BLOCK * nh as usize) as u32, 256, &[f(b.q.ptr), w(&format!("{p}.q_norm.weight")), f(b.q.ptr),
+                                                                     Arg::U32(HEAD_DIM as u32), Arg::F32(EPS)]);
             if let Some(pp) = pos_ptr {
-                self.k2("df_rope_p", N_HEAD as u32, nb, 64, &[f(b.q.ptr), Arg::Ptr(pp), Arg::U32((N_HEAD * HEAD_DIM) as u32),
-                                                              Arg::F32(ROPE_THETA)]);
+                self.k2("df_rope_p", nh, nb, 64, &[f(b.q.ptr), Arg::Ptr(pp), Arg::U32(qwd as u32),
+                                                  Arg::F32(theta)]);
             } else {
-                self.k2("df_rope", N_HEAD as u32, nb, 64, &[f(b.q.ptr), Arg::U32(n as u32), Arg::U32((N_HEAD * HEAD_DIM) as u32),
-                                                            Arg::F32(ROPE_THETA)]);
+                self.k2("df_rope", nh, nb, 64, &[f(b.q.ptr), Arg::U32(n as u32), Arg::U32(qwd as u32),
+                                                Arg::F32(theta)]);
             }
             self.df_kv_finish(i, n, BLOCK, pos_ptr);
             lap("layer: qkv, norms, rope");
-            // SAFETY: q is BLOCK x 4096 floats, the rings RING x 1024, ao BLOCK x 4096; the kernel reads slots
-            // (lo + j) % RING for the window and the block, all written (context rows and this block's).
+            // SAFETY: q is BLOCK x n_head*head_dim floats, the rings RING x kv_width, ao the same as q; the kernel
+            // reads slots (lo + j) % RING for the window and the block, all written (context rows and this block's).
             unsafe {
                 if let Some(pp) = pos_ptr {
-                    self.fw.launch("df_attention_p", (N_HEAD as u32, nb, 1), (128, 1, 1), ((WINDOW + BLOCK) * 4) as u32, self.ls(), &[
+                    self.fw.launch("df_attention_p", (nh, nb, 1), (128, 1, 1), ((WINDOW + BLOCK) * 4) as u32, self.ls(), &[
                         f(b.q.ptr), f(df.kring[i].ptr), f(df.vring[i].ptr), f(b.ao.ptr), Arg::Ptr(pp), Arg::U32(nb),
                         Arg::U32(WINDOW as u32), Arg::U32(RING as u32), Arg::F32((HEAD_DIM as f32).powf(-0.5))])
                 } else {
-                    self.fw.launch("df_attention", (N_HEAD as u32, nb, 1), (128, 1, 1), ((WINDOW + BLOCK) * 4) as u32, self.ls(), &[
+                    self.fw.launch("df_attention", (nh, nb, 1), (128, 1, 1), ((WINDOW + BLOCK) * 4) as u32, self.ls(), &[
                         f(b.q.ptr), f(df.kring[i].ptr), f(df.vring[i].ptr), f(b.ao.ptr), Arg::U32(n as u32), Arg::U32(nb),
                         Arg::U32(WINDOW as u32), Arg::U32(RING as u32), Arg::F32((HEAD_DIM as f32).powf(-0.5)), Arg::U32(lo as u32)])
                 }
             }
             .unwrap_or_else(|err| panic!("df_attention: {err}"));
             lap("layer: attention");
-            self.df_mv(&format!("{p}.o_proj.weight"), b.ao.ptr, N_HEAD * HEAD_DIM, b.y.ptr, HIDDEN, BLOCK);
+            self.df_mv(&format!("{p}.o_proj.weight"), b.ao.ptr, qwd, b.y.ptr, hsz, BLOCK);
             conv(b.delta_a.ptr, &format!("{pre}.attention_conv.base_kernel"), 1, b.y.ptr, b.y2.ptr);
             self.k("df_add_rmsnorm", nb, 256, &[tp[0], tp[1], w(&format!("{pre}.post_attention_layernorm.weight")), f(b.xn.ptr), Arg::U32(h),
                                                 Arg::F32(EPS)]);
             lap("layer: o_proj, conv, norm");
             // MLP with its own convolution
-            self.df_mv(&format!("{pre}.mlp_conv.kernel_projection.weight"), b.xn.ptr, HIDDEN, b.delta_m.ptr, 4 * N_GROUPS, BLOCK);
+            self.df_mv(&format!("{pre}.mlp_conv.kernel_projection.weight"), b.xn.ptr, hsz, b.delta_m.ptr, 4 * ngp as usize, BLOCK);
             conv(b.delta_m.ptr, &format!("{pre}.mlp_conv.base_kernel"), 0, b.xn.ptr, b.xc.ptr);
-            self.df_mv(&format!("{pre}.mlp.gate_proj.weight"), b.xc.ptr, HIDDEN, b.g.ptr, FF, BLOCK);
-            self.df_mv(&format!("{pre}.mlp.up_proj.weight"), b.xc.ptr, HIDDEN, b.u.ptr, FF, BLOCK);
-            self.k1("df_silu_mul", BLOCK * FF, &[f(b.g.ptr), f(b.u.ptr), Arg::U32((BLOCK * FF) as u32)]);
-            self.df_mv(&format!("{pre}.mlp.down_proj.weight"), b.g.ptr, FF, b.y.ptr, HIDDEN, BLOCK);
+            self.df_mv(&format!("{pre}.mlp.gate_proj.weight"), b.xc.ptr, hsz, b.g.ptr, ff as usize, BLOCK);
+            self.df_mv(&format!("{pre}.mlp.up_proj.weight"), b.xc.ptr, hsz, b.u.ptr, ff as usize, BLOCK);
+            self.k1("df_silu_mul", BLOCK * ff as usize, &[f(b.g.ptr), f(b.u.ptr), Arg::U32((BLOCK * ff as usize) as u32)]);
+            self.df_mv(&format!("{pre}.mlp.down_proj.weight"), b.g.ptr, ff as usize, b.y.ptr, hsz, BLOCK);
             conv(b.delta_m.ptr, &format!("{pre}.mlp_conv.base_kernel"), 1, b.y.ptr, b.y2.ptr);
             lap("layer: mlp + convs");
         }
@@ -370,17 +382,17 @@ impl<'c, 'm> GpuSession<'c, 'm> {
         // slots 1 .. slots predict the tokens after the anchor: the main model's head, 16 candidates each, the walk
         let vocab = self.m.cfg.vocab;
         lap("final norm");
-        let hid1 = row(&b.hid, HIDDEN, 1);
+        let hid1 = row(&b.hid, hsz, 1);
         match df.draft_ids.as_ref() {
             // the draft vocabulary's rows only, every row decoded once for all the slots
             Some((ids, nv)) => {
                 let (t_out, _) = self.m.dense_meta("output.weight");
                 let head_ty = t_out.ty.name().to_lowercase();
-                // SAFETY: nv rows named by ids (all < vocab) of the head as stored; hid1 holds `slots` rows of HIDDEN floats,
+                // SAFETY: nv rows named by ids (all < vocab) of the head as stored; hid1 holds `slots` rows of hidden floats,
                 // logits slots x nv floats (nv <= vocab).
                 unsafe {
                     self.mvp.launch(&format!("matvec_ids_cols_{head_ty}"), ((*nv as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, self.ls(),
-                                    &[Arg::Ptr(self.w["output.weight"].ptr), Arg::Ptr(ids.ptr), Arg::Ptr(hid1), Arg::U32(HIDDEN as u32),
+                                    &[Arg::Ptr(self.w["output.weight"].ptr), Arg::Ptr(ids.ptr), Arg::Ptr(hid1), Arg::U32(h),
                                       Arg::Ptr(self.bb.logits.ptr), Arg::U32(*nv as u32), Arg::U32(*nv as u32),
                                       Arg::U32(t_out.dims[0] as u32), Arg::U32(slots as u32)])
                 }
@@ -390,12 +402,12 @@ impl<'c, 'm> GpuSession<'c, 'm> {
                                                         f(cand_ptr), f(b.unary.ptr)]);
             }
             None => {
-                if let Some((_max_sel, sparse_ls, sel_ptr, _use_4k)) = self.mv_head_proxy_sparse(hid1, HIDDEN, self.bb.logits.ptr, slots, 16, true) {
+                if let Some((_max_sel, sparse_ls, sel_ptr, _use_4k)) = self.mv_head_proxy_sparse(hid1, hsz, self.bb.logits.ptr, slots, 16, true) {
                     lap(if self.has_cert_head_proxy() { "head (q8cert sparse x slots)" } else { "head (q2p sparse x slots)" });
                     self.k("df_top16_blks", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(sparse_ls as u32), Arg::Ptr(sel_ptr),
                                                                  f(cand_ptr), f(b.unary.ptr)]);
                 } else {
-                    self.mv_cols("output.weight", hid1, HIDDEN, self.bb.logits.ptr, vocab, slots);
+                    self.mv_cols("output.weight", hid1, hsz, self.bb.logits.ptr, vocab, slots);
                     lap("head (output.weight x slots)");
                     self.k("df_top16", slots as u32, 256, &[f(self.bb.logits.ptr), Arg::U32(vocab as u32), Arg::U32(vocab as u32), Arg::Ptr(0),
                                                             f(cand_ptr), f(b.unary.ptr)]);
@@ -403,7 +415,7 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             }
         }
         lap("top16");
-        self.df_mv("candidate_selector.hidden_projection.weight", hid1, HIDDEN, b.hp.ptr, RANK, slots);
+        self.df_mv("candidate_selector.hidden_projection.weight", hid1, hsz, b.hp.ptr, RANK, slots);
         if sampled {
             let pp = pos_ptr.expect("sampled walk requires pos_ptr");
             self.k("df_walk_sample_p", 1, 512, &[f(cand_ptr), f(b.unary.ptr), f(b.hp.ptr), w("candidate_selector.predecessor_codebook"),
@@ -474,24 +486,24 @@ impl<'c, 'm> GpuSession<'c, 'm> {
             return empty();
         }
         if self.dflash.as_ref().unwrap().mask_emb.is_none() {
-            let mut e = vec![0f32; HIDDEN];
-            self.df_embed_into(MASK_TOKEN, e.as_mut_slice().try_into().unwrap());
+            let mut e = vec![0f32; df_hidden()];
+            self.df_embed_into(MASK_TOKEN, &mut e);
             self.dflash.as_mut().unwrap().mask_emb = Some(e);
         }
         if !self.dflash.as_ref().unwrap().mask_uploaded {
             let (emb_ptr, rest) = {
                 let df = self.dflash.as_ref().unwrap();
                 let me = df.mask_emb.as_ref().unwrap();
-                let mut rest = Vec::with_capacity((BLOCK - 1) * HIDDEN);
+                let mut rest = Vec::with_capacity((BLOCK - 1) * df_hidden());
                 for _ in 1..BLOCK {
                     rest.extend_from_slice(me);
                 }
                 (df.bufs.emb.ptr, rest)
             };
-            self.upload_to(emb_ptr + (HIDDEN * 4) as u64, &super::f32s(&rest));
+            self.upload_to(emb_ptr + (df_hidden() * 4) as u64, &super::f32s(&rest));
             self.dflash.as_mut().unwrap().mask_uploaded = true;
         }
-        let mut emb0 = [0f32; HIDDEN];
+        let mut emb0 = vec![0f32; df_hidden()];
         self.df_embed_into(next, &mut emb0);
         let sampled = sample.is_some();
         let prof = self.dflash.as_ref().unwrap().prof.is_some();
