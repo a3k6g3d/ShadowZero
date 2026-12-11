@@ -2,6 +2,10 @@
 
 All notable changes to ShadowZero will be documented in this file.
 
+## [0.1.115] – 2026-12-11
+### Changed
+- **Browser MCP hint corrected from the drive test (docs/STATUS.md 348):** the `mcp__browsermcp__browser` hint now tells the model to wait with plain milliseconds (`wait 1500`) — `wait --text "..."` did not match visible text in our tests — and that `tab close` closes only tabs the current session opened, so leftovers from earlier sessions stay for the user to close. No Rust change; `mcp.json` only.
+
 ## [0.1.114] – 2026-12-11
 ### Added
 - **A second browser you can watch and drive yourself (`mcp__browsermcp__browser`):** `mcp.json` now runs Browser MCP (`npx -y @browsermcp/mcp@latest`) next to the headless Playwright `browser` server. Browser MCP drives your OWN Chrome through its extension: your logins, its own background tabs you can see, and a Stop button in the extension's popup that halts it at any time. It exposes one tool taking `commands` (one command per line: `goto`, `click e12`, `fill`, `snapshot -i`, `find`, `get text|url|title`, `screenshot`, `tab list|new|select|close`, `wait`, `help`); the first call answers a six-digit code to check in the popup and click Allow once (docs/STATUS.md 347). No Rust change: `mcp.rs` namespaces tools per server, and the Browser pane still screenshots the Playwright server (Browser MCP has no raw `browser_take_screenshot`). The headless `browser` server stays for script-driven work.
